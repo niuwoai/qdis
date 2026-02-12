@@ -1,0 +1,242 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"qlite-redis/internal/redis"
+)
+
+// CreateTenantRequest 创建租户请求
+type CreateTenantRequest struct {
+	InstanceID      string `json:"instance_id"`
+	Password        string `json:"password"`
+	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
+	QPSLimit        int    `json:"qps_limit"`
+}
+
+// TenantResponse 租户响应
+type TenantResponse struct {
+	InstanceID      string    `json:"instance_id"`
+	MemoryLimitBytes int64    `json:"memory_limit_bytes"`
+	QPSLimit        int       `json:"qps_limit"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// StatsResponse 统计响应
+type StatsResponse struct {
+	InstanceID      string `json:"instance_id"`
+	UsedBytes       int64  `json:"used_bytes"`
+	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
+	KeyCount        int    `json:"key_count"`
+	QPSLimit        int    `json:"qps_limit"`
+}
+
+// HealthResponse 健康检查响应
+type HealthResponse struct {
+	Status     string `json:"status"`
+	RedisPort  string `json:"redis_port"`
+	TenantCount int    `json:"tenant_count"`
+}
+
+// Handlers API 处理器
+type Handlers struct {
+	manager *redis.TenantManager
+	redisPort string
+}
+
+// NewHandlers 创建处理器
+func NewHandlers(manager *redis.TenantManager, redisPort string) *Handlers {
+	return &Handlers{
+		manager:   manager,
+		redisPort: redisPort,
+	}
+}
+
+// CreateTenant 创建租户
+func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req CreateTenantRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	if req.InstanceID == "" || req.Password == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "instance_id and password are required"})
+		return
+	}
+
+	if req.MemoryLimitBytes <= 0 {
+		req.MemoryLimitBytes = 52428800 // 默认 50MB
+	}
+	if req.QPSLimit <= 0 {
+		req.QPSLimit = 1000 // 默认 1000 QPS
+	}
+
+	err := h.manager.CreateTenant(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit)
+	if err != nil {
+		if err == redis.ErrTenantExists {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": "tenant already exists"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	tenant, _ := h.manager.GetTenant(req.InstanceID)
+	resp := TenantResponse{
+		InstanceID:      req.InstanceID,
+		MemoryLimitBytes: req.MemoryLimitBytes,
+		QPSLimit:        req.QPSLimit,
+		Status:          "active",
+		CreatedAt:       tenant.CreatedAt,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
+}
+
+// DeleteTenant 删除租户
+func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	instanceID := r.URL.Path[len("/api/v1/tenants/"):]
+	if instanceID == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "instance_id is required"})
+		return
+	}
+
+	err := h.manager.DeleteTenant(instanceID)
+	if err != nil {
+		if err == redis.ErrTenantNotFound {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "tenant not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// GetTenant 查询租户
+func (h *Handlers) GetTenant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	instanceID := r.URL.Path[len("/api/v1/tenants/"):]
+	if instanceID == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "instance_id is required"})
+		return
+	}
+
+	tenant, err := h.manager.GetTenant(instanceID)
+	if err != nil {
+		if err == redis.ErrTenantNotFound {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "tenant not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	resp := TenantResponse{
+		InstanceID:      tenant.InstanceID,
+		MemoryLimitBytes: tenant.GetMemoryLimit(),
+		QPSLimit:        tenant.GetQPSLimit(),
+		Status:          "active",
+		CreatedAt:       tenant.CreatedAt,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
+}
+
+// GetTenantStats 获取租户统计
+func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	path := r.URL.Path
+	instanceID := path[len("/api/v1/tenants/"):len(path)-len("/stats")]
+
+	tenant, err := h.manager.GetTenant(instanceID)
+	if err != nil {
+		if err == redis.ErrTenantNotFound {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "tenant not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	resp := StatsResponse{
+		InstanceID:      tenant.InstanceID,
+		UsedBytes:       tenant.GetUsedBytes(),
+		MemoryLimitBytes: tenant.GetMemoryLimit(),
+		KeyCount:        tenant.GetKeyCount(),
+		QPSLimit:        tenant.GetQPSLimit(),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
+}
+
+// Health 健康检查
+func (h *Handlers) Health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	resp := HealthResponse{
+		Status:     "ok",
+		RedisPort:  h.redisPort,
+		TenantCount: h.manager.GetTenantCount(),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
+}

@@ -1,0 +1,76 @@
+package api
+
+import (
+	"log"
+	"net/http"
+	"strings"
+
+	"qlite-redis/internal/redis"
+)
+
+// Server REST API 服务器
+type Server struct {
+	addr    string
+	token   string
+	manager *redis.TenantManager
+	redisPort string
+	server  *http.Server
+}
+
+// NewServer 创建 REST API 服务器
+func NewServer(addr, token string, manager *redis.TenantManager, redisPort string) *Server {
+	return &Server{
+		addr:      addr,
+		token:     token,
+		manager:   manager,
+		redisPort: redisPort,
+	}
+}
+
+// Start 启动服务器
+func (s *Server) Start() error {
+	handlers := NewHandlers(s.manager, s.redisPort)
+	mux := http.NewServeMux()
+
+	// 健康检查不需要认证
+	mux.HandleFunc("/api/v1/health", handlers.Health)
+
+	// 其他接口需要认证
+	apiHandler := AuthMiddleware(s.token)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+
+		if strings.HasPrefix(path, "/api/v1/tenants/") {
+			if strings.HasSuffix(path, "/stats") {
+				handlers.GetTenantStats(w, r)
+			} else if r.Method == http.MethodGet {
+				handlers.GetTenant(w, r)
+			} else if r.Method == http.MethodDelete {
+				handlers.DeleteTenant(w, r)
+			} else {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		} else if path == "/api/v1/tenants" && r.Method == http.MethodPost {
+			handlers.CreateTenant(w, r)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	mux.Handle("/api/v1/", apiHandler)
+
+	s.server = &http.Server{
+		Addr:    s.addr,
+		Handler: mux,
+	}
+
+	log.Printf("Control API server listening on %s", s.addr)
+	return s.server.ListenAndServe()
+}
+
+// Stop 停止服务器
+func (s *Server) Stop() error {
+	if s.server != nil {
+		return s.server.Close()
+	}
+	return nil
+}

@@ -1,0 +1,62 @@
+package redis
+
+import (
+	"sync"
+
+	"github.com/tidwall/redcon"
+)
+
+// connCtx 连接上下文，存储每个连接的认证状态
+type connCtx struct {
+	instanceID    string
+	authenticated bool
+}
+
+var (
+	connCtxs = make(map[redcon.Conn]*connCtx)
+	connMu   sync.RWMutex
+)
+
+// getConnCtx 获取连接上下文
+func getConnCtx(conn redcon.Conn) *connCtx {
+	connMu.RLock()
+	defer connMu.RUnlock()
+	if c, ok := connCtxs[conn]; ok {
+		return c
+	}
+	return &connCtx{}
+}
+
+// setConnCtx 设置连接上下文
+func setConnCtx(conn redcon.Conn, c *connCtx) {
+	connMu.Lock()
+	defer connMu.Unlock()
+	connCtxs[conn] = c
+}
+
+// removeConnCtx 移除连接上下文
+func removeConnCtx(conn redcon.Conn) {
+	connMu.Lock()
+	defer connMu.Unlock()
+	delete(connCtxs, conn)
+}
+
+// isAuthenticated 检查是否已认证
+func isAuthenticated(conn redcon.Conn) bool {
+	c := getConnCtx(conn)
+	return c.authenticated
+}
+
+// getInstanceID 获取实例 ID
+func getInstanceID(conn redcon.Conn) string {
+	c := getConnCtx(conn)
+	return c.instanceID
+}
+
+// authenticate 认证连接
+func authenticate(conn redcon.Conn, instanceID string) {
+	c := getConnCtx(conn)
+	c.instanceID = instanceID
+	c.authenticated = true
+	setConnCtx(conn, c)
+}

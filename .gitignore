@@ -1,0 +1,24 @@
+# 可执行文件
+qlite-redis
+*.exe
+
+# 持久化文件
+dump.rdb
+*.rdb
+
+# 临时文件
+*.tmp
+*.log
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Go
+*.test
+*.out

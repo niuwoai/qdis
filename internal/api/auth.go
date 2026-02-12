@@ -1,0 +1,37 @@
+package api
+
+import (
+	"net/http"
+	"strings"
+)
+
+// AuthMiddleware 认证中间件
+func AuthMiddleware(token string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 检查 Authorization header
+			authHeader := r.Header.Get("Authorization")
+			if authHeader != "" {
+				if strings.HasPrefix(authHeader, "Bearer ") {
+					providedToken := strings.TrimPrefix(authHeader, "Bearer ")
+					if providedToken == token {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
+
+			// 检查 X-API-Key header
+			apiKey := r.Header.Get("X-API-Key")
+			if apiKey == token {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// 认证失败
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"unauthorized"}`))
+		})
+	}
+}
