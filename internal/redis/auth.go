@@ -10,6 +10,7 @@ import (
 type connCtx struct {
 	instanceID    string
 	authenticated bool
+	remoteAddr    string // 用于安全模块（连接关闭时减计数）
 }
 
 var (

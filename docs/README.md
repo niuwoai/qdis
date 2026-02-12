@@ -10,6 +10,7 @@
 | [FREE-TIER-LIMITS.md](FREE-TIER-LIMITS.md) | 免费套餐限制说明（64MB、500 QPS、100 TPS） |
 | [FIX_PLAN.md](FIX_PLAN.md) | TTL 内存泄漏与持久化修复计划 |
 | [MEMORY_LEAK_REVIEW.md](MEMORY_LEAK_REVIEW.md) | 内存泄漏与长期运行自检报告 |
+| [SECURITY.md](SECURITY.md) | 安全防护说明（DDoS、暴力破解等） |
 
 ## 快速参考
 

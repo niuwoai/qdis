@@ -9,6 +9,14 @@ import (
 func AuthMiddleware(token string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 空 token 必须拒绝（防止未配置时误放行）
+			if token == "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write([]byte(`{"error":"CONTROL_TOKEN not configured"}`))
+				return
+			}
+
 			// 检查 Authorization header
 			authHeader := r.Header.Get("Authorization")
 			if authHeader != "" {

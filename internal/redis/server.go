@@ -40,17 +40,24 @@ func NewServer(addr string, manager *TenantManager) *Server {
 
 // Start 启动服务器
 func (s *Server) Start() error {
-	s.redisServer = redcon.NewServer(s.addr,
+		s.redisServer = redcon.NewServer(s.addr,
 		s.handleCommand,
 		func(conn redcon.Conn) bool {
+			// 单 IP 连接数限制
+			if !globalGuard.CanAcceptConnection(conn.RemoteAddr()) {
+				return false
+			}
 			// 连接建立时初始化上下文
-			setConnCtx(conn, &connCtx{authenticated: false})
+			setConnCtx(conn, &connCtx{authenticated: false, remoteAddr: conn.RemoteAddr()})
 			// 发送欢迎语（redis-cli 连接后会显示）
 			conn.WriteString("Welcome to QLite Redis - https://qlite.cloud (Free MySQL and Redis)")
 			return true
 		},
 		func(conn redcon.Conn, err error) {
-			// 连接关闭时清理上下文
+			// 连接关闭时减少计数
+			if c := getConnCtx(conn); c.remoteAddr != "" {
+				globalGuard.OnConnectionClosed(c.remoteAddr)
+			}
 			removeConnCtx(conn)
 		},
 	)
@@ -82,15 +89,27 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 	command := strings.ToUpper(args[0])
 	args = args[1:]
 
-	// 允许未认证的命令
+	// 允许未认证的命令（仅对 PING/AUTH/QUIT 限速，防洪水攻击）
 	switch command {
 	case "AUTH":
+		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
+			conn.WriteError("ERR rate limit exceeded")
+			return
+		}
 		s.cmdAuth(conn, args)
 		return
 	case "PING":
+		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
+			conn.WriteError("ERR rate limit exceeded")
+			return
+		}
 		s.cmdPing(conn, args)
 		return
 	case "QUIT":
+		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
+			conn.WriteError("ERR rate limit exceeded")
+			return
+		}
 		conn.WriteString("OK")
 		conn.Close()
 		return

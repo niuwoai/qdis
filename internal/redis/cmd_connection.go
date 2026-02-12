@@ -11,6 +11,12 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 		return
 	}
 
+	// AUTH 失败过多则锁定
+	if globalGuard.IsAuthLocked(conn.RemoteAddr()) {
+		conn.WriteError("ERR too many authentication failures, try again later")
+		return
+	}
+
 	var username, password string
 	if len(args) == 1 {
 		// AUTH password (旧格式)
@@ -25,16 +31,22 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 	// username 作为 instance_id
 	tenant, err := s.manager.GetTenant(username)
 	if err != nil {
+		globalGuard.RecordAuthFailure(conn.RemoteAddr())
 		conn.WriteError("ERR invalid password")
 		return
 	}
 
 	if !tenant.CheckPassword(password) {
-		conn.WriteError("ERR invalid password")
+		if globalGuard.RecordAuthFailure(conn.RemoteAddr()) {
+			conn.WriteError("ERR too many authentication failures, try again later")
+		} else {
+			conn.WriteError("ERR invalid password")
+		}
 		return
 	}
 
-	// 认证成功，绑定连接
+	// 认证成功，清除失败记录
+	globalGuard.RecordAuthSuccess(conn.RemoteAddr())
 	authenticate(conn, username)
 	conn.WriteString("OK")
 }

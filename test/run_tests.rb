@@ -6,8 +6,8 @@ require_relative 'common'
 TEST_INSTANCE_ID = 'qlite_u_test123'
 TEST_PASSWORD = 'testpass123'
 MEMORY_LIMIT = 52_428_800 # 50MB
-QPS_LIMIT = 5000
-TPS_LIMIT = 2000
+QPS_LIMIT = 100_000  # 测试含大量命令，需高于单秒内命令数以通过
+TPS_LIMIT = 50_000
 # 每类操作的读写次数（增加覆盖）
 OPS_COUNT = 20
 

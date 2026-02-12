@@ -27,16 +27,23 @@ func NewServer(addr, token string, manager *redis.TenantManager, redisPort strin
 	}
 }
 
+// 请求体最大 1MB
+const maxRequestBodyBytes = 1024 * 1024
+
 // Start 启动服务器
 func (s *Server) Start() error {
 	handlers := NewHandlers(s.manager, s.redisPort)
 	mux := http.NewServeMux()
 
-	// 健康检查不需要认证
+	// 健康检查不需要认证（仍需限速）
 	mux.HandleFunc("/api/v1/health", handlers.Health)
 
 	// 其他接口需要认证
 	apiHandler := AuthMiddleware(s.token)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// POST/PATCH 限制请求体大小
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		}
 		path := r.URL.Path
 
 		if strings.HasPrefix(path, "/api/v1/tenants/") {
@@ -60,9 +67,10 @@ func (s *Server) Start() error {
 
 	mux.Handle("/api/v1/", apiHandler)
 
+	// 全局限速（含 health）
 	s.server = &http.Server{
 		Addr:    s.addr,
-		Handler: mux,
+		Handler: RateLimitMiddleware(mux),
 	}
 
 	log.Printf("Control API server listening on %s", s.addr)

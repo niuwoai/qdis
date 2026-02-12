@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-rc4] - 2025-02-13
+
+### Added
+- 安全防护：AUTH 暴力破解限制（5 次/分钟锁 5 分钟）
+- 安全防护：单 IP 连接数限制（50）
+- 安全防护：未认证命令限速（PING/AUTH/QUIT 20 次/秒）
+- 安全防护：API 按 IP 限速、请求体 1MB、空 token 拒绝
+- docs/SECURITY.md 安全说明文档
+
+### Changed
+- 未认证命令限速从 100 次/秒调整为 20 次/秒
+
 ## [1.0.0-rc3] - 2025-02-13
 
 ### Changed
