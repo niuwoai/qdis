@@ -5,7 +5,7 @@ import (
 )
 
 // cmdSAdd 处理 SADD 命令
-func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError("ERR wrong number of arguments for 'SADD' command")
 		return
@@ -18,18 +18,18 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, args []string) {
 	defer tenant.mu.Unlock()
 
 	// 检查 key 类型
-	if typ, exists := tenant.keys[key]; exists && typ != "set" {
+	if typ, exists := db.keys[key]; exists && typ != "set" {
 		conn.WriteError("ERR wrong type")
 		return
 	}
 
 	// 初始化 set
-	if _, ok := tenant.setKeys[key]; !ok {
-		tenant.setKeys[key] = make(map[string]struct{})
-		tenant.keys[key] = "set"
+	if _, ok := db.setKeys[key]; !ok {
+		db.setKeys[key] = make(map[string]struct{})
+		db.keys[key] = "set"
 	}
 
-	set := tenant.setKeys[key]
+	set := db.setKeys[key]
 	added := 0
 
 	// 计算内存变化
@@ -52,7 +52,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdSRem 处理 SREM 命令
-func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError("ERR wrong number of arguments for 'SREM' command")
 		return
@@ -64,7 +64,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	set, ok := tenant.setKeys[key]
+	set, ok := db.setKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -81,8 +81,8 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	if len(set) == 0 {
-		delete(tenant.setKeys, key)
-		delete(tenant.keys, key)
+		delete(db.setKeys, key)
+		delete(db.keys, key)
 	}
 
 	tenant.usedBytes -= freedBytes
@@ -94,7 +94,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdSMembers 处理 SMEMBERS 命令
-func (s *Server) cmdSMembers(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'SMEMBERS' command")
 		return
@@ -103,15 +103,15 @@ func (s *Server) cmdSMembers(conn redcon.Conn, tenant *TenantStore, args []strin
 	key := args[0]
 	
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteArray(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	set, ok := tenant.setKeys[key]
+	set, ok := db.setKeys[key]
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -129,7 +129,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, tenant *TenantStore, args []strin
 }
 
 // cmdSIsMember 处理 SISMEMBER 命令
-func (s *Server) cmdSIsMember(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
 		conn.WriteError("ERR wrong number of arguments for 'SISMEMBER' command")
 		return
@@ -139,15 +139,15 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, tenant *TenantStore, args []stri
 	member := args[1]
 
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	set, ok := tenant.setKeys[key]
+	set, ok := db.setKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -161,7 +161,7 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, tenant *TenantStore, args []stri
 }
 
 // cmdSCard 处理 SCARD 命令
-func (s *Server) cmdSCard(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'SCARD' command")
 		return
@@ -169,15 +169,15 @@ func (s *Server) cmdSCard(conn redcon.Conn, tenant *TenantStore, args []string) 
 
 	key := args[0]
 
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	set, ok := tenant.setKeys[key]
+	set, ok := db.setKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return

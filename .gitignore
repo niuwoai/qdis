@@ -1,5 +1,5 @@
-# 可执行文件
-qlite-redis
+# 可执行文件（仅根目录构建产物，不影响 cmd/qlite-redis/ 源码）
+/qlite-redis
 *.exe
 
 # 持久化文件

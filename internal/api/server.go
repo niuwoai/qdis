@@ -1,10 +1,11 @@
 package api
 
 import (
-	"log"
 	"net/http"
 	"strings"
 
+	"qlite-redis/config"
+	"qlite-redis/internal/logger"
 	"qlite-redis/internal/redis"
 )
 
@@ -14,6 +15,7 @@ type Server struct {
 	token   string
 	manager *redis.TenantManager
 	redisPort string
+	version string
 	server  *http.Server
 }
 
@@ -24,6 +26,7 @@ func NewServer(addr, token string, manager *redis.TenantManager, redisPort strin
 		token:     token,
 		manager:   manager,
 		redisPort: redisPort,
+		version:   config.Version,
 	}
 }
 
@@ -67,13 +70,19 @@ func (s *Server) Start() error {
 
 	mux.Handle("/api/v1/", apiHandler)
 
-	// 全局限速（含 health）
+	// 版本号 + 限速 + 请求日志（便于收集与审计）
+	versionHeader := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-QLite-Version", s.version)
+			h.ServeHTTP(w, r)
+		})
+	}
 	s.server = &http.Server{
 		Addr:    s.addr,
-		Handler: RateLimitMiddleware(mux),
+		Handler: versionHeader(LoggingMiddleware(RateLimitMiddleware(mux))),
 	}
 
-	log.Printf("Control API server listening on %s", s.addr)
+	logger.Info("Control API server listening", "addr", s.addr)
 	return s.server.ListenAndServe()
 }
 

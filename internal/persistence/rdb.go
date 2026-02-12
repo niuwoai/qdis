@@ -3,11 +3,11 @@ package persistence
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"sync"
 	"time"
 
+	"qlite-redis/internal/logger"
 	"qlite-redis/internal/redis"
 )
 
@@ -39,7 +39,7 @@ func (r *RDB) Start() {
 			select {
 			case <-r.ticker.C:
 				if err := r.Dump(); err != nil {
-					log.Printf("Error dumping RDB: %v", err)
+					logger.Error("error dumping RDB", "error", err, "path", r.path)
 				}
 			case <-r.stopCh:
 				return
@@ -61,9 +61,9 @@ func (r *RDB) Stop() {
 	}
 	// 最后保存一次
 	if err := r.Dump(); err != nil {
-		log.Printf("Error dumping RDB on stop: %v", err)
+		logger.Error("error dumping RDB on stop", "error", err, "path", r.path)
 	} else {
-		log.Printf("RDB dumped successfully to %s", r.path)
+		logger.Info("RDB dumped successfully", "path", r.path)
 	}
 }
 
@@ -89,62 +89,64 @@ func (r *RDB) Dump() error {
 
 		tenant.RLock()
 		data := TenantData{
-			Password:       tenant.Password,
+			Password:         tenant.Password,
 			MemoryLimitBytes: tenant.GetMemoryLimit(),
 			QPSLimit:         tenant.GetQPSLimit(),
 			TPSLimit:         tenant.GetTPSLimit(),
-			StringKeys:     make(map[string]string),
-			HashKeys:       make(map[string]map[string]string),
-			ListKeys:       make(map[string][]string),
-			SetKeys:        make(map[string][]string),
-			SortedsetKeys:  make(map[string]map[string]float64),
-			TTL:            make(map[string]int64),
+			Databases:        make(map[int]DBData),
 		}
 
-		// 复制 string keys
-		for k, v := range tenant.GetStringKeys() {
-			data.StringKeys[k] = v
-		}
-
-		// 复制 hash keys
-		for k, v := range tenant.GetHashKeys() {
-			data.HashKeys[k] = make(map[string]string)
-			for fk, fv := range v {
-				data.HashKeys[k][fk] = fv
+		// 遍历 16 个 db 保存
+		for dbIdx := 0; dbIdx < redis.NumDBs; dbIdx++ {
+			db := tenant.GetDBForPersistence(dbIdx)
+			dbData := DBData{
+				StringKeys:    make(map[string]string),
+				HashKeys:      make(map[string]map[string]string),
+				ListKeys:      make(map[string][]string),
+				SetKeys:       make(map[string][]string),
+				SortedsetKeys: make(map[string]map[string]float64),
+				TTL:           make(map[string]int64),
 			}
-		}
 
-		// 复制 list keys
-		for k, v := range tenant.GetListKeys() {
-			data.ListKeys[k] = make([]string, len(v))
-			copy(data.ListKeys[k], v)
-		}
-
-		// 复制 set keys（转换为 []string）
-		for k, v := range tenant.GetSetKeys() {
-			members := make([]string, 0, len(v))
-			for member := range v {
-				members = append(members, member)
+			for k, v := range db.GetStringKeys() {
+				dbData.StringKeys[k] = v
 			}
-			data.SetKeys[k] = members
-		}
-
-		// 复制 sortedset keys
-		for k, v := range tenant.GetSortedsetKeys() {
-			data.SortedsetKeys[k] = make(map[string]float64)
-			for member, score := range v {
-				data.SortedsetKeys[k][member] = score
+			for k, v := range db.GetHashKeys() {
+				dbData.HashKeys[k] = make(map[string]string)
+				for fk, fv := range v {
+					dbData.HashKeys[k][fk] = fv
+				}
 			}
-		}
-
-		// 复制 TTL（转换为剩余秒数）
-		now := time.Now()
-		for k, expireTime := range tenant.GetTTL() {
-			if now.Before(expireTime) {
-				remaining := expireTime.Sub(now)
-				data.TTL[k] = int64(remaining.Seconds())
+			for k, v := range db.GetListKeys() {
+				dbData.ListKeys[k] = make([]string, len(v))
+				copy(dbData.ListKeys[k], v)
 			}
-			// 已过期的 TTL 不保存
+			for k, v := range db.GetSetKeys() {
+				members := make([]string, 0, len(v))
+				for member := range v {
+					members = append(members, member)
+				}
+				dbData.SetKeys[k] = members
+			}
+			for k, v := range db.GetSortedsetKeys() {
+				dbData.SortedsetKeys[k] = make(map[string]float64)
+				for member, score := range v {
+					dbData.SortedsetKeys[k][member] = score
+				}
+			}
+			now := time.Now()
+			for k, expireTime := range db.GetTTL() {
+				if now.Before(expireTime) {
+					remaining := expireTime.Sub(now)
+					dbData.TTL[k] = int64(remaining.Seconds())
+				}
+			}
+
+			// 仅保存非空 db
+			if len(dbData.StringKeys) > 0 || len(dbData.HashKeys) > 0 || len(dbData.ListKeys) > 0 ||
+				len(dbData.SetKeys) > 0 || len(dbData.SortedsetKeys) > 0 {
+				data.Databases[dbIdx] = dbData
+			}
 		}
 
 		tenant.RUnlock()
@@ -191,114 +193,176 @@ func (r *RDB) Load() error {
 
 	// 恢复租户数据
 	for instanceID, tenantData := range format.Tenants {
-		// 从持久化数据中恢复配额和密码
 		memoryLimit := tenantData.MemoryLimitBytes
 		if memoryLimit <= 0 {
-			memoryLimit = 67108864 // 默认 64MB（免费套餐）
+			memoryLimit = 67108864
 		}
 		qpsLimit := tenantData.QPSLimit
 		if qpsLimit <= 0 {
-			qpsLimit = 500 // 默认 500 QPS（免费套餐）
+			qpsLimit = 500
 		}
 		tpsLimit := tenantData.TPSLimit
 		if tpsLimit <= 0 {
-			tpsLimit = 100 // 默认 100 TPS（免费套餐）
+			tpsLimit = 100
 		}
 		password := tenantData.Password
-		if password == "" {
-			password = "" // 如果没有密码，保持为空（可能需要重新设置）
-		}
 
 		tenant := redis.NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
 		tenant.Lock()
 
-		keys := make(map[string]string)
-		stringKeys := make(map[string]string)
-		hashKeys := make(map[string]map[string]string)
-		listKeys := make(map[string][]string)
-		setKeys := make(map[string]map[string]struct{})
-		sortedsetKeys := make(map[string]redis.SortedSet)
-		ttl := make(map[string]time.Time)
-
-		// 恢复 string keys
-		for k, v := range tenantData.StringKeys {
-			keys[k] = "string"
-			stringKeys[k] = v
-		}
-
-		// 恢复 hash keys
-		for k, v := range tenantData.HashKeys {
-			keys[k] = "hash"
-			hashKeys[k] = v
-		}
-
-		// 恢复 list keys
-		for k, v := range tenantData.ListKeys {
-			keys[k] = "list"
-			listKeys[k] = v
-		}
-
-		// 恢复 set keys
-		for k, members := range tenantData.SetKeys {
-			keys[k] = "set"
-			set := make(map[string]struct{})
-			for _, member := range members {
-				set[member] = struct{}{}
-			}
-			setKeys[k] = set
-		}
-
-		// 恢复 sortedset keys
-		for k, v := range tenantData.SortedsetKeys {
-			keys[k] = "zset"
-			zset := make(redis.SortedSet)
-			for member, score := range v {
-				zset[member] = score
-			}
-			sortedsetKeys[k] = zset
-		}
-
-		// 恢复 TTL（转换为绝对时间）
 		now := time.Now()
-		for k, seconds := range tenantData.TTL {
-			if seconds > 0 {
-				ttl[k] = now.Add(time.Duration(seconds) * time.Second)
-			}
-			// seconds <= 0 表示已过期，不恢复
-		}
-
-		tenant.SetKeys(keys)
-		tenant.SetStringKeys(stringKeys)
-		tenant.SetHashKeys(hashKeys)
-		tenant.SetListKeys(listKeys)
-		tenant.SetSetKeys(setKeys)
-		tenant.SetSortedsetKeys(sortedsetKeys)
-		tenant.SetTTL(ttl)
-
-		// 重新计算内存使用
 		var totalBytes int64
-		for k, v := range stringKeys {
-			totalBytes += tenant.EstimateMemory(k, v)
+
+		// 新格式：使用 Databases
+		if len(tenantData.Databases) > 0 {
+			for dbIdx, dbData := range tenantData.Databases {
+				if dbIdx < 0 || dbIdx >= redis.NumDBs {
+					continue
+				}
+				db := tenant.GetDBForPersistence(dbIdx)
+				keys := make(map[string]string)
+				stringKeys := make(map[string]string)
+				hashKeys := make(map[string]map[string]string)
+				listKeys := make(map[string][]string)
+				setKeys := make(map[string]map[string]struct{})
+				sortedsetKeys := make(map[string]redis.SortedSet)
+				ttl := make(map[string]time.Time)
+
+				for k, v := range dbData.StringKeys {
+					keys[k] = "string"
+					stringKeys[k] = v
+				}
+				for k, v := range dbData.HashKeys {
+					keys[k] = "hash"
+					hashKeys[k] = v
+				}
+				for k, v := range dbData.ListKeys {
+					keys[k] = "list"
+					listKeys[k] = v
+				}
+				for k, members := range dbData.SetKeys {
+					keys[k] = "set"
+					set := make(map[string]struct{})
+					for _, member := range members {
+						set[member] = struct{}{}
+					}
+					setKeys[k] = set
+				}
+				for k, v := range dbData.SortedsetKeys {
+					keys[k] = "zset"
+					zset := make(redis.SortedSet)
+					for member, score := range v {
+						zset[member] = score
+					}
+					sortedsetKeys[k] = zset
+				}
+				for k, seconds := range dbData.TTL {
+					if seconds > 0 {
+						ttl[k] = now.Add(time.Duration(seconds) * time.Second)
+					}
+				}
+
+				db.SetKeys(keys)
+				db.SetStringKeys(stringKeys)
+				db.SetHashKeys(hashKeys)
+				db.SetListKeys(listKeys)
+				db.SetSetKeys(setKeys)
+				db.SetSortedsetKeys(sortedsetKeys)
+				db.SetTTL(ttl)
+
+				for k, v := range stringKeys {
+					totalBytes += tenant.EstimateMemory(k, v)
+				}
+				for k, v := range hashKeys {
+					totalBytes += tenant.EstimateMemory(k, v)
+				}
+				for k, v := range listKeys {
+					totalBytes += tenant.EstimateMemory(k, v)
+				}
+				for k, v := range setKeys {
+					totalBytes += tenant.EstimateMemory(k, v)
+				}
+				for k, v := range sortedsetKeys {
+					totalBytes += tenant.EstimateMemory(k, v)
+				}
+			}
+		} else {
+			// 兼容旧格式：无 Databases 时，数据在 db0
+			db := tenant.GetDBForPersistence(0)
+			keys := make(map[string]string)
+			stringKeys := make(map[string]string)
+			hashKeys := make(map[string]map[string]string)
+			listKeys := make(map[string][]string)
+			setKeys := make(map[string]map[string]struct{})
+			sortedsetKeys := make(map[string]redis.SortedSet)
+			ttl := make(map[string]time.Time)
+
+			for k, v := range tenantData.StringKeys {
+				keys[k] = "string"
+				stringKeys[k] = v
+			}
+			for k, v := range tenantData.HashKeys {
+				keys[k] = "hash"
+				hashKeys[k] = v
+			}
+			for k, v := range tenantData.ListKeys {
+				keys[k] = "list"
+				listKeys[k] = v
+			}
+			for k, members := range tenantData.SetKeys {
+				keys[k] = "set"
+				set := make(map[string]struct{})
+				for _, member := range members {
+					set[member] = struct{}{}
+				}
+				setKeys[k] = set
+			}
+			for k, v := range tenantData.SortedsetKeys {
+				keys[k] = "zset"
+				zset := make(redis.SortedSet)
+				for member, score := range v {
+					zset[member] = score
+				}
+				sortedsetKeys[k] = zset
+			}
+			for k, seconds := range tenantData.TTL {
+				if seconds > 0 {
+					ttl[k] = now.Add(time.Duration(seconds) * time.Second)
+				}
+			}
+
+			db.SetKeys(keys)
+			db.SetStringKeys(stringKeys)
+			db.SetHashKeys(hashKeys)
+			db.SetListKeys(listKeys)
+			db.SetSetKeys(setKeys)
+			db.SetSortedsetKeys(sortedsetKeys)
+			db.SetTTL(ttl)
+
+			for k, v := range stringKeys {
+				totalBytes += tenant.EstimateMemory(k, v)
+			}
+			for k, v := range hashKeys {
+				totalBytes += tenant.EstimateMemory(k, v)
+			}
+			for k, v := range listKeys {
+				totalBytes += tenant.EstimateMemory(k, v)
+			}
+			for k, v := range setKeys {
+				totalBytes += tenant.EstimateMemory(k, v)
+			}
+			for k, v := range sortedsetKeys {
+				totalBytes += tenant.EstimateMemory(k, v)
+			}
 		}
-		for k, v := range hashKeys {
-			totalBytes += tenant.EstimateMemory(k, v)
-		}
-		for k, v := range listKeys {
-			totalBytes += tenant.EstimateMemory(k, v)
-		}
-		for k, v := range setKeys {
-			totalBytes += tenant.EstimateMemory(k, v)
-		}
-		for k, v := range sortedsetKeys {
-			totalBytes += tenant.EstimateMemory(k, v)
-		}
+
 		tenant.SetUsedBytesUnsafe(totalBytes)
-
 		tenant.Unlock()
-
-		// 添加到管理器
 		r.manager.SetTenant(tenant)
 	}
 
+	if len(format.Tenants) > 0 {
+		logger.Info("RDB loaded", "tenant_count", len(format.Tenants), "path", r.path)
+	}
 	return nil
 }

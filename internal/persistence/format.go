@@ -13,14 +13,27 @@ type RDBFormat struct {
 
 // TenantData 租户数据
 type TenantData struct {
-	Password      string                         `json:"password"`
-	MemoryLimitBytes int64                       `json:"memory_limit_bytes"`
-	QPSLimit         int                         `json:"qps_limit"`
-	TPSLimit         int                         `json:"tps_limit"`
-	StringKeys    map[string]string              `json:"stringKeys"`
+	Password         string             `json:"password"`
+	MemoryLimitBytes int64              `json:"memory_limit_bytes"`
+	QPSLimit         int                `json:"qps_limit"`
+	TPSLimit         int                `json:"tps_limit"`
+	// Databases 16 个逻辑数据库 (0-15)，新格式
+	Databases map[int]DBData `json:"databases,omitempty"`
+	// 兼容旧格式：无 Databases 时，数据在 db0
+	StringKeys    map[string]string             `json:"stringKeys,omitempty"`
+	HashKeys      map[string]map[string]string  `json:"hashKeys,omitempty"`
+	ListKeys      map[string][]string          `json:"listKeys,omitempty"`
+	SetKeys       map[string][]string          `json:"setKeys,omitempty"` // 序列化为 []string
+	SortedsetKeys map[string]map[string]float64 `json:"sortedsetKeys,omitempty"`
+	TTL           map[string]int64              `json:"ttl,omitempty"` // 秒数
+}
+
+// DBData 单个逻辑数据库的数据
+type DBData struct {
+	StringKeys    map[string]string             `json:"stringKeys"`
 	HashKeys      map[string]map[string]string  `json:"hashKeys"`
-	ListKeys      map[string][]string            `json:"listKeys"`
-	SetKeys       map[string][]string            `json:"setKeys"` // 序列化为 []string
+	ListKeys      map[string][]string           `json:"listKeys"`
+	SetKeys       map[string][]string           `json:"setKeys"` // 序列化为 []string
 	SortedsetKeys map[string]map[string]float64 `json:"sortedsetKeys"`
-	TTL           map[string]int64               `json:"ttl"` // 秒数
+	TTL           map[string]int64              `json:"ttl"` // 秒数
 }

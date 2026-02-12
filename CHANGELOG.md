@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.1-rc1] - 2025-02-13
+
+### Added
+- 逻辑数据库：支持 SELECT 0–15 切换 16 个逻辑数据库
+- 持久化支持多 db：RDB 格式包含 Databases 字段，兼容旧单 db 格式
+- REST API 响应头 X-QLite-Version 标识版本号
+- docs/COMMAND-DB-AUDIT.md 命令与逻辑数据库使用说明
+- deploy/ 部署配置（systemd、env.example）
+
+### Changed
+- 内部架构：TenantStore 管理 16 个 RedisDB，按 selectedDB 路由
+- connCtx 增加 selectedDB，未认证时允许 SELECT
+
 ## [1.0.0-rc4] - 2025-02-13
 
 ### Added

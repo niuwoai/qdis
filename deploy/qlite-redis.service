@@ -1,0 +1,14 @@
+[Unit]
+Description=QLite Redis - Multi-tenant Redis Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/opt/qlite-redis/qlite-redis
+WorkingDirectory=/opt/qlite-redis
+EnvironmentFile=-/opt/qlite-redis/env
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

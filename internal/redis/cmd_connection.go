@@ -1,7 +1,11 @@
 package redis
 
 import (
+	"strconv"
+
 	"github.com/tidwall/redcon"
+
+	"qlite-redis/internal/logger"
 )
 
 // cmdAuth 处理 AUTH 命令
@@ -13,6 +17,7 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 
 	// AUTH 失败过多则锁定
 	if globalGuard.IsAuthLocked(conn.RemoteAddr()) {
+		logger.Warn("AUTH rejected: IP locked", "remote", conn.RemoteAddr())
 		conn.WriteError("ERR too many authentication failures, try again later")
 		return
 	}
@@ -48,6 +53,21 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 	// 认证成功，清除失败记录
 	globalGuard.RecordAuthSuccess(conn.RemoteAddr())
 	authenticate(conn, username)
+	conn.WriteString("OK")
+}
+
+// cmdSelect 处理 SELECT 命令（选择数据库 0-15）
+func (s *Server) cmdSelect(conn redcon.Conn, args []string) {
+	if len(args) != 1 {
+		conn.WriteError("ERR wrong number of arguments for 'SELECT' command")
+		return
+	}
+	dbIndex, err := strconv.Atoi(args[0])
+	if err != nil || dbIndex < 0 || dbIndex >= NumDBs {
+		conn.WriteError("ERR invalid DB index")
+		return
+	}
+	setSelectedDB(conn, dbIndex)
 	conn.WriteString("OK")
 }
 

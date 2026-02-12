@@ -11,6 +11,8 @@ type connCtx struct {
 	instanceID    string
 	authenticated bool
 	remoteAddr    string // 用于安全模块（连接关闭时减计数）
+	selectedDB    int    // 当前选中的数据库 0-15
+	responseMu    sync.Mutex // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
 }
 
 var (
@@ -52,6 +54,22 @@ func isAuthenticated(conn redcon.Conn) bool {
 func getInstanceID(conn redcon.Conn) string {
 	c := getConnCtx(conn)
 	return c.instanceID
+}
+
+// getSelectedDB 获取当前选中的数据库（0-15）
+func getSelectedDB(conn redcon.Conn) int {
+	c := getConnCtx(conn)
+	if c.selectedDB < 0 || c.selectedDB >= NumDBs {
+		return 0
+	}
+	return c.selectedDB
+}
+
+// setSelectedDB 设置当前选中的数据库
+func setSelectedDB(conn redcon.Conn, db int) {
+	c := getConnCtx(conn)
+	c.selectedDB = db
+	setConnCtx(conn, c)
 }
 
 // authenticate 认证连接

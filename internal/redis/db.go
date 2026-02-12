@@ -1,0 +1,172 @@
+package redis
+
+import (
+	"time"
+)
+
+// NumDBs 每个租户的数据库数量（0-15，兼容 Redis）
+const NumDBs = 16
+
+// RedisDB 单个逻辑数据库（keyspace）
+type RedisDB struct {
+	tenant *TenantStore
+
+	keys         map[string]string
+	stringKeys   map[string]string
+	hashKeys     map[string]map[string]string
+	listKeys     map[string][]string
+	setKeys      map[string]map[string]struct{}
+	sortedsetKeys map[string]SortedSet
+	ttl          map[string]time.Time
+}
+
+// newRedisDB 创建新的逻辑数据库
+func newRedisDB(tenant *TenantStore) *RedisDB {
+	return &RedisDB{
+		tenant:       tenant,
+		keys:         make(map[string]string),
+		stringKeys:   make(map[string]string),
+		hashKeys:     make(map[string]map[string]string),
+		listKeys:     make(map[string][]string),
+		setKeys:     make(map[string]map[string]struct{}),
+		sortedsetKeys: make(map[string]SortedSet),
+		ttl:          make(map[string]time.Time),
+	}
+}
+
+// GetKeyType 获取 key 的类型
+func (db *RedisDB) GetKeyType(key string) string {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+	if typ, ok := db.keys[key]; ok {
+		return typ
+	}
+	return ""
+}
+
+// KeyExists 检查 key 是否存在
+func (db *RedisDB) KeyExists(key string) bool {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+	_, ok := db.keys[key]
+	return ok
+}
+
+// DeleteKey 删除 key
+func (db *RedisDB) DeleteKey(key string) bool {
+	db.tenant.mu.Lock()
+	defer db.tenant.mu.Unlock()
+	return db.deleteKeyUnsafe(key)
+}
+
+// IsKeyExpired 检查键是否过期
+func (db *RedisDB) IsKeyExpired(key string) bool {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+	if expireTime, ok := db.ttl[key]; ok {
+		return time.Now().After(expireTime)
+	}
+	return false
+}
+
+// CheckAndDeleteExpired 检查并删除过期键（调用方需未持锁，内部会加锁）
+func (db *RedisDB) CheckAndDeleteExpired(key string) bool {
+	db.tenant.mu.Lock()
+	defer db.tenant.mu.Unlock()
+	if expireTime, ok := db.ttl[key]; ok {
+		if time.Now().After(expireTime) {
+			db.deleteKeyUnsafe(key)
+			return true
+		}
+	}
+	return false
+}
+
+// deleteKeyUnsafe 删除 key，调用方必须已持有 tenant 写锁
+func (db *RedisDB) deleteKeyUnsafe(key string) bool {
+	typ, exists := db.keys[key]
+	if !exists {
+		return false
+	}
+	var freedBytes int64
+	freedBytes += int64(len(key))
+	switch typ {
+	case "string":
+		if val, ok := db.stringKeys[key]; ok {
+			freedBytes += int64(len(val))
+			delete(db.stringKeys, key)
+		}
+	case "hash":
+		if hash, ok := db.hashKeys[key]; ok {
+			for k, v := range hash {
+				freedBytes += int64(len(k) + len(v))
+			}
+			delete(db.hashKeys, key)
+		}
+	case "list":
+		if list, ok := db.listKeys[key]; ok {
+			for _, v := range list {
+				freedBytes += int64(len(v))
+			}
+			delete(db.listKeys, key)
+		}
+	case "set":
+		if set, ok := db.setKeys[key]; ok {
+			for k := range set {
+				freedBytes += int64(len(k))
+			}
+			delete(db.setKeys, key)
+		}
+	case "zset":
+		if zset, ok := db.sortedsetKeys[key]; ok {
+			for k := range zset {
+				freedBytes += int64(len(k))
+			}
+			freedBytes += int64(len(zset) * 8)
+			delete(db.sortedsetKeys, key)
+		}
+	}
+	delete(db.keys, key)
+	delete(db.ttl, key)
+	db.tenant.usedBytes -= freedBytes
+	if db.tenant.usedBytes < 0 {
+		db.tenant.usedBytes = 0
+	}
+	return true
+}
+
+// GetKeyCount 获取当前 db 的 key 数量
+func (db *RedisDB) GetKeyCount() int {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+	return len(db.keys)
+}
+
+// cleanExpiredKeysUnsafe 清理当前 db 的过期键，调用方需未持锁
+func (db *RedisDB) cleanExpiredKeysUnsafe() {
+	db.tenant.mu.Lock()
+	defer db.tenant.mu.Unlock()
+	now := time.Now()
+	for key, expireTime := range db.ttl {
+		if now.After(expireTime) {
+			db.deleteKeyUnsafe(key)
+		}
+	}
+}
+
+// 持久化用 Accessors（调用方需持有 tenant 锁）
+func (db *RedisDB) GetKeys() map[string]string       { return db.keys }
+func (db *RedisDB) GetStringKeys() map[string]string { return db.stringKeys }
+func (db *RedisDB) GetHashKeys() map[string]map[string]string { return db.hashKeys }
+func (db *RedisDB) GetListKeys() map[string][]string { return db.listKeys }
+func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} { return db.setKeys }
+func (db *RedisDB) GetSortedsetKeys() map[string]SortedSet { return db.sortedsetKeys }
+func (db *RedisDB) GetTTL() map[string]time.Time     { return db.ttl }
+
+func (db *RedisDB) SetKeys(keys map[string]string)       { db.keys = keys }
+func (db *RedisDB) SetStringKeys(m map[string]string)     { db.stringKeys = m }
+func (db *RedisDB) SetHashKeys(m map[string]map[string]string) { db.hashKeys = m }
+func (db *RedisDB) SetListKeys(m map[string][]string)     { db.listKeys = m }
+func (db *RedisDB) SetSetKeys(m map[string]map[string]struct{}) { db.setKeys = m }
+func (db *RedisDB) SetSortedsetKeys(m map[string]SortedSet) { db.sortedsetKeys = m }
+func (db *RedisDB) SetTTL(m map[string]time.Time)     { db.ttl = m }

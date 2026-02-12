@@ -41,6 +41,8 @@ export PERSISTENCE_INTERVAL=5
 | CONTROL_TOKEN | - | 控制 API 认证 token |
 | PERSISTENCE_PATH | ./dump.rdb | RDB 快照路径 |
 | PERSISTENCE_INTERVAL | 5 | 快照间隔（分钟） |
+| LOG_LEVEL | info | 日志级别（debug/info/warn/error） |
+| LOG_FORMAT | json | 日志格式（json 生产推荐，text 开发可读） |
 
 ## 使用示例
 

@@ -7,25 +7,20 @@ import (
 )
 
 // cmdHGet 处理 HGET 命令
-func (s *Server) cmdHGet(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
 		conn.WriteError("ERR wrong number of arguments for 'HGET' command")
 		return
 	}
-
 	key := args[0]
 	field := args[1]
-
-	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteNull()
 		return
 	}
-
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
-
-	hash, ok := tenant.hashKeys[key]
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+	hash, ok := db.hashKeys[key]
 	if !ok {
 		conn.WriteNull()
 		return
@@ -41,31 +36,24 @@ func (s *Server) cmdHGet(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdHSet 处理 HSET 命令
-func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 || len(args)%2 != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'HSET' command")
 		return
 	}
-
 	key := args[0]
 	pairs := args[1:]
-
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-
-	// 检查 key 类型
-	if typ, exists := tenant.keys[key]; exists && typ != "hash" {
+	if typ, exists := db.keys[key]; exists && typ != "hash" {
 		conn.WriteError("ERR wrong type")
 		return
 	}
-
-	// 初始化 hash
-	if _, ok := tenant.hashKeys[key]; !ok {
-		tenant.hashKeys[key] = make(map[string]string)
-		tenant.keys[key] = "hash"
+	if _, ok := db.hashKeys[key]; !ok {
+		db.hashKeys[key] = make(map[string]string)
+		db.keys[key] = "hash"
 	}
-
-	hash := tenant.hashKeys[key]
+	hash := db.hashKeys[key]
 	added := 0
 
 	// 计算内存变化
@@ -87,35 +75,28 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, args []string) {
 		hash[field] = value
 	}
 
-	// 检查内存限制
 	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
-
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
 }
 
 // cmdHGetAll 处理 HGETALL 命令
-func (s *Server) cmdHGetAll(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'HGETALL' command")
 		return
 	}
-
 	key := args[0]
-	
-	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteArray(0)
 		return
 	}
-
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
-
-	hash, ok := tenant.hashKeys[key]
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+	hash, ok := db.hashKeys[key]
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -129,25 +110,20 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, tenant *TenantStore, args []string
 }
 
 // cmdHDel 处理 HDEL 命令
-func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError("ERR wrong number of arguments for 'HDEL' command")
 		return
 	}
-
 	key := args[0]
 	fields := args[1:]
-
-	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)
 		return
 	}
-
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-
-	hash, ok := tenant.hashKeys[key]
+	hash, ok := db.hashKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -164,10 +140,9 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	if len(hash) == 0 {
-		delete(tenant.hashKeys, key)
-		delete(tenant.keys, key)
+		delete(db.hashKeys, key)
+		delete(db.keys, key)
 	}
-
 	tenant.usedBytes -= freedBytes
 	if tenant.usedBytes < 0 {
 		tenant.usedBytes = 0
@@ -177,12 +152,11 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdHIncrBy 处理 HINCRBY 命令
-func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
 		conn.WriteError("ERR wrong number of arguments for 'HINCRBY' command")
 		return
 	}
-
 	key := args[0]
 	field := args[1]
 	incr, err := strconv.ParseInt(args[2], 10, 64)
@@ -190,23 +164,17 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, args []string
 		conn.WriteError("ERR value is not an integer or out of range")
 		return
 	}
-
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-
-	// 检查 key 类型
-	if typ, exists := tenant.keys[key]; exists && typ != "hash" {
+	if typ, exists := db.keys[key]; exists && typ != "hash" {
 		conn.WriteError("ERR wrong type")
 		return
 	}
-
-	// 初始化 hash
-	if _, ok := tenant.hashKeys[key]; !ok {
-		tenant.hashKeys[key] = make(map[string]string)
-		tenant.keys[key] = "hash"
+	if _, ok := db.hashKeys[key]; !ok {
+		db.hashKeys[key] = make(map[string]string)
+		db.keys[key] = "hash"
 	}
-
-	hash := tenant.hashKeys[key]
+	hash := db.hashKeys[key]
 
 	var val int64
 	if strVal, exists := hash[field]; exists {

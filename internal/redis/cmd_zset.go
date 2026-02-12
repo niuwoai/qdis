@@ -8,7 +8,7 @@ import (
 )
 
 // cmdZAdd 处理 ZADD 命令
-func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 || len(args)%2 != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'ZADD' command")
 		return
@@ -21,18 +21,18 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, args []string) {
 	defer tenant.mu.Unlock()
 
 	// 检查 key 类型
-	if typ, exists := tenant.keys[key]; exists && typ != "zset" {
+	if typ, exists := db.keys[key]; exists && typ != "zset" {
 		conn.WriteError("ERR wrong type")
 		return
 	}
 
 	// 初始化 zset
-	if _, ok := tenant.sortedsetKeys[key]; !ok {
-		tenant.sortedsetKeys[key] = make(SortedSet)
-		tenant.keys[key] = "zset"
+	if _, ok := db.sortedsetKeys[key]; !ok {
+		db.sortedsetKeys[key] = make(SortedSet)
+		db.keys[key] = "zset"
 	}
 
-	zset := tenant.sortedsetKeys[key]
+	zset := db.sortedsetKeys[key]
 	added := 0
 
 	// 计算内存变化
@@ -68,7 +68,7 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdZRange 处理 ZRANGE 命令
-func (s *Server) cmdZRange(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdZRange(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 3 {
 		conn.WriteError("ERR wrong number of arguments for 'ZRANGE' command")
 		return
@@ -93,15 +93,15 @@ func (s *Server) cmdZRange(conn redcon.Conn, tenant *TenantStore, args []string)
 	}
 
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteArray(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	zset, ok := tenant.sortedsetKeys[key]
+	zset, ok := db.sortedsetKeys[key]
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -164,7 +164,7 @@ func (s *Server) cmdZRange(conn redcon.Conn, tenant *TenantStore, args []string)
 }
 
 // cmdZRem 处理 ZREM 命令
-func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError("ERR wrong number of arguments for 'ZREM' command")
 		return
@@ -174,7 +174,7 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 	members := args[1:]
 
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)
 		return
 	}
@@ -182,7 +182,7 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	zset, ok := tenant.sortedsetKeys[key]
+	zset, ok := db.sortedsetKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -199,8 +199,8 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	if len(zset) == 0 {
-		delete(tenant.sortedsetKeys, key)
-		delete(tenant.keys, key)
+		delete(db.sortedsetKeys, key)
+		delete(db.keys, key)
 	}
 
 	tenant.usedBytes -= freedBytes
@@ -212,24 +212,24 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdZCard 处理 ZCARD 命令
-func (s *Server) cmdZCard(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdZCard(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'ZCARD' command")
 		return
 	}
 
 	key := args[0]
-	
+
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	zset, ok := tenant.sortedsetKeys[key]
+	zset, ok := db.sortedsetKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return

@@ -35,6 +35,7 @@ class TestSuite
     test_update_memory_below_used
     test_get_stats
     test_redis_full_commands
+    test_select_logic_database
     test_multi_tenant_isolation
     test_delete_tenant
     test_delete_nonexistent_tenant
@@ -153,8 +154,7 @@ class TestSuite
     # 先写入一些数据
     begin
       require 'redis'
-      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT)
-      redis.auth(TEST_INSTANCE_ID, 'newpass123')
+      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, username: TEST_INSTANCE_ID, password: 'newpass123')
       redis.set('large', 'x' * 1000)
       redis.close
     rescue LoadError
@@ -183,8 +183,7 @@ class TestSuite
 
   def redis_client(instance_id, password)
     require 'redis'
-    r = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, timeout: 5)
-    r.auth(instance_id, password)
+    r = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, timeout: 5, username: instance_id, password: password)
     r
   end
 
@@ -319,6 +318,54 @@ class TestSuite
       log_info("安装: gem install redis")
     rescue => e
       log_error("Redis 命令测试失败: #{e.message}")
+      @failed += 1
+    end
+  end
+
+  def test_select_logic_database
+    log_info("\n测试: SELECT 逻辑数据库 (0-15)")
+    begin
+      redis = redis_client(TEST_INSTANCE_ID, 'newpass123')
+
+      # 默认 db0
+      redis.set('db0_key', 'in_db0')
+      assert(redis.get('db0_key') == 'in_db0', "db0 写入/读取")
+      assert(redis.dbsize.to_i >= 1, "db0 DBSIZE >= 1")
+
+      # SELECT 1，写入 db1
+      redis.select(1)
+      redis.set('db1_key', 'in_db1')
+      assert(redis.get('db1_key') == 'in_db1', "db1 写入/读取")
+      assert(redis.dbsize.to_i >= 1, "db1 DBSIZE >= 1")
+
+      # db1 不应看到 db0 的 key
+      assert(redis.get('db0_key').nil?, "db1 看不到 db0 的 key")
+
+      # 切回 db0，应看到 db0 的 key，看不到 db1 的 key
+      redis.select(0)
+      assert(redis.get('db0_key') == 'in_db0', "db0 仍可读 db0_key")
+      assert(redis.get('db1_key').nil?, "db0 看不到 db1 的 key")
+
+      # SELECT 15 边界
+      redis.select(15)
+      redis.set('db15_key', 'in_db15')
+      assert(redis.get('db15_key') == 'in_db15', "db15 写入/读取")
+
+      # SELECT 无效索引应报错（redis gem 抛出 Redis::CommandError）
+      begin
+        redis.select(16)
+        assert(false, "SELECT 16 应返回错误")
+      rescue Redis::CommandError => e
+        assert(e.message.include?('invalid') || e.message.include?('ERR'), "SELECT 16 返回错误: #{e.message}")
+      end
+
+      redis.close
+      log_success("SELECT 逻辑数据库测试通过")
+    rescue LoadError
+      log_warn("redis gem 未安装，跳过 SELECT 逻辑数据库测试")
+      log_info("安装: gem install redis")
+    rescue => e
+      log_error("SELECT 逻辑数据库测试失败: #{e.message}")
       @failed += 1
     end
   end

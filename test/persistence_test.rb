@@ -91,8 +91,7 @@ class PersistenceTest
 
     begin
       require 'redis'
-      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT)
-      redis.auth(tenant[:id], tenant[:password])
+      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, username: tenant[:id], password: tenant[:password])
 
       # 大量 String
       KEY_COUNT.times do |i|
@@ -133,6 +132,12 @@ class PersistenceTest
       end
       redis.expire('zset_0', 3600)
 
+      # 逻辑数据库：在 db1 写入额外数据（用于验证多 db 持久化）
+      redis.select(1)
+      redis.set('db1_persist_key', "db1_value_#{tenant[:id]}")
+      redis.hset('db1_hash', 'f1', 'v1')
+      redis.select(0) # 恢复默认 db
+
       redis.close
       log_success("租户 #{tenant[:id]} 数据写入完成 (#{KEY_COUNT} keys x 5 类型)")
     rescue LoadError
@@ -146,8 +151,7 @@ class PersistenceTest
     return unless redis_available?
 
     begin
-      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT)
-      redis.auth(tenant[:id], tenant[:password])
+      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, username: tenant[:id], password: tenant[:password])
 
       READ_ROUNDS.times do |round|
         KEY_COUNT.times do |i|
@@ -181,8 +185,7 @@ class PersistenceTest
     return unless redis_available?
 
     begin
-      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT)
-      redis.auth(tenant[:id], tenant[:password])
+      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, username: tenant[:id], password: tenant[:password])
 
       str_ok = (0...KEY_COUNT).all? { |i| redis.get("str_#{i}") == "string_value_#{i}_#{tenant[:id]}" }
       assert(str_ok, "租户 #{tenant[:id]} 全部 #{KEY_COUNT} 个 string 正确")
@@ -201,6 +204,13 @@ class PersistenceTest
 
       ttl = redis.ttl('str_0')
       assert(ttl > 0 && ttl <= 3600, "租户 #{tenant[:id]} TTL 正确 (#{ttl})")
+
+      # 验证 db1 持久化数据
+      redis.select(1)
+      db1_val = redis.get('db1_persist_key')
+      assert(db1_val == "db1_value_#{tenant[:id]}", "租户 #{tenant[:id]} db1 string 持久化正确")
+      assert(redis.hget('db1_hash', 'f1') == 'v1', "租户 #{tenant[:id]} db1 hash 持久化正确")
+      redis.select(0)
 
       redis.close
       log_success("租户 #{tenant[:id]} 数据完整性验证通过")

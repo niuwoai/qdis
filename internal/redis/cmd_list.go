@@ -7,7 +7,7 @@ import (
 )
 
 // cmdLPush 处理 LPUSH 命令
-func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError("ERR wrong number of arguments for 'LPUSH' command")
 		return
@@ -20,18 +20,18 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, args []string) 
 	defer tenant.mu.Unlock()
 
 	// 检查 key 类型
-	if typ, exists := tenant.keys[key]; exists && typ != "list" {
+	if typ, exists := db.keys[key]; exists && typ != "list" {
 		conn.WriteError("ERR wrong type")
 		return
 	}
 
 	// 初始化 list
-	if _, ok := tenant.listKeys[key]; !ok {
-		tenant.listKeys[key] = make([]string, 0)
-		tenant.keys[key] = "list"
+	if _, ok := db.listKeys[key]; !ok {
+		db.listKeys[key] = make([]string, 0)
+		db.keys[key] = "list"
 	}
 
-	list := tenant.listKeys[key]
+	list := db.listKeys[key]
 
 	// 计算内存变化
 	var totalDelta int64
@@ -48,14 +48,14 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, args []string) 
 	for _, val := range values {
 		list = append([]string{val}, list...)
 	}
-	tenant.listKeys[key] = list
+	db.listKeys[key] = list
 	tenant.usedBytes += totalDelta
 
 	conn.WriteInt(len(list))
 }
 
 // cmdRPush 处理 RPUSH 命令
-func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError("ERR wrong number of arguments for 'RPUSH' command")
 		return
@@ -68,18 +68,18 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, args []string) 
 	defer tenant.mu.Unlock()
 
 	// 检查 key 类型
-	if typ, exists := tenant.keys[key]; exists && typ != "list" {
+	if typ, exists := db.keys[key]; exists && typ != "list" {
 		conn.WriteError("ERR wrong type")
 		return
 	}
 
 	// 初始化 list
-	if _, ok := tenant.listKeys[key]; !ok {
-		tenant.listKeys[key] = make([]string, 0)
-		tenant.keys[key] = "list"
+	if _, ok := db.listKeys[key]; !ok {
+		db.listKeys[key] = make([]string, 0)
+		db.keys[key] = "list"
 	}
 
-	list := tenant.listKeys[key]
+	list := db.listKeys[key]
 
 	// 计算内存变化
 	var totalDelta int64
@@ -94,14 +94,14 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, args []string) 
 
 	// 从尾部插入
 	list = append(list, values...)
-	tenant.listKeys[key] = list
+	db.listKeys[key] = list
 	tenant.usedBytes += totalDelta
 
 	conn.WriteInt(len(list))
 }
 
 // cmdLPop 处理 LPOP 命令
-func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'LPOP' command")
 		return
@@ -110,7 +110,7 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 	key := args[0]
 	
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteNull()
 		return
 	}
@@ -118,7 +118,7 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	list, ok := tenant.listKeys[key]
+	list, ok := db.listKeys[key]
 	if !ok || len(list) == 0 {
 		conn.WriteNull()
 		return
@@ -126,11 +126,11 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 
 	val := list[0]
 	list = list[1:]
-	tenant.listKeys[key] = list
+	db.listKeys[key] = list
 
 	if len(list) == 0 {
-		delete(tenant.listKeys, key)
-		delete(tenant.keys, key)
+		delete(db.listKeys, key)
+		delete(db.keys, key)
 	}
 
 	tenant.usedBytes -= int64(len(val))
@@ -142,7 +142,7 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdRPop 处理 RPOP 命令
-func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'RPOP' command")
 		return
@@ -151,7 +151,7 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 	key := args[0]
 	
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteNull()
 		return
 	}
@@ -159,7 +159,7 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	list, ok := tenant.listKeys[key]
+	list, ok := db.listKeys[key]
 	if !ok || len(list) == 0 {
 		conn.WriteNull()
 		return
@@ -167,11 +167,11 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 
 	val := list[len(list)-1]
 	list = list[:len(list)-1]
-	tenant.listKeys[key] = list
+	db.listKeys[key] = list
 
 	if len(list) == 0 {
-		delete(tenant.listKeys, key)
-		delete(tenant.keys, key)
+		delete(db.listKeys, key)
+		delete(db.keys, key)
 	}
 
 	tenant.usedBytes -= int64(len(val))
@@ -183,7 +183,7 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 }
 
 // cmdLRange 处理 LRANGE 命令
-func (s *Server) cmdLRange(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdLRange(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 3 {
 		conn.WriteError("ERR wrong number of arguments for 'LRANGE' command")
 		return
@@ -203,15 +203,15 @@ func (s *Server) cmdLRange(conn redcon.Conn, tenant *TenantStore, args []string)
 	}
 
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteArray(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	list, ok := tenant.listKeys[key]
+	list, ok := db.listKeys[key]
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -249,7 +249,7 @@ func (s *Server) cmdLRange(conn redcon.Conn, tenant *TenantStore, args []string)
 }
 
 // cmdLLen 处理 LLEN 命令
-func (s *Server) cmdLLen(conn redcon.Conn, tenant *TenantStore, args []string) {
+func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
 		conn.WriteError("ERR wrong number of arguments for 'LLEN' command")
 		return
@@ -258,15 +258,15 @@ func (s *Server) cmdLLen(conn redcon.Conn, tenant *TenantStore, args []string) {
 	key := args[0]
 	
 	// 检查是否过期
-	if tenant.checkAndDeleteExpired(key) {
+	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)
 		return
 	}
 
-	tenant.mu.RLock()
-	defer tenant.mu.RUnlock()
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	list, ok := tenant.listKeys[key]
+	list, ok := db.listKeys[key]
 	if !ok {
 		conn.WriteInt(0)
 		return

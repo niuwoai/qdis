@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"qlite-redis/internal/logger"
 	"qlite-redis/internal/redis"
 )
 
@@ -125,6 +126,7 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp)
+	logger.Info("tenant created", "instance_id", req.InstanceID)
 }
 
 // DeleteTenant 删除租户
@@ -157,6 +159,7 @@ func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+	logger.Info("tenant deleted", "instance_id", instanceID)
 }
 
 // GetTenant 查询租户

@@ -7,10 +7,12 @@
 | 文档 | 说明 |
 |------|------|
 | [REDIS-REQUIREMENTS.md](REDIS-REQUIREMENTS.md) | 需求与架构设计总览 |
+| [API.md](API.md) | REST API 完整文档（含认证说明） |
 | [FREE-TIER-LIMITS.md](FREE-TIER-LIMITS.md) | 免费套餐限制说明（64MB、500 QPS、100 TPS） |
 | [FIX_PLAN.md](FIX_PLAN.md) | TTL 内存泄漏与持久化修复计划 |
 | [MEMORY_LEAK_REVIEW.md](MEMORY_LEAK_REVIEW.md) | 内存泄漏与长期运行自检报告 |
 | [SECURITY.md](SECURITY.md) | 安全防护说明（DDoS、暴力破解等） |
+| [LOGGING.md](LOGGING.md) | 日志配置与收集说明 |
 
 ## 快速参考
 
