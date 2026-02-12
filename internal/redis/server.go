@@ -45,6 +45,8 @@ func (s *Server) Start() error {
 		func(conn redcon.Conn) bool {
 			// 连接建立时初始化上下文
 			setConnCtx(conn, &connCtx{authenticated: false})
+			// 发送欢迎语（redis-cli 连接后会显示）
+			conn.WriteString("Welcome to QLite Redis - https://qlite.cloud (Free MySQL and Redis)")
 			return true
 		},
 		func(conn redcon.Conn, err error) {
