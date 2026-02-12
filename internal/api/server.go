@@ -44,6 +44,8 @@ func (s *Server) Start() error {
 				handlers.GetTenantStats(w, r)
 			} else if r.Method == http.MethodGet {
 				handlers.GetTenant(w, r)
+			} else if r.Method == http.MethodPatch {
+				handlers.UpdateTenant(w, r)
 			} else if r.Method == http.MethodDelete {
 				handlers.DeleteTenant(w, r)
 			} else {

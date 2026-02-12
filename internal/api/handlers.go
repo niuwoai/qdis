@@ -16,6 +16,13 @@ type CreateTenantRequest struct {
 	QPSLimit        int    `json:"qps_limit"`
 }
 
+// UpdateTenantRequest 更新租户请求
+type UpdateTenantRequest struct {
+	MemoryLimitBytes *int64  `json:"memory_limit_bytes,omitempty"`
+	QPSLimit         *int    `json:"qps_limit,omitempty"`
+	Password         *string `json:"password,omitempty"`
+}
+
 // TenantResponse 租户响应
 type TenantResponse struct {
 	InstanceID      string    `json:"instance_id"`
@@ -216,6 +223,82 @@ func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
 		MemoryLimitBytes: tenant.GetMemoryLimit(),
 		KeyCount:        tenant.GetKeyCount(),
 		QPSLimit:        tenant.GetQPSLimit(),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
+}
+
+// UpdateTenant 更新租户配额
+func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	instanceID := r.URL.Path[len("/api/v1/tenants/"):]
+	if instanceID == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "instance_id is required"})
+		return
+	}
+
+	tenant, err := h.manager.GetTenant(instanceID)
+	if err != nil {
+		if err == redis.ErrTenantNotFound {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "tenant not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	var req UpdateTenantRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	// 验证内存限制
+	if req.MemoryLimitBytes != nil {
+		currentUsed := tenant.GetUsedBytes()
+		if *req.MemoryLimitBytes < currentUsed {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":      "memory_limit_bytes cannot be less than current used bytes",
+				"used_bytes": currentUsed,
+			})
+			return
+		}
+		tenant.SetMemoryLimit(*req.MemoryLimitBytes)
+	}
+
+	// 更新 QPS 限制
+	if req.QPSLimit != nil {
+		tenant.SetQPSLimit(*req.QPSLimit)
+	}
+
+	// 更新密码
+	if req.Password != nil {
+		tenant.SetPassword(*req.Password)
+	}
+
+	// 返回更新后的租户信息
+	resp := TenantResponse{
+		InstanceID:      tenant.InstanceID,
+		MemoryLimitBytes: tenant.GetMemoryLimit(),
+		QPSLimit:        tenant.GetQPSLimit(),
+		Status:          "active",
+		CreatedAt:       tenant.CreatedAt,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
