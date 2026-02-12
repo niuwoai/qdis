@@ -1,11 +1,11 @@
 # QLite Redis - 多租户 Redis 服务
 
-基于 [REDIS-REQUIREMENTS.md](docs/REDIS-REQUIREMENTS.md) 实现的多租户 Redis 服务。
+基于 [REDIS-REQUIREMENTS.md](docs/REDIS-REQUIREMENTS.md) 实现的多租户 Redis 服务。完整文档见 [docs/README.md](docs/README.md)。
 
 ## 特性
 
 - ✅ 多租户隔离：每个 Redis 实例独立 keyspace
-- ✅ 资源限制：内存上限、QPS 限制
+- ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）
 - ✅ REST 控制 API：创建、删除、查询租户
 - ✅ RDB 持久化：JSON 格式快照
 - ✅ RESP 协议：兼容标准 Redis 客户端
@@ -53,8 +53,9 @@ curl -X POST http://127.0.0.1:16380/api/v1/tenants \
   -d '{
     "instance_id": "qlite_u_a1b2",
     "password": "mypassword",
-    "memory_limit_bytes": 52428800,
-    "qps_limit": 1000
+    "memory_limit_bytes": 67108864,
+    "qps_limit": 500,
+    "tps_limit": 100
   }'
 ```
 
@@ -84,7 +85,7 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **键**：EXISTS, EXPIRE, TTL, PTTL, KEYS, SCAN, TYPE
 - **哈希**：HGET, HSET, HGETALL, HDEL, HINCRBY
 - **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN
-- **集合**：SADD, SREM, SMEMBERS, SISMEMBER
+- **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
 - **有序集合**：ZADD, ZRANGE, ZREM, ZCARD
 - **服务器**：INFO, DBSIZE
 
@@ -105,8 +106,20 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 ### GET /api/v1/health
 健康检查
 
+## 测试
+
+需安装 Ruby 和 redis gem：`gem install redis`
+
+```bash
+# 综合测试：REST API + 全部 Redis 命令（20 轮读写）
+ruby test/run_tests.rb
+
+# 持久化测试：多租户、多数据、多读写、重启验证
+ruby test/persistence_test.rb
+```
+
 ## 版本
 
-当前版本：1.0.0-rc1
+当前版本：1.0.0-rc3
 
 详见 [CHANGELOG.md](CHANGELOG.md)

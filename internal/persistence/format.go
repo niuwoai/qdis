@@ -13,6 +13,10 @@ type RDBFormat struct {
 
 // TenantData 租户数据
 type TenantData struct {
+	Password      string                         `json:"password"`
+	MemoryLimitBytes int64                       `json:"memory_limit_bytes"`
+	QPSLimit         int                         `json:"qps_limit"`
+	TPSLimit         int                         `json:"tps_limit"`
 	StringKeys    map[string]string              `json:"stringKeys"`
 	HashKeys      map[string]map[string]string  `json:"hashKeys"`
 	ListKeys      map[string][]string            `json:"listKeys"`

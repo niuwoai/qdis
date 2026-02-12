@@ -16,6 +16,12 @@ func (s *Server) cmdHGet(conn redcon.Conn, tenant *TenantStore, args []string) {
 	key := args[0]
 	field := args[1]
 
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteNull()
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
@@ -99,6 +105,13 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, tenant *TenantStore, args []string
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteArray(0)
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
@@ -124,6 +137,12 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, args []string) {
 
 	key := args[0]
 	fields := args[1:]
+
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteInt(0)
+		return
+	}
 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()

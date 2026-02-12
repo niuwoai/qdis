@@ -108,6 +108,13 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteNull()
+		return
+	}
+
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
@@ -142,6 +149,13 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteNull()
+		return
+	}
+
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
@@ -185,6 +199,12 @@ func (s *Server) cmdLRange(conn redcon.Conn, tenant *TenantStore, args []string)
 	stop, err := strconv.Atoi(args[2])
 	if err != nil {
 		conn.WriteError("ERR value is not an integer or out of range")
+		return
+	}
+
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteArray(0)
 		return
 	}
 
@@ -236,6 +256,13 @@ func (s *Server) cmdLLen(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteInt(0)
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 

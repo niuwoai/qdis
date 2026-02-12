@@ -14,6 +14,13 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteNull()
+		return
+	}
+	
 	tenant.mu.RLock()
 	val, ok := tenant.stringKeys[key]
 	tenant.mu.RUnlock()
@@ -303,6 +310,11 @@ func (s *Server) cmdMGet(conn redcon.Conn, tenant *TenantStore, args []string) {
 
 	conn.WriteArray(len(args))
 	for _, key := range args {
+		// 检查是否过期
+		if tenant.isKeyExpired(key) {
+			conn.WriteNull()
+			continue
+		}
 		if val, ok := tenant.stringKeys[key]; ok {
 			conn.WriteBulkString(val)
 		} else {

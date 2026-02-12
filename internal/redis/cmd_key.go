@@ -20,6 +20,10 @@ func (s *Server) cmdExists(conn redcon.Conn, tenant *TenantStore, args []string)
 
 	count := 0
 	for _, key := range args {
+		// 过期键不计入存在（不在此处删除，避免锁重入）
+		if tenant.isKeyExpired(key) {
+			continue
+		}
 		if _, ok := tenant.keys[key]; ok {
 			count++
 		}
@@ -51,7 +55,7 @@ func (s *Server) cmdExpire(conn redcon.Conn, tenant *TenantStore, args []string)
 	}
 
 	if seconds > 0 {
-		tenant.ttl[key] = time.Duration(seconds) * time.Second
+		tenant.ttl[key] = time.Now().Add(time.Duration(seconds) * time.Second)
 		conn.WriteInt(1)
 	} else {
 		delete(tenant.ttl, key)
@@ -75,8 +79,15 @@ func (s *Server) cmdTTL(conn redcon.Conn, tenant *TenantStore, args []string) {
 		return
 	}
 
-	if ttl, ok := tenant.ttl[key]; ok {
-		seconds := int64(ttl.Seconds())
+	if expireTime, ok := tenant.ttl[key]; ok {
+		remaining := expireTime.Sub(time.Now())
+		if remaining <= 0 {
+			// 已过期，删除键
+			tenant.DeleteKey(key)
+			conn.WriteInt(-2)
+			return
+		}
+		seconds := int64(remaining.Seconds())
 		if seconds < 0 {
 			seconds = -1
 		}
@@ -102,8 +113,15 @@ func (s *Server) cmdPTTL(conn redcon.Conn, tenant *TenantStore, args []string) {
 		return
 	}
 
-	if ttl, ok := tenant.ttl[key]; ok {
-		millis := int64(ttl.Milliseconds())
+	if expireTime, ok := tenant.ttl[key]; ok {
+		remaining := expireTime.Sub(time.Now())
+		if remaining <= 0 {
+			// 已过期，删除键
+			tenant.DeleteKey(key)
+			conn.WriteInt(-2)
+			return
+		}
+		millis := int64(remaining.Milliseconds())
 		if millis < 0 {
 			millis = -1
 		}
@@ -201,6 +219,13 @@ func (s *Server) cmdType(conn redcon.Conn, tenant *TenantStore, args []string) {
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteString("none")
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 

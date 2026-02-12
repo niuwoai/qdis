@@ -19,7 +19,7 @@ type TenantStore struct {
 	listKeys     map[string][]string            // LPUSH/RPUSH keys
 	setKeys      map[string]map[string]struct{} // SADD keys
 	sortedsetKeys map[string]SortedSet         // ZADD keys
-	ttl          map[string]time.Duration       // TTL
+	ttl          map[string]time.Time          // TTL (过期时间，绝对时间)
 
 	// 多租户扩展
 	InstanceID   string
@@ -29,11 +29,16 @@ type TenantStore struct {
 	qpsLimit    int
 	qpsCounter  int
 	qpsWindow   time.Time
+	tpsLimit    int
+	tpsCounter  int
+	tpsWindow   time.Time
 	CreatedAt   time.Time
+	stopCh      chan struct{}                 // 用于停止清理 goroutine
 }
 
 // NewTenantStore 创建新的租户存储
-func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit int) *TenantStore {
+func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) *TenantStore {
+	now := time.Now()
 	return &TenantStore{
 		keys:          make(map[string]string),
 		stringKeys:    make(map[string]string),
@@ -41,13 +46,16 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit int
 		listKeys:      make(map[string][]string),
 		setKeys:       make(map[string]map[string]struct{}),
 		sortedsetKeys: make(map[string]SortedSet),
-		ttl:           make(map[string]time.Duration),
+		ttl:           make(map[string]time.Time),
 		InstanceID:    instanceID,
 		Password:      password,
 		memoryLimit:   memoryLimit,
 		qpsLimit:     qpsLimit,
-		qpsWindow:    time.Now(),
-		CreatedAt:    time.Now(),
+		qpsWindow:    now,
+		tpsLimit:     tpsLimit,
+		tpsWindow:    now,
+		CreatedAt:    now,
+		stopCh:       make(chan struct{}),
 	}
 }
 
@@ -134,6 +142,128 @@ func (ts *TenantStore) DeleteKey(key string) bool {
 	return true
 }
 
+// isKeyExpired 检查键是否过期
+func (ts *TenantStore) isKeyExpired(key string) bool {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	
+	if expireTime, ok := ts.ttl[key]; ok {
+		return time.Now().After(expireTime)
+	}
+	return false
+}
+
+// checkAndDeleteExpired 检查并删除过期键
+func (ts *TenantStore) checkAndDeleteExpired(key string) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	
+	if expireTime, ok := ts.ttl[key]; ok {
+		if time.Now().After(expireTime) {
+			ts.DeleteKey(key)
+			return true
+		}
+	}
+	return false
+}
+
+// cleanExpiredKeys 清理所有过期键
+func (ts *TenantStore) cleanExpiredKeys() {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	
+	now := time.Now()
+	expiredKeys := make([]string, 0)
+	
+	for key, expireTime := range ts.ttl {
+		if now.After(expireTime) {
+			expiredKeys = append(expiredKeys, key)
+		}
+	}
+	
+	for _, key := range expiredKeys {
+		// 使用内部删除，避免重复加锁
+		typ, exists := ts.keys[key]
+		if !exists {
+			continue
+		}
+		
+		var freedBytes int64
+		freedBytes += int64(len(key))
+		
+		switch typ {
+		case "string":
+			if val, ok := ts.stringKeys[key]; ok {
+				freedBytes += int64(len(val))
+				delete(ts.stringKeys, key)
+			}
+		case "hash":
+			if hash, ok := ts.hashKeys[key]; ok {
+				for k, v := range hash {
+					freedBytes += int64(len(k) + len(v))
+				}
+				delete(ts.hashKeys, key)
+			}
+		case "list":
+			if list, ok := ts.listKeys[key]; ok {
+				for _, v := range list {
+					freedBytes += int64(len(v))
+				}
+				delete(ts.listKeys, key)
+			}
+		case "set":
+			if set, ok := ts.setKeys[key]; ok {
+				for k := range set {
+					freedBytes += int64(len(k))
+				}
+				delete(ts.setKeys, key)
+			}
+		case "zset":
+			if zset, ok := ts.sortedsetKeys[key]; ok {
+				for k := range zset {
+					freedBytes += int64(len(k))
+				}
+				freedBytes += int64(len(zset) * 8)
+				delete(ts.sortedsetKeys, key)
+			}
+		}
+		
+		delete(ts.keys, key)
+		delete(ts.ttl, key)
+		ts.usedBytes -= freedBytes
+		if ts.usedBytes < 0 {
+			ts.usedBytes = 0
+		}
+	}
+}
+
+// StartExpirationCleaner 启动后台清理 goroutine
+func (ts *TenantStore) StartExpirationCleaner() {
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		
+		for {
+			select {
+			case <-ticker.C:
+				ts.cleanExpiredKeys()
+			case <-ts.stopCh:
+				return
+			}
+		}
+	}()
+}
+
+// StopExpirationCleaner 停止后台清理 goroutine
+func (ts *TenantStore) StopExpirationCleaner() {
+	select {
+	case <-ts.stopCh:
+		// 已经关闭
+	default:
+		close(ts.stopCh)
+	}
+}
+
 // EstimateMemory 估算内存使用（key + value + 固定开销）
 func (ts *TenantStore) EstimateMemory(key string, value interface{}) int64 {
 	var size int64
@@ -172,6 +302,11 @@ func (ts *TenantStore) AddMemory(bytes int64) {
 	ts.usedBytes += bytes
 }
 
+// SetUsedBytesUnsafe 设置已使用内存，调用方必须已持有写锁（用于持久化恢复）
+func (ts *TenantStore) SetUsedBytesUnsafe(bytes int64) {
+	ts.usedBytes = bytes
+}
+
 // SubMemory 减少内存使用
 func (ts *TenantStore) SubMemory(bytes int64) {
 	ts.mu.Lock()
@@ -203,6 +338,13 @@ func (ts *TenantStore) GetQPSLimit() int {
 	return ts.qpsLimit
 }
 
+// GetTPSLimit 获取 TPS 限制
+func (ts *TenantStore) GetTPSLimit() int {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	return ts.tpsLimit
+}
+
 // SetMemoryLimit 设置内存限制
 func (ts *TenantStore) SetMemoryLimit(limit int64) {
 	ts.mu.Lock()
@@ -215,6 +357,13 @@ func (ts *TenantStore) SetQPSLimit(limit int) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.qpsLimit = limit
+}
+
+// SetTPSLimit 设置 TPS 限制
+func (ts *TenantStore) SetTPSLimit(limit int) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.tpsLimit = limit
 }
 
 // SetPassword 设置密码
@@ -241,7 +390,7 @@ func (ts *TenantStore) Flush() {
 	ts.listKeys = make(map[string][]string)
 	ts.setKeys = make(map[string]map[string]struct{})
 	ts.sortedsetKeys = make(map[string]SortedSet)
-	ts.ttl = make(map[string]time.Duration)
+	ts.ttl = make(map[string]time.Time)
 	ts.usedBytes = 0
 }
 
@@ -259,7 +408,7 @@ func NewTenantManager() *TenantManager {
 }
 
 // CreateTenant 创建租户
-func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit int64, qpsLimit int) error {
+func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
@@ -267,7 +416,9 @@ func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit i
 		return ErrTenantExists
 	}
 
-	tm.tenants[instanceID] = NewTenantStore(instanceID, password, memoryLimit, qpsLimit)
+	tenant := NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	tenant.StartExpirationCleaner()
+	tm.tenants[instanceID] = tenant
 	return nil
 }
 
@@ -319,6 +470,7 @@ func (tm *TenantManager) GetTenantCount() int {
 func (tm *TenantManager) SetTenant(tenant *TenantStore) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	tenant.StartExpirationCleaner()
 	tm.tenants[tenant.InstanceID] = tenant
 }
 
@@ -368,7 +520,7 @@ func (ts *TenantStore) GetSortedsetKeys() map[string]SortedSet {
 }
 
 // GetTTL 获取 TTL（用于持久化）
-func (ts *TenantStore) GetTTL() map[string]time.Duration {
+func (ts *TenantStore) GetTTL() map[string]time.Time {
 	return ts.ttl
 }
 
@@ -403,7 +555,7 @@ func (ts *TenantStore) SetSortedsetKeys(keys map[string]SortedSet) {
 }
 
 // SetTTL 设置 TTL（用于持久化恢复）
-func (ts *TenantStore) SetTTL(ttl map[string]time.Duration) {
+func (ts *TenantStore) SetTTL(ttl map[string]time.Time) {
 	ts.ttl = ttl
 }
 

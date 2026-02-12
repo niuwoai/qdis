@@ -4,13 +4,12 @@ import (
 	"time"
 )
 
-// CheckQPS 检查 QPS 限制
+// CheckQPS 检查 QPS 限制（总命令数/秒）
 func (ts *TenantStore) CheckQPS() error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
 	now := time.Now()
-	// 如果窗口已过期，重置计数器
 	if now.Sub(ts.qpsWindow) >= time.Second {
 		ts.qpsCounter = 0
 		ts.qpsWindow = now
@@ -19,6 +18,25 @@ func (ts *TenantStore) CheckQPS() error {
 	ts.qpsCounter++
 	if ts.qpsCounter > ts.qpsLimit {
 		return ErrRateLimit
+	}
+
+	return nil
+}
+
+// CheckTPS 检查 TPS 限制（写命令数/秒）
+func (ts *TenantStore) CheckTPS() error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+
+	now := time.Now()
+	if now.Sub(ts.tpsWindow) >= time.Second {
+		ts.tpsCounter = 0
+		ts.tpsWindow = now
+	}
+
+	ts.tpsCounter++
+	if ts.tpsCounter > ts.tpsLimit {
+		return ErrTPSLimit
 	}
 
 	return nil

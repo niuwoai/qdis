@@ -3,6 +3,7 @@ package persistence
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -38,7 +39,7 @@ func (r *RDB) Start() {
 			select {
 			case <-r.ticker.C:
 				if err := r.Dump(); err != nil {
-					fmt.Printf("Error dumping RDB: %v\n", err)
+					log.Printf("Error dumping RDB: %v", err)
 				}
 			case <-r.stopCh:
 				return
@@ -52,9 +53,18 @@ func (r *RDB) Stop() {
 	if r.ticker != nil {
 		r.ticker.Stop()
 	}
-	close(r.stopCh)
+	select {
+	case <-r.stopCh:
+		// 已经关闭
+	default:
+		close(r.stopCh)
+	}
 	// 最后保存一次
-	r.Dump()
+	if err := r.Dump(); err != nil {
+		log.Printf("Error dumping RDB on stop: %v", err)
+	} else {
+		log.Printf("RDB dumped successfully to %s", r.path)
+	}
 }
 
 // Dump 保存快照
@@ -79,12 +89,16 @@ func (r *RDB) Dump() error {
 
 		tenant.RLock()
 		data := TenantData{
-			StringKeys:    make(map[string]string),
-			HashKeys:      make(map[string]map[string]string),
-			ListKeys:      make(map[string][]string),
-			SetKeys:       make(map[string][]string),
-			SortedsetKeys: make(map[string]map[string]float64),
-			TTL:           make(map[string]int64),
+			Password:       tenant.Password,
+			MemoryLimitBytes: tenant.GetMemoryLimit(),
+			QPSLimit:         tenant.GetQPSLimit(),
+			TPSLimit:         tenant.GetTPSLimit(),
+			StringKeys:     make(map[string]string),
+			HashKeys:       make(map[string]map[string]string),
+			ListKeys:       make(map[string][]string),
+			SetKeys:        make(map[string][]string),
+			SortedsetKeys:  make(map[string]map[string]float64),
+			TTL:            make(map[string]int64),
 		}
 
 		// 复制 string keys
@@ -123,9 +137,14 @@ func (r *RDB) Dump() error {
 			}
 		}
 
-		// 复制 TTL（转换为秒）
-		for k, v := range tenant.GetTTL() {
-			data.TTL[k] = int64(v.Seconds())
+		// 复制 TTL（转换为剩余秒数）
+		now := time.Now()
+		for k, expireTime := range tenant.GetTTL() {
+			if now.Before(expireTime) {
+				remaining := expireTime.Sub(now)
+				data.TTL[k] = int64(remaining.Seconds())
+			}
+			// 已过期的 TTL 不保存
 		}
 
 		tenant.RUnlock()
@@ -172,12 +191,25 @@ func (r *RDB) Load() error {
 
 	// 恢复租户数据
 	for instanceID, tenantData := range format.Tenants {
-		// 从数据中推断配额（这里简化处理，使用默认值）
-		// 实际应该从主站获取或存储在 RDB 中
-		memoryLimit := int64(52428800) // 50MB
-		qpsLimit := 1000
+		// 从持久化数据中恢复配额和密码
+		memoryLimit := tenantData.MemoryLimitBytes
+		if memoryLimit <= 0 {
+			memoryLimit = 67108864 // 默认 64MB（免费套餐）
+		}
+		qpsLimit := tenantData.QPSLimit
+		if qpsLimit <= 0 {
+			qpsLimit = 500 // 默认 500 QPS（免费套餐）
+		}
+		tpsLimit := tenantData.TPSLimit
+		if tpsLimit <= 0 {
+			tpsLimit = 100 // 默认 100 TPS（免费套餐）
+		}
+		password := tenantData.Password
+		if password == "" {
+			password = "" // 如果没有密码，保持为空（可能需要重新设置）
+		}
 
-		tenant := redis.NewTenantStore(instanceID, "", memoryLimit, qpsLimit)
+		tenant := redis.NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
 		tenant.Lock()
 
 		keys := make(map[string]string)
@@ -186,7 +218,7 @@ func (r *RDB) Load() error {
 		listKeys := make(map[string][]string)
 		setKeys := make(map[string]map[string]struct{})
 		sortedsetKeys := make(map[string]redis.SortedSet)
-		ttl := make(map[string]time.Duration)
+		ttl := make(map[string]time.Time)
 
 		// 恢复 string keys
 		for k, v := range tenantData.StringKeys {
@@ -226,9 +258,13 @@ func (r *RDB) Load() error {
 			sortedsetKeys[k] = zset
 		}
 
-		// 恢复 TTL
+		// 恢复 TTL（转换为绝对时间）
+		now := time.Now()
 		for k, seconds := range tenantData.TTL {
-			ttl[k] = time.Duration(seconds) * time.Second
+			if seconds > 0 {
+				ttl[k] = now.Add(time.Duration(seconds) * time.Second)
+			}
+			// seconds <= 0 表示已过期，不恢复
 		}
 
 		tenant.SetKeys(keys)
@@ -256,7 +292,7 @@ func (r *RDB) Load() error {
 		for k, v := range sortedsetKeys {
 			totalBytes += tenant.EstimateMemory(k, v)
 		}
-		tenant.AddMemory(totalBytes)
+		tenant.SetUsedBytesUnsafe(totalBytes)
 
 		tenant.Unlock()
 

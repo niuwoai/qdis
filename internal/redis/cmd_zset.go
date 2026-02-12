@@ -92,6 +92,12 @@ func (s *Server) cmdZRange(conn redcon.Conn, tenant *TenantStore, args []string)
 		withScores = true
 	}
 
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteArray(0)
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
@@ -167,6 +173,12 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, args []string) {
 	key := args[0]
 	members := args[1:]
 
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteInt(0)
+		return
+	}
+
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
@@ -207,6 +219,13 @@ func (s *Server) cmdZCard(conn redcon.Conn, tenant *TenantStore, args []string) 
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteInt(0)
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 

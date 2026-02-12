@@ -8,6 +8,21 @@ import (
 	"github.com/tidwall/redcon"
 )
 
+// 写命令（会修改数据，计入 TPS）
+var writeCommands = map[string]struct{}{
+	"SET": {}, "DEL": {}, "INCR": {}, "INCRBY": {}, "DECR": {}, "DECRBY": {}, "MSET": {},
+	"EXPIRE": {},
+	"HSET": {}, "HDEL": {}, "HINCRBY": {},
+	"LPUSH": {}, "RPUSH": {}, "LPOP": {}, "RPOP": {},
+	"SADD": {}, "SREM": {},
+	"ZADD": {}, "ZREM": {},
+}
+
+func isWriteCommand(cmd string) bool {
+	_, ok := writeCommands[cmd]
+	return ok
+}
+
 // Server Redis 协议服务器
 type Server struct {
 	addr          string
@@ -99,6 +114,14 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
+	// 写命令需检查 TPS
+	if isWriteCommand(command) {
+		if err := tenant.CheckTPS(); err != nil {
+			conn.WriteError("ERR tps limit exceeded")
+			return
+		}
+	}
+
 	// 路由到具体命令
 	s.routeCommand(conn, tenant, command, args)
 }
@@ -184,6 +207,8 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, command str
 		s.cmdSMembers(conn, tenant, args)
 	case "SISMEMBER":
 		s.cmdSIsMember(conn, tenant, args)
+	case "SCARD":
+		s.cmdSCard(conn, tenant, args)
 
 	// 有序集合命令
 	case "ZADD":

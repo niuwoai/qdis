@@ -9,4 +9,5 @@ var (
 	ErrInvalidPassword = errors.New("invalid password")
 	ErrMemoryLimit      = errors.New("memory limit exceeded")
 	ErrRateLimit        = errors.New("rate limit exceeded")
+	ErrTPSLimit         = errors.New("tps limit exceeded")
 )

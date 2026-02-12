@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-rc3] - 2025-02-13
+
+### Changed
+- 默认配额调整为免费套餐：64MB 内存、500 QPS、100 TPS
+- 新增 docs/README.md 文档索引
+
+## [1.0.0-rc2] - 2025-02-13
+
+### Added
+- TPS（写操作/秒）限制：独立于 QPS，仅对写命令（SET、HSET、LPUSH 等）计费
+- 创建/更新租户支持 `tps_limit` 参数，默认 500
+
 ## [1.0.0-rc1] - 2025-02-13
 
 ### Added

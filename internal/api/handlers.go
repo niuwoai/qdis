@@ -10,35 +10,39 @@ import (
 
 // CreateTenantRequest 创建租户请求
 type CreateTenantRequest struct {
-	InstanceID      string `json:"instance_id"`
-	Password        string `json:"password"`
+	InstanceID       string `json:"instance_id"`
+	Password         string `json:"password"`
 	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
-	QPSLimit        int    `json:"qps_limit"`
+	QPSLimit         int    `json:"qps_limit"`
+	TPSLimit         int    `json:"tps_limit"`
 }
 
 // UpdateTenantRequest 更新租户请求
 type UpdateTenantRequest struct {
 	MemoryLimitBytes *int64  `json:"memory_limit_bytes,omitempty"`
 	QPSLimit         *int    `json:"qps_limit,omitempty"`
+	TPSLimit         *int    `json:"tps_limit,omitempty"`
 	Password         *string `json:"password,omitempty"`
 }
 
 // TenantResponse 租户响应
 type TenantResponse struct {
-	InstanceID      string    `json:"instance_id"`
-	MemoryLimitBytes int64    `json:"memory_limit_bytes"`
-	QPSLimit        int       `json:"qps_limit"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
+	InstanceID       string    `json:"instance_id"`
+	MemoryLimitBytes int64     `json:"memory_limit_bytes"`
+	QPSLimit         int       `json:"qps_limit"`
+	TPSLimit         int       `json:"tps_limit"`
+	Status           string    `json:"status"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // StatsResponse 统计响应
 type StatsResponse struct {
-	InstanceID      string `json:"instance_id"`
-	UsedBytes       int64  `json:"used_bytes"`
+	InstanceID       string `json:"instance_id"`
+	UsedBytes        int64  `json:"used_bytes"`
 	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
-	KeyCount        int    `json:"key_count"`
-	QPSLimit        int    `json:"qps_limit"`
+	KeyCount         int    `json:"key_count"`
+	QPSLimit         int    `json:"qps_limit"`
+	TPSLimit         int    `json:"tps_limit"`
 }
 
 // HealthResponse 健康检查响应
@@ -85,13 +89,16 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.MemoryLimitBytes <= 0 {
-		req.MemoryLimitBytes = 52428800 // 默认 50MB
+		req.MemoryLimitBytes = 67108864 // 默认 64MB（免费套餐）
 	}
 	if req.QPSLimit <= 0 {
-		req.QPSLimit = 1000 // 默认 1000 QPS
+		req.QPSLimit = 500 // 默认 500 QPS（免费套餐）
+	}
+	if req.TPSLimit <= 0 {
+		req.TPSLimit = 100 // 默认 100 TPS（免费套餐）
 	}
 
-	err := h.manager.CreateTenant(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit)
+	err := h.manager.CreateTenant(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit)
 	if err != nil {
 		if err == redis.ErrTenantExists {
 			w.Header().Set("Content-Type", "application/json")
@@ -107,11 +114,12 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 
 	tenant, _ := h.manager.GetTenant(req.InstanceID)
 	resp := TenantResponse{
-		InstanceID:      req.InstanceID,
+		InstanceID:       req.InstanceID,
 		MemoryLimitBytes: req.MemoryLimitBytes,
-		QPSLimit:        req.QPSLimit,
-		Status:          "active",
-		CreatedAt:       tenant.CreatedAt,
+		QPSLimit:         req.QPSLimit,
+		TPSLimit:         req.TPSLimit,
+		Status:           "active",
+		CreatedAt:        tenant.CreatedAt,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -181,11 +189,12 @@ func (h *Handlers) GetTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := TenantResponse{
-		InstanceID:      tenant.InstanceID,
+		InstanceID:       tenant.InstanceID,
 		MemoryLimitBytes: tenant.GetMemoryLimit(),
-		QPSLimit:        tenant.GetQPSLimit(),
-		Status:          "active",
-		CreatedAt:       tenant.CreatedAt,
+		QPSLimit:         tenant.GetQPSLimit(),
+		TPSLimit:         tenant.GetTPSLimit(),
+		Status:           "active",
+		CreatedAt:        tenant.CreatedAt,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -218,11 +227,12 @@ func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := StatsResponse{
-		InstanceID:      tenant.InstanceID,
-		UsedBytes:       tenant.GetUsedBytes(),
+		InstanceID:       tenant.InstanceID,
+		UsedBytes:        tenant.GetUsedBytes(),
 		MemoryLimitBytes: tenant.GetMemoryLimit(),
-		KeyCount:        tenant.GetKeyCount(),
-		QPSLimit:        tenant.GetQPSLimit(),
+		KeyCount:         tenant.GetKeyCount(),
+		QPSLimit:         tenant.GetQPSLimit(),
+		TPSLimit:         tenant.GetTPSLimit(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -287,6 +297,11 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		tenant.SetQPSLimit(*req.QPSLimit)
 	}
 
+	// 更新 TPS 限制
+	if req.TPSLimit != nil {
+		tenant.SetTPSLimit(*req.TPSLimit)
+	}
+
 	// 更新密码
 	if req.Password != nil {
 		tenant.SetPassword(*req.Password)
@@ -294,11 +309,12 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 
 	// 返回更新后的租户信息
 	resp := TenantResponse{
-		InstanceID:      tenant.InstanceID,
+		InstanceID:       tenant.InstanceID,
 		MemoryLimitBytes: tenant.GetMemoryLimit(),
-		QPSLimit:        tenant.GetQPSLimit(),
-		Status:          "active",
-		CreatedAt:       tenant.CreatedAt,
+		QPSLimit:         tenant.GetQPSLimit(),
+		TPSLimit:         tenant.GetTPSLimit(),
+		Status:           "active",
+		CreatedAt:        tenant.CreatedAt,
 	}
 
 	w.Header().Set("Content-Type", "application/json")

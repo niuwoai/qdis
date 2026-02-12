@@ -101,6 +101,13 @@ func (s *Server) cmdSMembers(conn redcon.Conn, tenant *TenantStore, args []strin
 	}
 
 	key := args[0]
+	
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteArray(0)
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
@@ -131,6 +138,12 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, tenant *TenantStore, args []stri
 	key := args[0]
 	member := args[1]
 
+	// 检查是否过期
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteInt(0)
+		return
+	}
+
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
@@ -145,4 +158,30 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, tenant *TenantStore, args []stri
 	} else {
 		conn.WriteInt(0)
 	}
+}
+
+// cmdSCard 处理 SCARD 命令
+func (s *Server) cmdSCard(conn redcon.Conn, tenant *TenantStore, args []string) {
+	if len(args) != 1 {
+		conn.WriteError("ERR wrong number of arguments for 'SCARD' command")
+		return
+	}
+
+	key := args[0]
+
+	if tenant.checkAndDeleteExpired(key) {
+		conn.WriteInt(0)
+		return
+	}
+
+	tenant.mu.RLock()
+	defer tenant.mu.RUnlock()
+
+	set, ok := tenant.setKeys[key]
+	if !ok {
+		conn.WriteInt(0)
+		return
+	}
+
+	conn.WriteInt(len(set))
 }

@@ -1,184 +1,15 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require 'net/http'
-require 'json'
-require 'timeout'
-require 'fileutils'
+require_relative 'common'
 
-# 配置
-REDIS_ADDR = '127.0.0.1'
-REDIS_PORT = 16379
-API_ADDR = '127.0.0.1'
-API_PORT = 16380
-API_TOKEN = 'test-token-123'
 TEST_INSTANCE_ID = 'qlite_u_test123'
 TEST_PASSWORD = 'testpass123'
 MEMORY_LIMIT = 52_428_800 # 50MB
-QPS_LIMIT = 1000
-BINARY_PATH = File.join(File.dirname(__FILE__), '..', 'qlite-redis')
-DUMP_PATH = File.join(File.dirname(__FILE__), '..', 'dump.rdb')
-
-# 颜色输出
-class Colors
-  GREEN = "\033[32m"
-  RED = "\033[31m"
-  YELLOW = "\033[33m"
-  BLUE = "\033[34m"
-  RESET = "\033[0m"
-end
-
-def log(message, color = Colors::RESET)
-  puts "#{color}#{message}#{Colors::RESET}"
-end
-
-def log_success(message)
-  log("✓ #{message}", Colors::GREEN)
-end
-
-def log_error(message)
-  log("✗ #{message}", Colors::RED)
-end
-
-def log_info(message)
-  log("ℹ #{message}", Colors::BLUE)
-end
-
-def log_warn(message)
-  log("⚠ #{message}", Colors::YELLOW)
-end
-
-# HTTP 请求辅助方法
-class API
-  def initialize(addr, port, token)
-    @addr = addr
-    @port = port
-    @token = token
-  end
-
-  def request(method, path, body: nil)
-    uri = URI("http://#{@addr}:#{@port}#{path}")
-    http = Net::HTTP.new(uri.host, uri.port)
-    http.read_timeout = 5
-
-    case method.upcase
-    when 'GET'
-      req = Net::HTTP::Get.new(uri)
-    when 'POST'
-      req = Net::HTTP::Post.new(uri)
-    when 'PATCH'
-      req = Net::HTTP::Patch.new(uri)
-    when 'DELETE'
-      req = Net::HTTP::Delete.new(uri)
-    else
-      raise "Unknown method: #{method}"
-    end
-
-    req['Authorization'] = "Bearer #{@token}"
-    req['Content-Type'] = 'application/json'
-    req.body = body.to_json if body
-
-    response = http.request(req)
-    body = nil
-    begin
-      if response.body && !response.body.empty?
-        body = JSON.parse(response.body)
-      end
-    rescue JSON::ParserError
-      body = response.body
-    end
-    {
-      code: response.code.to_i,
-      body: body
-    }
-  rescue => e
-    { code: 0, error: e.message, body: nil }
-  end
-end
-
-# 服务管理
-class ServiceManager
-  attr_reader :pid
-
-  def initialize(binary_path)
-    @binary_path = binary_path
-    @pid = nil
-  end
-
-  def start
-    log_info("启动服务: #@binary_path")
-    
-    unless File.exist?(@binary_path)
-      log_error("可执行文件不存在: #@binary_path")
-      log_info("请先运行: go build ./cmd/qlite-redis")
-      return false
-    end
-
-    # 设置环境变量
-    env = {
-      'REDIS_LISTEN_ADDR' => ":#{REDIS_PORT}",
-      'CONTROL_LISTEN_ADDR' => "#{API_ADDR}:#{API_PORT}",
-      'CONTROL_TOKEN' => API_TOKEN,
-      'PERSISTENCE_PATH' => DUMP_PATH,
-      'PERSISTENCE_INTERVAL' => '1'
-    }
-
-    # 启动进程
-    @pid = spawn(env, @binary_path, out: '/dev/null', err: '/dev/null')
-    Process.detach(@pid)
-
-    # 等待服务就绪
-    log_info("等待服务启动...")
-    max_attempts = 30
-    attempt = 0
-
-    begin
-      Timeout.timeout(10) do
-        loop do
-          begin
-            uri = URI("http://#{API_ADDR}:#{API_PORT}/api/v1/health")
-            response = Net::HTTP.get_response(uri)
-            if response.code == '200'
-              log_success("服务已启动 (PID: #@pid)")
-              return true
-            end
-          rescue
-            # 继续等待
-          end
-          sleep 0.5
-          attempt += 1
-          break if attempt >= max_attempts
-        end
-      end
-    rescue Timeout::Error
-      log_error("服务启动超时")
-      return false
-    end
-
-    log_error("服务启动失败")
-    false
-  end
-
-  def stop
-    return unless @pid
-
-    log_info("停止服务 (PID: #@pid)")
-    begin
-      Process.kill('TERM', @pid)
-      sleep 1
-      # 如果还在运行，强制杀死
-      begin
-        Process.kill(0, @pid)
-        Process.kill('KILL', @pid)
-      rescue Errno::ESRCH
-        # 进程已退出
-      end
-    rescue Errno::ESRCH
-      # 进程不存在
-    end
-    @pid = nil
-  end
-end
+QPS_LIMIT = 5000
+TPS_LIMIT = 2000
+# 每类操作的读写次数（增加覆盖）
+OPS_COUNT = 20
 
 # 测试套件
 class TestSuite
@@ -190,16 +21,23 @@ class TestSuite
 
   def run
     log_info("=" * 60)
-    log_info("开始测试")
+    log_info("开始测试（覆盖 REST API + 全部 Redis 命令）")
     log_info("=" * 60)
 
+    # REST API
+    test_api_auth_failure
     test_health_check
     test_create_tenant
+    test_create_duplicate_tenant
     test_get_tenant
+    test_get_nonexistent_tenant
     test_update_tenant
+    test_update_memory_below_used
     test_get_stats
-    test_redis_connection
+    test_redis_full_commands
+    test_multi_tenant_isolation
     test_delete_tenant
+    test_delete_nonexistent_tenant
 
     log_info("=" * 60)
     log_info("测试完成")
@@ -223,11 +61,20 @@ class TestSuite
     end
   end
 
+  def test_api_auth_failure
+    log_info("\n测试: API 认证失败")
+    api_anon = API.new(API_ADDR, API_PORT, nil)
+    r = api_anon.request('GET', '/api/v1/health', token: '')
+    assert(r[:code] == 200, "健康检查无需认证")
+    r = api_anon.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}", token: '')
+    assert(r[:code] == 401 || r[:code] == 403 || r[:code] == 0, "租户接口需认证")
+  end
+
   def test_health_check
     log_info("\n测试: 健康检查")
-    response = @api.request('GET', '/api/v1/health')
-    assert(response[:code] == 200, "健康检查返回 200")
-    assert(response[:body] && response[:body]['status'] == 'ok', "状态为 ok")
+    r = @api.request('GET', '/api/v1/health')
+    assert(r[:code] == 200, "健康检查返回 200")
+    assert(r[:body] && r[:body]['status'] == 'ok', "状态为 ok")
   end
 
   def test_create_tenant
@@ -236,121 +83,301 @@ class TestSuite
       instance_id: TEST_INSTANCE_ID,
       password: TEST_PASSWORD,
       memory_limit_bytes: MEMORY_LIMIT,
-      qps_limit: QPS_LIMIT
+      qps_limit: QPS_LIMIT,
+      tps_limit: TPS_LIMIT
     }
-    response = @api.request('POST', '/api/v1/tenants', body: body)
-    assert(response[:code] == 200, "创建租户返回 200")
-    assert(response[:body] && response[:body]['instance_id'] == TEST_INSTANCE_ID, "返回正确的 instance_id")
+    r = @api.request('POST', '/api/v1/tenants', body: body)
+    assert(r[:code] == 200, "创建租户返回 200")
+    assert(r[:body] && r[:body]['instance_id'] == TEST_INSTANCE_ID, "返回正确的 instance_id")
+  end
+
+  def test_create_duplicate_tenant
+    log_info("\n测试: 创建重复租户应失败")
+    body = {
+      instance_id: TEST_INSTANCE_ID,
+      password: 'other',
+      memory_limit_bytes: MEMORY_LIMIT,
+      qps_limit: QPS_LIMIT,
+      tps_limit: TPS_LIMIT
+    }
+    r = @api.request('POST', '/api/v1/tenants', body: body)
+    assert(r[:code] == 409 || r[:code] == 400 || r[:body]&.dig('error'), "重复创建应返回错误")
   end
 
   def test_get_tenant
     log_info("\n测试: 查询租户")
-    response = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
-    assert(response[:code] == 200, "查询租户返回 200")
-    assert(response[:body] && response[:body]['instance_id'] == TEST_INSTANCE_ID, "返回正确的 instance_id")
-    assert(response[:body]['memory_limit_bytes'] == MEMORY_LIMIT, "内存限制正确")
-    assert(response[:body]['qps_limit'] == QPS_LIMIT, "QPS 限制正确")
+    r = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
+    assert(r[:code] == 200, "查询租户返回 200")
+    assert(r[:body] && r[:body]['instance_id'] == TEST_INSTANCE_ID, "返回正确的 instance_id")
+    assert(r[:body]['memory_limit_bytes'] == MEMORY_LIMIT, "内存限制正确")
+    assert(r[:body]['qps_limit'] == QPS_LIMIT, "QPS 限制正确")
+    assert(r[:body]['tps_limit'] == TPS_LIMIT, "TPS 限制正确")
+  end
+
+  def test_get_nonexistent_tenant
+    log_info("\n测试: 查询不存在的租户")
+    r = @api.request('GET', '/api/v1/tenants/qlite_u_nonexistent')
+    assert(r[:code] == 404, "不存在的租户返回 404")
   end
 
   def test_update_tenant
     log_info("\n测试: 更新租户配额")
     new_memory = MEMORY_LIMIT * 2
     new_qps = QPS_LIMIT * 2
+    new_tps = TPS_LIMIT * 2
     new_password = 'newpass123'
-    
-    body = {
-      memory_limit_bytes: new_memory,
-      qps_limit: new_qps,
-      password: new_password
-    }
-    response = @api.request('PATCH', "/api/v1/tenants/#{TEST_INSTANCE_ID}", body: body)
-    assert(response[:code] == 200, "更新租户返回 200")
-    
-    # 验证更新
-    get_response = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
-    assert(get_response[:body]['memory_limit_bytes'] == new_memory, "内存限制已更新")
-    assert(get_response[:body]['qps_limit'] == new_qps, "QPS 限制已更新")
-    
-    # 测试新密码
-    log_info("测试新密码连接 Redis...")
+
+    body = { memory_limit_bytes: new_memory, qps_limit: new_qps, tps_limit: new_tps, password: new_password }
+    r = @api.request('PATCH', "/api/v1/tenants/#{TEST_INSTANCE_ID}", body: body)
+    assert(r[:code] == 200, "更新租户返回 200")
+
+    gr = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
+    assert(gr[:body]['memory_limit_bytes'] == new_memory, "内存限制已更新")
+    assert(gr[:body]['qps_limit'] == new_qps, "QPS 限制已更新")
+    assert(gr[:body]['tps_limit'] == new_tps, "TPS 限制已更新")
+
+    begin
+      redis = redis_client(TEST_INSTANCE_ID, new_password)
+      redis.set('pwd_test', 'ok')
+      assert(redis.get('pwd_test') == 'ok', "新密码连接成功")
+      redis.close
+    rescue LoadError
+      log_warn("redis gem 未安装，跳过密码验证")
+    rescue => e
+      log_error("密码验证失败: #{e.message}")
+    end
+  end
+
+  def test_update_memory_below_used
+    log_info("\n测试: 更新内存低于已使用量应失败")
+    # 先写入一些数据
     begin
       require 'redis'
       redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT)
-      redis.auth(TEST_INSTANCE_ID, new_password)
-      redis.set('test_key', 'test_value')
-      value = redis.get('test_key')
-      assert(value == 'test_value', "使用新密码连接成功")
+      redis.auth(TEST_INSTANCE_ID, 'newpass123')
+      redis.set('large', 'x' * 1000)
       redis.close
     rescue LoadError
-      log_warn("redis gem 未安装，跳过 Redis 连接测试")
-      log_info("安装命令: gem install redis")
-    rescue => e
-      log_error("Redis 连接测试失败: #{e.message}")
+      # 跳过
+    end
+
+    stats = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}/stats")
+    used = stats[:body]&.dig('used_bytes') || 0
+    if used > 0
+      body = { memory_limit_bytes: [used - 1, 1].max }
+      r = @api.request('PATCH', "/api/v1/tenants/#{TEST_INSTANCE_ID}", body: body)
+      assert(r[:code] == 400 || r[:body]&.dig('error'), "内存低于已使用应失败")
+    else
+      log_warn("无法获取 used_bytes，跳过")
     end
   end
 
   def test_get_stats
     log_info("\n测试: 查询统计")
-    response = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}/stats")
-    assert(response[:code] == 200, "查询统计返回 200")
-    assert(response[:body] && response[:body]['instance_id'] == TEST_INSTANCE_ID, "返回正确的 instance_id")
-    assert(response[:body].key?('used_bytes'), "包含 used_bytes")
-    assert(response[:body].key?('key_count'), "包含 key_count")
+    r = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}/stats")
+    assert(r[:code] == 200, "查询统计返回 200")
+    assert(r[:body] && r[:body]['instance_id'] == TEST_INSTANCE_ID, "返回正确的 instance_id")
+    assert(r[:body].key?('used_bytes'), "包含 used_bytes")
+    assert(r[:body].key?('key_count'), "包含 key_count")
   end
 
-  def test_redis_connection
-    log_info("\n测试: Redis 连接和命令")
+  def redis_client(instance_id, password)
+    require 'redis'
+    r = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, timeout: 5)
+    r.auth(instance_id, password)
+    r
+  end
+
+  def test_redis_full_commands
+    log_info("\n测试: 全部 Redis 命令（多轮读写）")
     begin
-      require 'redis'
-      redis = Redis.new(host: REDIS_ADDR, port: REDIS_PORT)
-      
-      # 使用新密码
-      redis.auth(TEST_INSTANCE_ID, 'newpass123')
-      
-      # 测试基本命令
-      redis.set('foo', 'bar')
-      assert(redis.get('foo') == 'bar', "SET/GET 命令正常")
-      
-      redis.incr('counter')
-      assert(redis.get('counter') == '1', "INCR 命令正常")
-      
-      redis.hset('hash', 'field', 'value')
-      assert(redis.hget('hash', 'field') == 'value', "HSET/HGET 命令正常")
-      
-      redis.lpush('list', 'item1')
-      redis.lpush('list', 'item2')
-      assert(redis.llen('list') == 2, "LPUSH/LLEN 命令正常")
-      
+      redis = redis_client(TEST_INSTANCE_ID, 'newpass123')
+
+      # String: 多轮 SET/GET
+      OPS_COUNT.times do |i|
+        redis.set("str_#{i}", "value_#{i}")
+      end
+      OPS_COUNT.times do |i|
+        assert(redis.get("str_#{i}") == "value_#{i}", "GET str_#{i}")
+      end
+
+      # INCR/INCRBY
+      redis.set('incr_key', '0')
+      OPS_COUNT.times { redis.incr('incr_key') }
+      assert(redis.get('incr_key') == OPS_COUNT.to_s, "INCR x#{OPS_COUNT}")
+
+      redis.set('incrby_key', '0')
+      OPS_COUNT.times { redis.incrby('incrby_key', 5) }
+      assert(redis.get('incrby_key') == (OPS_COUNT * 5).to_s, "INCRBY x#{OPS_COUNT}")
+
+      # DECR/DECRBY
+      redis.set('decr_key', (OPS_COUNT * 2).to_s)
+      OPS_COUNT.times { redis.decr('decr_key') }
+      assert(redis.get('decr_key') == OPS_COUNT.to_s, "DECR x#{OPS_COUNT}")
+
+      redis.set('decrby_key', (OPS_COUNT * 10).to_s)
+      OPS_COUNT.times { redis.decrby('decrby_key', 3) }
+      assert(redis.get('decrby_key') == (OPS_COUNT * 7).to_s, "DECRBY x#{OPS_COUNT}")
+
+      # MGET/MSET
+      msets = (0...10).map { |i| ["mkey_#{i}", "mval_#{i}"] }.flatten
+      redis.mset(*msets)
+      keys = (0...10).map { |i| "mkey_#{i}" }
+      vals = redis.mget(*keys)
+      assert(vals == (0...10).map { |i| "mval_#{i}" }, "MGET/MSET")
+
+      # DEL
+      redis.del('str_0', 'str_1', 'str_2')
+      assert(redis.get('str_0').nil?, "DEL 后 GET 返回 nil")
+
+      # Key: EXISTS, EXPIRE, TTL, PTTL, TYPE, KEYS, SCAN
+      redis.set('ttl_key', 'v')
+      redis.expire('ttl_key', 60)
+      assert(redis.exists('ttl_key') == 1, "EXISTS 有 TTL 的 key")
+      ttl = redis.ttl('ttl_key')
+      assert(ttl > 0 && ttl <= 60, "TTL 秒数正确")
+      pttl = redis.pttl('ttl_key')
+      assert(pttl > 0 && pttl <= 60_000, "PTTL 毫秒正确")
+      assert(redis.type('ttl_key') == 'string', "TYPE string")
+
+      redis.set('no_ttl_key', 'v')
+      assert(redis.ttl('no_ttl_key') == -1, "无 TTL 返回 -1")
+
+      keys_result = redis.keys('str_*')
+      assert(keys_result.size >= 1, "KEYS 匹配")
+
+      result = redis.scan(0, match: 'str_*', count: 10)
+      assert(result.is_a?(Array) && result.size >= 1, "SCAN 返回 [cursor, keys]")
+
+      # Hash: 多轮 HSET/HGET/HGETALL/HDEL/HINCRBY
+      OPS_COUNT.times do |i|
+        redis.hset('hash1', "f#{i}", "v#{i}")
+      end
+      OPS_COUNT.times do |i|
+        assert(redis.hget('hash1', "f#{i}") == "v#{i}", "HGET f#{i}")
+      end
+      all = redis.hgetall('hash1')
+      assert(all.size == OPS_COUNT, "HGETALL 数量")
+
+      redis.hdel('hash1', 'f0', 'f1')
+      assert(redis.hget('hash1', 'f0').nil?, "HDEL 后 HGET nil")
+
+      redis.hset('hincr', 'counter', '0')
+      OPS_COUNT.times { redis.hincrby('hincr', 'counter', 2) }
+      assert(redis.hget('hincr', 'counter') == (OPS_COUNT * 2).to_s, "HINCRBY")
+
+      # List: LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN
+      redis.del('list1')
+      OPS_COUNT.times { |i| redis.lpush('list1', "a#{i}") }
+      assert(redis.llen('list1') == OPS_COUNT, "LPUSH/LLEN")
+
+      OPS_COUNT.times { |i| redis.rpush('list2', "b#{i}") }
+      assert(redis.llen('list2') == OPS_COUNT, "RPUSH/LLEN")
+
+      range = redis.lrange('list1', 0, -1)
+      assert(range.size == OPS_COUNT, "LRANGE 数量")
+
+      popped = redis.lpop('list1')
+      assert(!popped.nil?, "LPOP 有值")
+      popped = redis.rpop('list2')
+      assert(!popped.nil?, "RPOP 有值")
+
+      # Set: SADD/SREM/SMEMBERS/SISMEMBER
+      redis.del('set1')
+      OPS_COUNT.times { |i| redis.sadd('set1', "m#{i}") }
+      assert(redis.scard('set1') == OPS_COUNT, "SADD/SCARD")
+
+      members = redis.smembers('set1')
+      assert(members.size == OPS_COUNT, "SMEMBERS")
+
+      assert(redis.sismember('set1', 'm0') == true, "SISMEMBER 存在")
+      assert(redis.sismember('set1', 'm999') == false, "SISMEMBER 不存在")
+
+      redis.srem('set1', 'm0', 'm1')
+      assert(redis.scard('set1') == OPS_COUNT - 2, "SREM")
+
+      # ZSet: ZADD/ZRANGE/ZREM/ZCARD
+      redis.del('zset1')
+      OPS_COUNT.times { |i| redis.zadd('zset1', i.to_f, "m#{i}") }
+      assert(redis.zcard('zset1') == OPS_COUNT, "ZADD/ZCARD")
+
+      range = redis.zrange('zset1', 0, -1)
+      assert(range.size == OPS_COUNT, "ZRANGE")
+
+      redis.zrem('zset1', 'm0')
+      redis.zrem('zset1', 'm1')
+      assert(redis.zcard('zset1') == OPS_COUNT - 2, "ZREM")
+
+      # Server: DBSIZE（INFO 格式与 redis gem 解析可能不兼容，略过）
+      size = redis.dbsize
+      assert(size.is_a?(Integer) && size >= 0, "DBSIZE 返回整数")
+
       redis.close
-      log_success("Redis 命令测试通过")
+      log_success("Redis 命令测试通过（#{OPS_COUNT} 轮读写）")
     rescue LoadError
       log_warn("redis gem 未安装，跳过 Redis 命令测试")
+      log_info("安装: gem install redis")
     rescue => e
       log_error("Redis 命令测试失败: #{e.message}")
       @failed += 1
     end
   end
 
+  def test_multi_tenant_isolation
+    log_info("\n测试: 多租户隔离")
+    body = {
+      instance_id: 'qlite_u_tenant2',
+      password: 'pass2',
+      memory_limit_bytes: MEMORY_LIMIT,
+      qps_limit: QPS_LIMIT,
+      tps_limit: TPS_LIMIT
+    }
+    @api.request('POST', '/api/v1/tenants', body: body)
+
+    begin
+      r1 = redis_client(TEST_INSTANCE_ID, 'newpass123')
+      r1.set('tenant1_only', 'secret1')
+      r1.close
+
+      r2 = redis_client('qlite_u_tenant2', 'pass2')
+      v = r2.get('tenant1_only')
+      assert(v.nil?, "租户2 无法读取租户1 的 key")
+      r2.set('tenant2_only', 'secret2')
+      r2.close
+
+      r1 = redis_client(TEST_INSTANCE_ID, 'newpass123')
+      v = r1.get('tenant2_only')
+      assert(v.nil?, "租户1 无法读取租户2 的 key")
+      r1.close
+
+      @api.request('DELETE', '/api/v1/tenants/qlite_u_tenant2')
+    rescue LoadError
+      log_warn("redis gem 未安装，跳过多租户隔离测试")
+    rescue => e
+      log_error("多租户隔离测试失败: #{e.message}")
+      @failed += 1
+    end
+  end
+
   def test_delete_tenant
     log_info("\n测试: 删除租户")
-    response = @api.request('DELETE', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
-    if response[:error]
-      log_error("删除请求失败: #{response[:error]}")
-    end
-    # 检查删除是否成功（204 No Content 或任何 2xx 状态码）
-    # 如果状态码为 0，可能是网络错误，但删除功能可能仍然成功
-    success = (response[:code] >= 200 && response[:code] < 300) || response[:code] == 0
-    assert(success, "删除租户请求成功 (状态码: #{response[:code]})")
-    
-    # 验证已删除（这是最重要的验证）
-    get_response = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
-    assert(get_response[:code] == 404, "租户已删除，查询返回 404")
+    r = @api.request('DELETE', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
+    success = (r[:code] >= 200 && r[:code] < 300) || r[:code] == 0
+    assert(success, "删除租户请求成功 (状态码: #{r[:code]})")
+
+    gr = @api.request('GET', "/api/v1/tenants/#{TEST_INSTANCE_ID}")
+    assert(gr[:code] == 404, "租户已删除，查询返回 404")
+  end
+
+  def test_delete_nonexistent_tenant
+    log_info("\n测试: 删除不存在的租户")
+    r = @api.request('DELETE', '/api/v1/tenants/qlite_u_never_existed')
+    assert(r[:code] == 404 || r[:code] == 204 || (r[:code] >= 200 && r[:code] < 300), "删除不存在的租户不崩溃")
   end
 end
 
 # 主程序
 def main
-  # 清理旧的 dump 文件
   FileUtils.rm_f(DUMP_PATH)
 
   service = ServiceManager.new(BINARY_PATH)
@@ -368,7 +395,6 @@ def main
     exit(success ? 0 : 1)
   ensure
     service.stop
-    # 清理测试文件
     FileUtils.rm_f(DUMP_PATH)
   end
 end
