@@ -40,6 +40,7 @@
 | GET | /api/v1/tenants/:id | 查询租户 |
 | PATCH | /api/v1/tenants/:id | 更新配额/密码 |
 | GET | /api/v1/tenants/:id/stats | 租户统计 |
+| GET | /api/v1/status | 状态（空间/内存/磁盘/CPU/QPS，可 ?instance_id=xxx） |
 | GET | /api/v1/health | 健康检查 |
 
 ### 环境变量

@@ -298,6 +298,28 @@ func (tm *TenantManager) GetTenantCount() int {
 	return len(tm.tenants)
 }
 
+// GetTotalUsedBytes 获取所有租户的已用内存总和
+func (tm *TenantManager) GetTotalUsedBytes() int64 {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	var total int64
+	for _, t := range tm.tenants {
+		total += t.GetUsedBytes()
+	}
+	return total
+}
+
+// GetTotalQPS 获取所有租户的当前 QPS 总和
+func (tm *TenantManager) GetTotalQPS() int {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	var total int
+	for _, t := range tm.tenants {
+		total += t.GetCurrentQPS()
+	}
+	return total
+}
+
 // SetTenant 设置租户（用于持久化恢复）
 func (tm *TenantManager) SetTenant(tenant *TenantStore) {
 	tm.mu.Lock()

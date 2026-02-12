@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"qlite-redis/internal/logger"
+	"qlite-redis/internal/metrics"
 	"qlite-redis/internal/redis"
 )
 
@@ -53,17 +54,45 @@ type HealthResponse struct {
 	TenantCount int    `json:"tenant_count"`
 }
 
+// StatusResponse 全局状态响应
+type StatusResponse struct {
+	// 空间占用
+	DumpFileBytes   int64  `json:"dump_file_bytes"`   // 持久化文件大小
+	TenantUsedBytes int64  `json:"tenant_used_bytes"` // 所有租户内存占用
+	// 进程与主机
+	ProcessMemBytes uint64  `json:"process_mem_bytes"` // 进程总内存（RSS）
+	GoHeapBytes     uint64  `json:"go_heap_bytes"`     // Go 堆内存
+	DiskFreeBytes   uint64  `json:"disk_free_bytes"`  // 磁盘剩余
+	DiskTotalBytes  uint64  `json:"disk_total_bytes"` // 磁盘总空间
+	LoadAvg1        float64 `json:"load_avg_1"`        // CPU 1 分钟负载
+	LoadAvg5        float64 `json:"load_avg_5"`
+	LoadAvg15       float64 `json:"load_avg_15"`
+	// QPS
+	TotalQPS int `json:"total_qps"` // 当前总 QPS
+}
+
+// TenantStatusResponse 指定租户状态响应
+type TenantStatusResponse struct {
+	InstanceID     string `json:"instance_id"`
+	UsedBytes      int64  `json:"used_bytes"`
+	MemoryLimit    int64  `json:"memory_limit_bytes"`
+	CurrentQPS     int    `json:"current_qps"`
+	QPSLimit       int    `json:"qps_limit"`
+}
+
 // Handlers API 处理器
 type Handlers struct {
-	manager *redis.TenantManager
-	redisPort string
+	manager         *redis.TenantManager
+	redisPort       string
+	persistencePath string
 }
 
 // NewHandlers 创建处理器
-func NewHandlers(manager *redis.TenantManager, redisPort string) *Handlers {
+func NewHandlers(manager *redis.TenantManager, redisPort string, persistencePath string) *Handlers {
 	return &Handlers{
-		manager:   manager,
-		redisPort: redisPort,
+		manager:         manager,
+		redisPort:       redisPort,
+		persistencePath: persistencePath,
 	}
 }
 
@@ -318,6 +347,66 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		TPSLimit:         tenant.GetTPSLimit(),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
+}
+
+// Status 状态接口：返回空间占用、进程内存、磁盘、CPU 负载、当前 QPS；或按 instance_id 返回指定租户
+func (h *Handlers) Status(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	instanceID := r.URL.Query().Get("instance_id")
+
+	if instanceID != "" {
+		// 指定租户
+		tenant, err := h.manager.GetTenant(instanceID)
+		if err != nil {
+			if err == redis.ErrTenantNotFound {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]string{"error": "tenant not found"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+
+		resp := TenantStatusResponse{
+			InstanceID:  tenant.InstanceID,
+			UsedBytes:   tenant.GetUsedBytes(),
+			MemoryLimit: tenant.GetMemoryLimit(),
+			CurrentQPS:  tenant.GetCurrentQPS(),
+			QPSLimit:    tenant.GetQPSLimit(),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(resp)
+		return
+	}
+
+	// 全局状态
+	host := metrics.GetHostMetrics(h.persistencePath)
+	dumpSize := metrics.DumpFileSize(h.persistencePath)
+
+	resp := StatusResponse{
+		DumpFileBytes:   dumpSize,
+		TenantUsedBytes: h.manager.GetTotalUsedBytes(),
+		ProcessMemBytes: host.ProcessMemBytes,
+		GoHeapBytes:     host.GoHeapBytes,
+		DiskFreeBytes:   host.DiskFreeBytes,
+		DiskTotalBytes:  host.DiskTotalBytes,
+		LoadAvg1:        host.LoadAvg1,
+		LoadAvg5:        host.LoadAvg5,
+		LoadAvg15:       host.LoadAvg15,
+		TotalQPS:        h.manager.GetTotalQPS(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")

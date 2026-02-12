@@ -251,7 +251,70 @@ X-API-Key: < CONTROL_TOKEN >
 
 ---
 
-### 3.6 获取租户统计
+### 3.6 状态接口
+
+| 项目 | 值 |
+|------|-----|
+| 方法 | GET |
+| 路径 | `/api/v1/status` |
+| 认证 | 是 |
+
+**查询参数**
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| instance_id | string | 否 | 若指定，则仅返回该租户的内存占用与当前 QPS |
+
+**无 instance_id 时响应 200（全局状态）**
+
+```json
+{
+  "dump_file_bytes": 1024,
+  "tenant_used_bytes": 2048,
+  "process_mem_bytes": 16777216,
+  "go_heap_bytes": 8388608,
+  "disk_free_bytes": 107374182400,
+  "disk_total_bytes": 214748364800,
+  "load_avg_1": 0.5,
+  "load_avg_5": 0.4,
+  "load_avg_15": 0.3,
+  "total_qps": 42
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| dump_file_bytes | 持久化文件（dump.rdb）大小字节 |
+| tenant_used_bytes | 所有租户内存占用总和 |
+| process_mem_bytes | 进程总内存（RSS） |
+| go_heap_bytes | Go 堆内存 |
+| disk_free_bytes | 主机磁盘剩余空间 |
+| disk_total_bytes | 主机磁盘总空间 |
+| load_avg_1/5/15 | CPU 1/5/15 分钟负载 |
+| total_qps | 当前总 QPS |
+
+**带 instance_id 时响应 200（指定租户）**
+
+```json
+{
+  "instance_id": "qlite_u_a1b2",
+  "used_bytes": 1024,
+  "memory_limit_bytes": 67108864,
+  "current_qps": 10,
+  "qps_limit": 500
+}
+```
+
+**错误响应**
+
+| 状态码 | 说明 |
+|--------|------|
+| 404 | instance_id 指定的租户不存在 |
+| 500 | 服务内部错误 |
+
+---
+
+### 3.7 获取租户统计
 
 | 项目 | 值 |
 |------|-----|
@@ -303,6 +366,14 @@ curl -X POST http://localhost:16380/api/v1/tenants \
 
 # 使用 X-API-Key
 curl http://localhost:16380/api/v1/tenants/qlite_u_xxx \
+  -H "X-API-Key: your-token"
+
+# 状态接口（全局）
+curl http://localhost:16380/api/v1/status \
+  -H "X-API-Key: your-token"
+
+# 状态接口（指定租户）
+curl "http://localhost:16380/api/v1/status?instance_id=qlite_u_xxx" \
   -H "X-API-Key: your-token"
 ```
 

@@ -36,7 +36,7 @@ func main() {
 	}()
 
 	// REST API 服务器
-	apiSrv := api.NewServer(cfg.ControlListenAddr, cfg.ControlToken, manager, cfg.RedisListenAddr)
+	apiSrv := api.NewServer(cfg.ControlListenAddr, cfg.ControlToken, manager, cfg.RedisListenAddr, cfg.PersistencePath)
 	go func() {
 		if err := apiSrv.Start(); err != nil && err != http.ErrServerClosed {
 			logger.Error("API server error", "error", err)

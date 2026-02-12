@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.2-rc1] - 2025-02-13
+
+### Added
+- REST API `/api/v1/status`：返回空间占用、进程内存、磁盘剩余、CPU 负载、当前 QPS
+- 支持 `?instance_id=xxx` 查询指定租户的内存占用与当前 QPS
+
 ## [1.0.1-rc1] - 2025-02-13
 
 ### Added

@@ -11,22 +11,24 @@ import (
 
 // Server REST API 服务器
 type Server struct {
-	addr    string
-	token   string
-	manager *redis.TenantManager
-	redisPort string
-	version string
-	server  *http.Server
+	addr             string
+	token            string
+	manager          *redis.TenantManager
+	redisPort        string
+	persistencePath  string
+	version          string
+	server           *http.Server
 }
 
 // NewServer 创建 REST API 服务器
-func NewServer(addr, token string, manager *redis.TenantManager, redisPort string) *Server {
+func NewServer(addr, token string, manager *redis.TenantManager, redisPort string, persistencePath string) *Server {
 	return &Server{
-		addr:      addr,
-		token:     token,
-		manager:   manager,
-		redisPort: redisPort,
-		version:   config.Version,
+		addr:            addr,
+		token:           token,
+		manager:         manager,
+		redisPort:       redisPort,
+		persistencePath: persistencePath,
+		version:         config.Version,
 	}
 }
 
@@ -35,7 +37,7 @@ const maxRequestBodyBytes = 1024 * 1024
 
 // Start 启动服务器
 func (s *Server) Start() error {
-	handlers := NewHandlers(s.manager, s.redisPort)
+	handlers := NewHandlers(s.manager, s.redisPort, s.persistencePath)
 	mux := http.NewServeMux()
 
 	// 健康检查不需要认证（仍需限速）
@@ -49,6 +51,10 @@ func (s *Server) Start() error {
 		}
 		path := r.URL.Path
 
+		if path == "/api/v1/status" && r.Method == http.MethodGet {
+			handlers.Status(w, r)
+			return
+		}
 		if strings.HasPrefix(path, "/api/v1/tenants/") {
 			if strings.HasSuffix(path, "/stats") {
 				handlers.GetTenantStats(w, r)
