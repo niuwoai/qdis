@@ -132,6 +132,11 @@ class PersistenceTest
       end
       redis.expire('zset_0', 3600)
 
+      # Stream
+      KEY_COUNT.times do |i|
+        redis.xadd("stream_#{i}", { 'data' => "stream_val_#{i}_#{tenant[:id]}" })
+      end
+
       # 逻辑数据库：在 db1 写入额外数据（用于验证多 db 持久化）
       redis.select(1)
       redis.set('db1_persist_key', "db1_value_#{tenant[:id]}")
@@ -201,6 +206,9 @@ class PersistenceTest
 
       zset_ok = (0...KEY_COUNT).all? { |i| redis.zcard("zset_#{i}") == 3 }
       assert(zset_ok, "租户 #{tenant[:id]} 全部 #{KEY_COUNT} 个 zset 正确")
+
+      stream_ok = (0...KEY_COUNT).all? { |i| redis.xlen("stream_#{i}") == 1 }
+      assert(stream_ok, "租户 #{tenant[:id]} 全部 #{KEY_COUNT} 个 stream 正确")
 
       ttl = redis.ttl('str_0')
       assert(ttl > 0 && ttl <= 3600, "租户 #{tenant[:id]} TTL 正确 (#{ttl})")

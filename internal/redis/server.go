@@ -17,6 +17,8 @@ var writeCommands = map[string]struct{}{
 	"LPUSH": {}, "RPUSH": {}, "LPOP": {}, "RPOP": {},
 	"SADD": {}, "SREM": {},
 	"ZADD": {}, "ZREM": {},
+	"XADD": {},
+	"PUBLISH": {},
 }
 
 func isWriteCommand(cmd string) bool {
@@ -26,9 +28,10 @@ func isWriteCommand(cmd string) bool {
 
 // Server Redis 协议服务器
 type Server struct {
-	addr          string
-	manager      *TenantManager
-	redisServer   *redcon.Server
+	addr        string
+	manager     *TenantManager
+	pubSub      *PubSubManager
+	redisServer *redcon.Server
 }
 
 // NewServer 创建新的 Redis 服务器
@@ -36,6 +39,7 @@ func NewServer(addr string, manager *TenantManager) *Server {
 	return &Server{
 		addr:    addr,
 		manager: manager,
+		pubSub:  NewPubSubManager(),
 	}
 }
 
@@ -55,11 +59,9 @@ func (s *Server) Start() error {
 			return true
 		},
 		func(conn redcon.Conn, err error) {
-			// 连接关闭时减少计数
-			if c := getConnCtx(conn); c.remoteAddr != "" {
-				globalGuard.OnConnectionClosed(c.remoteAddr)
-			}
-			removeConnCtx(conn)
+			c := getConnCtx(conn)
+			s.pubSub.RemoveConn(conn, c.instanceID)
+			removeConnCtx(conn) // 移除后 connCtxs 计数自动减少，无需手动减
 		},
 	)
 
@@ -127,6 +129,17 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
+	// 订阅模式下仅允许 Pub/Sub 相关命令
+	if isSubscribed(conn) {
+		switch command {
+		case "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "PING", "QUIT":
+			// 允许
+		default:
+			conn.WriteError("ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context")
+			return
+		}
+	}
+
 	// 其他命令需要认证
 	if !isAuthenticated(conn) {
 		conn.WriteError("NOAUTH Authentication required.")
@@ -141,10 +154,12 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	// 检查 QPS
-	if err := tenant.CheckQPS(); err != nil {
-		conn.WriteError("ERR rate limit exceeded")
-		return
+	// 检查 QPS（SUBSCRIBE 类命令跳过，避免阻塞订阅模式）
+	if command != "SUBSCRIBE" && command != "UNSUBSCRIBE" && command != "PSUBSCRIBE" && command != "PUNSUBSCRIBE" {
+		if err := tenant.CheckQPS(); err != nil {
+			conn.WriteError("ERR rate limit exceeded")
+			return
+		}
 	}
 
 	// 写命令需检查 TPS
@@ -255,6 +270,30 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdZRem(conn, tenant, db, args)
 	case "ZCARD":
 		s.cmdZCard(conn, db, args)
+
+	// Stream 命令
+	case "XADD":
+		s.cmdXAdd(conn, tenant, db, args)
+	case "XRANGE":
+		s.cmdXRange(conn, db, args)
+	case "XLEN":
+		s.cmdXLen(conn, db, args)
+	case "XREAD":
+		s.cmdXRead(conn, db, args)
+
+	// Pub/Sub 命令
+	case "SUBSCRIBE":
+		s.cmdSubscribe(conn, tenant, args)
+	case "UNSUBSCRIBE":
+		s.cmdUnsubscribe(conn, tenant, args)
+	case "PSUBSCRIBE":
+		s.cmdPSubscribe(conn, tenant, args)
+	case "PUNSUBSCRIBE":
+		s.cmdPUnsubscribe(conn, tenant, args)
+	case "PUBLISH":
+		s.cmdPublish(conn, tenant, args)
+	case "PUBSUB":
+		s.cmdPubsub(conn, tenant, args)
 
 	// 服务器命令
 	case "INFO":

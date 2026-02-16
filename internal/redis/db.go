@@ -7,6 +7,17 @@ import (
 // NumDBs 每个租户的数据库数量（0-15，兼容 Redis）
 const NumDBs = 16
 
+// StreamEntry Stream 条目：ID (timestamp-sequence) -> field-value pairs
+type StreamEntry struct {
+	ID     string
+	Fields map[string]string
+}
+
+// Stream 结构：按 ID 有序存储
+type Stream struct {
+	Entries []StreamEntry
+}
+
 // RedisDB 单个逻辑数据库（keyspace）
 type RedisDB struct {
 	tenant *TenantStore
@@ -17,6 +28,7 @@ type RedisDB struct {
 	listKeys     map[string][]string
 	setKeys      map[string]map[string]struct{}
 	sortedsetKeys map[string]SortedSet
+	streamKeys   map[string]*Stream
 	ttl          map[string]time.Time
 }
 
@@ -28,8 +40,9 @@ func newRedisDB(tenant *TenantStore) *RedisDB {
 		stringKeys:   make(map[string]string),
 		hashKeys:     make(map[string]map[string]string),
 		listKeys:     make(map[string][]string),
-		setKeys:     make(map[string]map[string]struct{}),
+		setKeys:      make(map[string]map[string]struct{}),
 		sortedsetKeys: make(map[string]SortedSet),
+		streamKeys:   make(map[string]*Stream),
 		ttl:          make(map[string]time.Time),
 	}
 }
@@ -125,6 +138,16 @@ func (db *RedisDB) deleteKeyUnsafe(key string) bool {
 			freedBytes += int64(len(zset) * 8)
 			delete(db.sortedsetKeys, key)
 		}
+	case "stream":
+		if stream, ok := db.streamKeys[key]; ok {
+			for _, e := range stream.Entries {
+				freedBytes += int64(len(e.ID))
+				for k, v := range e.Fields {
+					freedBytes += int64(len(k) + len(v))
+				}
+			}
+			delete(db.streamKeys, key)
+		}
 	}
 	delete(db.keys, key)
 	delete(db.ttl, key)
@@ -161,7 +184,8 @@ func (db *RedisDB) GetHashKeys() map[string]map[string]string { return db.hashKe
 func (db *RedisDB) GetListKeys() map[string][]string { return db.listKeys }
 func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} { return db.setKeys }
 func (db *RedisDB) GetSortedsetKeys() map[string]SortedSet { return db.sortedsetKeys }
-func (db *RedisDB) GetTTL() map[string]time.Time     { return db.ttl }
+func (db *RedisDB) GetStreamKeys() map[string]*Stream     { return db.streamKeys }
+func (db *RedisDB) GetTTL() map[string]time.Time           { return db.ttl }
 
 func (db *RedisDB) SetKeys(keys map[string]string)       { db.keys = keys }
 func (db *RedisDB) SetStringKeys(m map[string]string)     { db.stringKeys = m }
@@ -169,4 +193,5 @@ func (db *RedisDB) SetHashKeys(m map[string]map[string]string) { db.hashKeys = m
 func (db *RedisDB) SetListKeys(m map[string][]string)     { db.listKeys = m }
 func (db *RedisDB) SetSetKeys(m map[string]map[string]struct{}) { db.setKeys = m }
 func (db *RedisDB) SetSortedsetKeys(m map[string]SortedSet) { db.sortedsetKeys = m }
-func (db *RedisDB) SetTTL(m map[string]time.Time)     { db.ttl = m }
+func (db *RedisDB) SetStreamKeys(m map[string]*Stream)     { db.streamKeys = m }
+func (db *RedisDB) SetTTL(m map[string]time.Time)          { db.ttl = m }

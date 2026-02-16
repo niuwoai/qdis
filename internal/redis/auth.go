@@ -10,6 +10,7 @@ import (
 type connCtx struct {
 	instanceID    string
 	authenticated bool
+	subscribed    bool   // 是否处于 Pub/Sub 订阅模式
 	remoteAddr    string // 用于安全模块（连接关闭时减计数）
 	selectedDB    int    // 当前选中的数据库 0-15
 	responseMu    sync.Mutex // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
@@ -42,6 +43,19 @@ func removeConnCtx(conn redcon.Conn) {
 	connMu.Lock()
 	defer connMu.Unlock()
 	delete(connCtxs, conn)
+}
+
+// countConnectionsByIP 统计指定 IP 的当前连接数（基于 connCtxs 实时计数，避免手动增减不同步）
+func countConnectionsByIP(ip string) int {
+	connMu.RLock()
+	defer connMu.RUnlock()
+	n := 0
+	for _, c := range connCtxs {
+		if c.remoteAddr != "" && extractIP(c.remoteAddr) == ip {
+			n++
+		}
+	}
+	return n
 }
 
 // isAuthenticated 检查是否已认证
@@ -78,4 +92,17 @@ func authenticate(conn redcon.Conn, instanceID string) {
 	c.instanceID = instanceID
 	c.authenticated = true
 	setConnCtx(conn, c)
+}
+
+// setSubscribed 设置订阅模式
+func setSubscribed(conn redcon.Conn, v bool) {
+	c := getConnCtx(conn)
+	c.subscribed = v
+	setConnCtx(conn, c)
+}
+
+// isSubscribed 是否处于订阅模式
+func isSubscribed(conn redcon.Conn) bool {
+	c := getConnCtx(conn)
+	return c.subscribed
 }

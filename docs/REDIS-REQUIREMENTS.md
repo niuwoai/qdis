@@ -19,10 +19,8 @@
 - 主从复制
 - AOF 持久化
 - 集群 / 分片
-- Pub/Sub
 - Lua 脚本（EVAL）
 - 事务（MULTI/EXEC）
-- Stream
 
 ---
 

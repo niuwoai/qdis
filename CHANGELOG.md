@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.1] - 2026-02-17
+
+### Fixed
+- 单 IP 连接数统计：改用 connCtxs 实时计数，修复已断连接未及时摘除导致计数虚高的问题
+- 支持 `MAX_CONN_PER_IP` 环境变量覆盖默认值（默认 50）
+
+## [1.1.0] - 2025-02-15
+
+### Added
+- **Stream**：XADD, XRANGE, XLEN, XREAD（支持 MAXLEN 裁剪），持久化
+- **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB CHANNELS/NUMSUB/NUMPAT
+- 多租户严格隔离：Stream 按 keyspace 隔离，Pub/Sub 按 instanceID 独立订阅空间
+
 ## [1.0.2-rc1] - 2025-02-13
 
 ### Added

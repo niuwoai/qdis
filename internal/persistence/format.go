@@ -28,12 +28,19 @@ type TenantData struct {
 	TTL           map[string]int64              `json:"ttl,omitempty"` // 秒数
 }
 
+// StreamEntryData Stream 条目序列化格式
+type StreamEntryData struct {
+	ID     string            `json:"id"`
+	Fields map[string]string  `json:"fields"`
+}
+
 // DBData 单个逻辑数据库的数据
 type DBData struct {
 	StringKeys    map[string]string             `json:"stringKeys"`
 	HashKeys      map[string]map[string]string  `json:"hashKeys"`
-	ListKeys      map[string][]string           `json:"listKeys"`
-	SetKeys       map[string][]string           `json:"setKeys"` // 序列化为 []string
+	ListKeys      map[string][]string          `json:"listKeys"`
+	SetKeys       map[string][]string          `json:"setKeys"` // 序列化为 []string
 	SortedsetKeys map[string]map[string]float64 `json:"sortedsetKeys"`
-	TTL           map[string]int64              `json:"ttl"` // 秒数
+	StreamKeys    map[string][]StreamEntryData `json:"streamKeys,omitempty"`
+	TTL           map[string]int64             `json:"ttl"` // 秒数
 }

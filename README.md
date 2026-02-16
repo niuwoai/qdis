@@ -89,6 +89,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN
 - **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
 - **有序集合**：ZADD, ZRANGE, ZREM, ZCARD
+- **Stream**：XADD, XRANGE, XLEN, XREAD
+- **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **服务器**：INFO, DBSIZE
 
 ## REST API
@@ -122,6 +124,6 @@ ruby test/persistence_test.rb
 
 ## 版本
 
-当前版本：1.0.0-rc4
+当前版本：1.1.0
 
 详见 [CHANGELOG.md](CHANGELOG.md)

@@ -105,6 +105,7 @@ func (r *RDB) Dump() error {
 				ListKeys:      make(map[string][]string),
 				SetKeys:       make(map[string][]string),
 				SortedsetKeys: make(map[string]map[string]float64),
+				StreamKeys:    make(map[string][]StreamEntryData),
 				TTL:           make(map[string]int64),
 			}
 
@@ -134,6 +135,13 @@ func (r *RDB) Dump() error {
 					dbData.SortedsetKeys[k][member] = score
 				}
 			}
+			for k, stream := range db.GetStreamKeys() {
+				entries := make([]StreamEntryData, 0, len(stream.Entries))
+				for _, e := range stream.Entries {
+					entries = append(entries, StreamEntryData{ID: e.ID, Fields: e.Fields})
+				}
+				dbData.StreamKeys[k] = entries
+			}
 			now := time.Now()
 			for k, expireTime := range db.GetTTL() {
 				if now.Before(expireTime) {
@@ -144,7 +152,7 @@ func (r *RDB) Dump() error {
 
 			// 仅保存非空 db
 			if len(dbData.StringKeys) > 0 || len(dbData.HashKeys) > 0 || len(dbData.ListKeys) > 0 ||
-				len(dbData.SetKeys) > 0 || len(dbData.SortedsetKeys) > 0 {
+				len(dbData.SetKeys) > 0 || len(dbData.SortedsetKeys) > 0 || len(dbData.StreamKeys) > 0 {
 				data.Databases[dbIdx] = dbData
 			}
 		}
@@ -226,6 +234,7 @@ func (r *RDB) Load() error {
 				listKeys := make(map[string][]string)
 				setKeys := make(map[string]map[string]struct{})
 				sortedsetKeys := make(map[string]redis.SortedSet)
+				streamKeys := make(map[string]*redis.Stream)
 				ttl := make(map[string]time.Time)
 
 				for k, v := range dbData.StringKeys {
@@ -256,6 +265,14 @@ func (r *RDB) Load() error {
 					}
 					sortedsetKeys[k] = zset
 				}
+				for k, entries := range dbData.StreamKeys {
+					keys[k] = "stream"
+					stream := &redis.Stream{Entries: make([]redis.StreamEntry, 0, len(entries))}
+					for _, e := range entries {
+						stream.Entries = append(stream.Entries, redis.StreamEntry{ID: e.ID, Fields: e.Fields})
+					}
+					streamKeys[k] = stream
+				}
 				for k, seconds := range dbData.TTL {
 					if seconds > 0 {
 						ttl[k] = now.Add(time.Duration(seconds) * time.Second)
@@ -268,6 +285,7 @@ func (r *RDB) Load() error {
 				db.SetListKeys(listKeys)
 				db.SetSetKeys(setKeys)
 				db.SetSortedsetKeys(sortedsetKeys)
+				db.SetStreamKeys(streamKeys)
 				db.SetTTL(ttl)
 
 				for k, v := range stringKeys {
@@ -284,6 +302,15 @@ func (r *RDB) Load() error {
 				}
 				for k, v := range sortedsetKeys {
 					totalBytes += tenant.EstimateMemory(k, v)
+				}
+				for k, stream := range streamKeys {
+					totalBytes += int64(len(k))
+					for _, e := range stream.Entries {
+						totalBytes += int64(len(e.ID))
+						for fk, fv := range e.Fields {
+							totalBytes += int64(len(fk) + len(fv))
+						}
+					}
 				}
 			}
 		} else {

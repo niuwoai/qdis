@@ -37,6 +37,8 @@ class TestSuite
     test_redis_full_commands
     test_select_logic_database
     test_multi_tenant_isolation
+    test_stream_multi_tenant_isolation
+    test_pubsub_multi_tenant_isolation
     test_delete_tenant
     test_delete_nonexistent_tenant
 
@@ -307,6 +309,17 @@ class TestSuite
       redis.zrem('zset1', 'm1')
       assert(redis.zcard('zset1') == OPS_COUNT - 2, "ZREM")
 
+      # Stream: XADD/XRANGE/XLEN/XREAD
+      redis.del('stream1')
+      OPS_COUNT.times do |i|
+        redis.xadd('stream1', { 'field' => "value_#{i}" })
+      end
+      assert(redis.xlen('stream1') == OPS_COUNT, "XADD/XLEN")
+      range = redis.xrange('stream1', '-', '+')
+      assert(range.size == OPS_COUNT, "XRANGE 数量")
+      read_result = redis.xread(['stream1'], ['0'])
+      assert(read_result && read_result['stream1']&.size == OPS_COUNT, "XREAD")
+
       # Server: DBSIZE（INFO 格式与 redis gem 解析可能不兼容，略过）
       size = redis.dbsize
       assert(size.is_a?(Integer) && size >= 0, "DBSIZE 返回整数")
@@ -402,6 +415,86 @@ class TestSuite
       log_warn("redis gem 未安装，跳过多租户隔离测试")
     rescue => e
       log_error("多租户隔离测试失败: #{e.message}")
+      @failed += 1
+    end
+  end
+
+  def test_stream_multi_tenant_isolation
+    log_info("\n测试: Stream 多租户隔离")
+    body = {
+      instance_id: 'qlite_u_stream_tenant',
+      password: 'stream_pass',
+      memory_limit_bytes: MEMORY_LIMIT,
+      qps_limit: QPS_LIMIT,
+      tps_limit: TPS_LIMIT
+    }
+    @api.request('POST', '/api/v1/tenants', body: body)
+
+    begin
+      r1 = redis_client(TEST_INSTANCE_ID, 'newpass123')
+      r1.xadd('shared_stream', { 'data' => 'tenant1_secret' })
+      r1.close
+
+      r2 = redis_client('qlite_u_stream_tenant', 'stream_pass')
+      range = r2.xrange('shared_stream', '-', '+')
+      assert(range.empty?, "租户2 无法读取租户1 的 stream")
+      r2.xadd('stream2_only', { 'data' => 'tenant2_data' })
+      r2.close
+
+      r1 = redis_client(TEST_INSTANCE_ID, 'newpass123')
+      range = r1.xrange('stream2_only', '-', '+')
+      assert(range.empty?, "租户1 无法读取租户2 的 stream")
+      r1.close
+
+      @api.request('DELETE', '/api/v1/tenants/qlite_u_stream_tenant')
+    rescue LoadError
+      log_warn("redis gem 未安装，跳过 Stream 隔离测试")
+    rescue => e
+      log_error("Stream 多租户隔离测试失败: #{e.message}")
+      @failed += 1
+    end
+  end
+
+  def test_pubsub_multi_tenant_isolation
+    log_info("\n测试: Pub/Sub 多租户隔离")
+    body = {
+      instance_id: 'qlite_u_pubsub_tenant',
+      password: 'pubsub_pass',
+      memory_limit_bytes: MEMORY_LIMIT,
+      qps_limit: QPS_LIMIT,
+      tps_limit: TPS_LIMIT
+    }
+    @api.request('POST', '/api/v1/tenants', body: body)
+
+    begin
+      received = []
+      sub_thread = Thread.new do
+        r = redis_client(TEST_INSTANCE_ID, 'newpass123')
+        r.subscribe('foo') do |on|
+          on.message do |_ch, msg|
+            received << msg
+          end
+        end
+      rescue IOError, StandardError
+        # 连接关闭或线程被 kill 时可能抛出
+      end
+      sleep 0.5 # 等待订阅完成
+
+      # 租户 B 发布到 foo（租户 A 不应收到）
+      r2 = redis_client('qlite_u_pubsub_tenant', 'pubsub_pass')
+      r2.publish('foo', 'tenant2_message')
+      r2.close
+      sleep 0.5
+
+      # 验证租户 A 未收到租户 B 的消息
+      assert(!received.include?('tenant2_message'), "租户 A 不应收到租户 B 的消息")
+      sub_thread.kill if sub_thread.alive?
+      sub_thread.join(0.5)
+      @api.request('DELETE', '/api/v1/tenants/qlite_u_pubsub_tenant')
+    rescue LoadError
+      log_warn("redis gem 未安装，跳过 Pub/Sub 隔离测试")
+    rescue => e
+      log_error("Pub/Sub 多租户隔离测试失败: #{e.message}")
       @failed += 1
     end
   end
