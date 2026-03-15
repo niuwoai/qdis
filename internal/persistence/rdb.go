@@ -19,6 +19,7 @@ type RDB struct {
 	mu        sync.Mutex
 	ticker    *time.Ticker
 	stopCh    chan struct{}
+	stopOnce  sync.Once // 确保 stopCh 只关闭一次
 }
 
 // NewRDB 创建 RDB 管理器
@@ -33,6 +34,14 @@ func NewRDB(path string, intervalMinutes int, manager *redis.TenantManager) *RDB
 
 // Start 启动定时快照
 func (r *RDB) Start() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// 防止重复启动 goroutine
+	if r.ticker != nil {
+		return
+	}
+
 	r.ticker = time.NewTicker(r.interval)
 	go func() {
 		for {
@@ -50,21 +59,113 @@ func (r *RDB) Start() {
 
 // Stop 停止定时快照
 func (r *RDB) Stop() {
+	r.mu.Lock()
 	if r.ticker != nil {
 		r.ticker.Stop()
+		r.ticker = nil
 	}
-	select {
-	case <-r.stopCh:
-		// 已经关闭
-	default:
+	r.mu.Unlock()
+
+	r.stopOnce.Do(func() {
 		close(r.stopCh)
+		// 最后保存一次
+		if err := r.Dump(); err != nil {
+			logger.Error("error dumping RDB on stop", "error", err, "path", r.path)
+		} else {
+			logger.Info("RDB dumped successfully", "path", r.path)
+		}
+	})
+}
+
+// tenantSnapshot 租户快照数据（不包含锁）
+type tenantSnapshot struct {
+	instanceID string
+	data       TenantData
+}
+
+// collectTenantData 收集单个租户的数据（持有锁的时间最短）
+func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
+	tenant, err := r.manager.GetTenant(instanceID)
+	if err != nil {
+		return nil
 	}
-	// 最后保存一次
-	if err := r.Dump(); err != nil {
-		logger.Error("error dumping RDB on stop", "error", err, "path", r.path)
-	} else {
-		logger.Info("RDB dumped successfully", "path", r.path)
+
+	tenant.RLock()
+	defer tenant.RUnlock()
+
+	snapshot := &tenantSnapshot{
+		instanceID: instanceID,
+		data: TenantData{
+			Password:         tenant.Password,
+			MemoryLimitBytes: tenant.GetMemoryLimit(),
+			QPSLimit:         tenant.GetQPSLimit(),
+			TPSLimit:         tenant.GetTPSLimit(),
+			Databases:        make(map[int]DBData),
+		},
 	}
+
+	// 遍历 16 个 db 保存
+	for dbIdx := 0; dbIdx < redis.NumDBs; dbIdx++ {
+		db := tenant.GetDBForPersistence(dbIdx)
+		dbData := DBData{
+			StringKeys:    make(map[string]string),
+			HashKeys:      make(map[string]map[string]string),
+			ListKeys:      make(map[string][]string),
+			SetKeys:       make(map[string][]string),
+			SortedsetKeys: make(map[string]map[string]float64),
+			StreamKeys:    make(map[string][]StreamEntryData),
+			TTL:           make(map[string]int64),
+		}
+
+		for k, v := range db.GetStringKeys() {
+			dbData.StringKeys[k] = v
+		}
+		for k, v := range db.GetHashKeys() {
+			dbData.HashKeys[k] = make(map[string]string)
+			for fk, fv := range v {
+				dbData.HashKeys[k][fk] = fv
+			}
+		}
+		for k, v := range db.GetListKeys() {
+			dbData.ListKeys[k] = make([]string, len(v))
+			copy(dbData.ListKeys[k], v)
+		}
+		for k, v := range db.GetSetKeys() {
+			members := make([]string, 0, len(v))
+			for member := range v {
+				members = append(members, member)
+			}
+			dbData.SetKeys[k] = members
+		}
+		for k, v := range db.GetSortedsetKeys() {
+			dbData.SortedsetKeys[k] = make(map[string]float64)
+			for member, score := range v {
+				dbData.SortedsetKeys[k][member] = score
+			}
+		}
+		for k, stream := range db.GetStreamKeys() {
+			entries := make([]StreamEntryData, 0, len(stream.Entries))
+			for _, e := range stream.Entries {
+				entries = append(entries, StreamEntryData{ID: e.ID, Fields: e.Fields})
+			}
+			dbData.StreamKeys[k] = entries
+		}
+		now := time.Now()
+		for k, expireTime := range db.GetTTL() {
+			if now.Before(expireTime) {
+				remaining := expireTime.Sub(now)
+				dbData.TTL[k] = int64(remaining.Seconds())
+			}
+		}
+
+		// 仅保存非空 db
+		if len(dbData.StringKeys) > 0 || len(dbData.HashKeys) > 0 || len(dbData.ListKeys) > 0 ||
+			len(dbData.SetKeys) > 0 || len(dbData.SortedsetKeys) > 0 || len(dbData.StreamKeys) > 0 {
+			snapshot.data.Databases[dbIdx] = dbData
+		}
+	}
+
+	return snapshot
 }
 
 // Dump 保存快照
@@ -81,84 +182,12 @@ func (r *RDB) Dump() error {
 	// 获取所有租户 ID
 	tenantIDs := r.manager.ListTenants()
 
+	// 收集所有租户数据（每个租户锁的持有时间最短）
 	for _, instanceID := range tenantIDs {
-		tenant, err := r.manager.GetTenant(instanceID)
-		if err != nil {
-			continue
+		snapshot := r.collectTenantData(instanceID)
+		if snapshot != nil {
+			format.Tenants[snapshot.instanceID] = snapshot.data
 		}
-
-		tenant.RLock()
-		data := TenantData{
-			Password:         tenant.Password,
-			MemoryLimitBytes: tenant.GetMemoryLimit(),
-			QPSLimit:         tenant.GetQPSLimit(),
-			TPSLimit:         tenant.GetTPSLimit(),
-			Databases:        make(map[int]DBData),
-		}
-
-		// 遍历 16 个 db 保存
-		for dbIdx := 0; dbIdx < redis.NumDBs; dbIdx++ {
-			db := tenant.GetDBForPersistence(dbIdx)
-			dbData := DBData{
-				StringKeys:    make(map[string]string),
-				HashKeys:      make(map[string]map[string]string),
-				ListKeys:      make(map[string][]string),
-				SetKeys:       make(map[string][]string),
-				SortedsetKeys: make(map[string]map[string]float64),
-				StreamKeys:    make(map[string][]StreamEntryData),
-				TTL:           make(map[string]int64),
-			}
-
-			for k, v := range db.GetStringKeys() {
-				dbData.StringKeys[k] = v
-			}
-			for k, v := range db.GetHashKeys() {
-				dbData.HashKeys[k] = make(map[string]string)
-				for fk, fv := range v {
-					dbData.HashKeys[k][fk] = fv
-				}
-			}
-			for k, v := range db.GetListKeys() {
-				dbData.ListKeys[k] = make([]string, len(v))
-				copy(dbData.ListKeys[k], v)
-			}
-			for k, v := range db.GetSetKeys() {
-				members := make([]string, 0, len(v))
-				for member := range v {
-					members = append(members, member)
-				}
-				dbData.SetKeys[k] = members
-			}
-			for k, v := range db.GetSortedsetKeys() {
-				dbData.SortedsetKeys[k] = make(map[string]float64)
-				for member, score := range v {
-					dbData.SortedsetKeys[k][member] = score
-				}
-			}
-			for k, stream := range db.GetStreamKeys() {
-				entries := make([]StreamEntryData, 0, len(stream.Entries))
-				for _, e := range stream.Entries {
-					entries = append(entries, StreamEntryData{ID: e.ID, Fields: e.Fields})
-				}
-				dbData.StreamKeys[k] = entries
-			}
-			now := time.Now()
-			for k, expireTime := range db.GetTTL() {
-				if now.Before(expireTime) {
-					remaining := expireTime.Sub(now)
-					dbData.TTL[k] = int64(remaining.Seconds())
-				}
-			}
-
-			// 仅保存非空 db
-			if len(dbData.StringKeys) > 0 || len(dbData.HashKeys) > 0 || len(dbData.ListKeys) > 0 ||
-				len(dbData.SetKeys) > 0 || len(dbData.SortedsetKeys) > 0 || len(dbData.StreamKeys) > 0 {
-				data.Databases[dbIdx] = dbData
-			}
-		}
-
-		tenant.RUnlock()
-		format.Tenants[tenant.InstanceID] = data
 	}
 
 	// 写入文件
@@ -170,10 +199,14 @@ func (r *RDB) Dump() error {
 	// 先写入临时文件，然后重命名（原子操作）
 	tmpPath := r.path + ".tmp"
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		// 清理临时文件
+		os.Remove(tmpPath)
 		return fmt.Errorf("failed to write RDB: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, r.path); err != nil {
+		// 清理临时文件
+		os.Remove(tmpPath)
 		return fmt.Errorf("failed to rename RDB: %w", err)
 	}
 

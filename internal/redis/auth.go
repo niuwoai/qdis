@@ -2,6 +2,8 @@ package redis
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -14,28 +16,73 @@ type connCtx struct {
 	remoteAddr    string // 用于安全模块（连接关闭时减计数）
 	selectedDB    int    // 当前选中的数据库 0-15
 	responseMu    sync.Mutex // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
+	lastUsed      int64  // 最后使用时间（Unix 纳秒时间戳，用于清理过期连接）
 }
 
 var (
-	connCtxs = make(map[redcon.Conn]*connCtx)
-	connMu   sync.RWMutex
+	connCtxs      = make(map[redcon.Conn]*connCtx)
+	connMu        sync.RWMutex
+	connCleanerStarted int32 // 原子操作标记清理器是否已启动
 )
+
+// 启动连接上下文清理器（防止 connCtxs 无限增长）
+func startConnCleaner() {
+	if !atomic.CompareAndSwapInt32(&connCleanerStarted, 0, 1) {
+		return
+	}
+
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			cleanStaleConns()
+		}
+	}()
+}
+
+// cleanStaleConns 清理过期的连接上下文
+func cleanStaleConns() {
+	connMu.Lock()
+	defer connMu.Unlock()
+
+	now := time.Now().UnixNano()
+	threshold := 30 * 60 * 1000000000 // 30 分钟（纳秒）
+
+	for conn, ctx := range connCtxs {
+		// 如果连接超过 30 分钟未使用，检查连接是否仍然有效
+		if now-atomic.LoadInt64(&ctx.lastUsed) > threshold {
+			// 尝试检测连接是否已关闭
+			if conn == nil || !conn.IsActive() {
+				delete(connCtxs, conn)
+			}
+		}
+	}
+}
 
 // getConnCtx 获取连接上下文
 func getConnCtx(conn redcon.Conn) *connCtx {
 	connMu.RLock()
 	defer connMu.RUnlock()
 	if c, ok := connCtxs[conn]; ok {
+		// 更新最后使用时间
+		atomic.StoreInt64(&c.lastUsed, time.Now().UnixNano())
 		return c
 	}
-	return &connCtx{}
+	return &connCtx{lastUsed: time.Now().UnixNano()}
 }
 
 // setConnCtx 设置连接上下文
 func setConnCtx(conn redcon.Conn, c *connCtx) {
+	c.lastUsed = time.Now().UnixNano()
 	connMu.Lock()
 	defer connMu.Unlock()
 	connCtxs[conn] = c
+
+	// 确保清理器已启动
+	if atomic.LoadInt32(&connCleanerStarted) == 0 {
+		startConnCleaner()
+	}
 }
 
 // removeConnCtx 移除连接上下文

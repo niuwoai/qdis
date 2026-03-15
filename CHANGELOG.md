@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2] - 2026-03-15
+
+### Fixed
+- **Goroutine 泄露**：修复 RDB 持久化定时器可能重复启动的问题，添加启动前检查
+- **Goroutine 泄露**：修复 Tenant 过期清理 goroutine 可能重复启动的问题，添加启动状态标记
+- **内存泄露**：为连接上下文（connCtxs）添加自动清理机制，防止长期运行时 map 无限增长
+- **性能优化**：重构 RDB 持久化流程，将数据收集与序列化分离，缩短租户锁持有时间
+- **资源清理**：完善临时文件清理逻辑，确保写入失败时清理 .tmp 文件
+
 ## [1.1.1] - 2026-02-17
 
 ### Fixed

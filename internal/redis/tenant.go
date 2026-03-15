@@ -26,7 +26,10 @@ type TenantStore struct {
 	tpsCounter  int
 	tpsWindow   time.Time
 	CreatedAt   time.Time
-	stopCh      chan struct{}
+	stopCh         chan struct{}
+	stopOnce       sync.Once     // 确保 stopCh 只关闭一次
+	cleanerStarted bool          // 标记清理 goroutine 是否已启动
+	cleanerMu      sync.Mutex    // 保护 cleanerStarted
 }
 
 // NewTenantStore 创建新的租户存储
@@ -71,10 +74,19 @@ func (ts *TenantStore) cleanExpiredKeys() {
 
 // StartExpirationCleaner 启动后台清理 goroutine
 func (ts *TenantStore) StartExpirationCleaner() {
+	ts.cleanerMu.Lock()
+	defer ts.cleanerMu.Unlock()
+
+	// 防止重复启动 goroutine
+	if ts.cleanerStarted {
+		return
+	}
+
+	ts.cleanerStarted = true
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
-		
+
 		for {
 			select {
 			case <-ticker.C:
@@ -88,12 +100,9 @@ func (ts *TenantStore) StartExpirationCleaner() {
 
 // StopExpirationCleaner 停止后台清理 goroutine
 func (ts *TenantStore) StopExpirationCleaner() {
-	select {
-	case <-ts.stopCh:
-		// 已经关闭
-	default:
+	ts.stopOnce.Do(func() {
 		close(ts.stopCh)
-	}
+	})
 }
 
 // EstimateMemory 估算内存使用（key + value + 固定开销）
@@ -271,10 +280,13 @@ func (tm *TenantManager) DeleteTenant(instanceID string) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	if _, exists := tm.tenants[instanceID]; !exists {
+	tenant, exists := tm.tenants[instanceID]
+	if !exists {
 		return ErrTenantNotFound
 	}
 
+	// 停止后台清理 goroutine，避免泄漏
+	tenant.StopExpirationCleaner()
 	delete(tm.tenants, instanceID)
 	return nil
 }
