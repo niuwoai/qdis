@@ -38,17 +38,18 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	// 从头部插入
-	for _, val := range values {
-		list = append([]string{val}, list...)
+	newList := make([]string, 0, len(values)+len(list))
+	for i := len(values) - 1; i >= 0; i-- {
+		newList = append(newList, values[i])
 	}
-	db.listKeys[key] = list
+	newList = append(newList, list...)
+	db.listKeys[key] = newList
 	if !exists {
 		db.keys[key] = "list"
 	}
 	tenant.usedBytes += totalDelta
 
-	conn.WriteInt(len(list))
+	conn.WriteInt(len(newList))
 }
 
 // cmdRPush 处理 RPUSH 命令

@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2-rc2] - 2026-05-19
+
+### Fixed
+- 长时间空闲但仍存活的 Redis 连接不再被后台清理误删认证上下文，避免下一条命令被误判为未认证。
+- AUTH 失败记录与未认证命令限流状态增加老化清理，降低长时间公网运行时的内存增长风险。
+- RDB 定时快照 goroutine 改为捕获本次 ticker，避免停止过程中读取可变字段。
+- `LPUSH` 批量头插改为一次性预分配合并，保持 Redis 顺序语义并避免 O(n²) 退化。
+
 ## [1.1.2-rc1] - 2026-05-19
 
 ### Fixed

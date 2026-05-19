@@ -45,11 +45,12 @@ func (r *RDB) Start() {
 		return
 	}
 
-	r.ticker = time.NewTicker(r.interval)
+	ticker := time.NewTicker(r.interval)
+	r.ticker = ticker
 	go func() {
 		for {
 			select {
-			case <-r.ticker.C:
+			case <-ticker.C:
 				if err := r.Dump(); err != nil {
 					logger.Error("error dumping RDB", "error", err, "path", r.path)
 				}

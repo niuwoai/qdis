@@ -9,6 +9,7 @@ import (
 
 type mockConn struct {
 	err string
+	ctx interface{}
 }
 
 func (c *mockConn) RemoteAddr() string             { return "127.0.0.1:12345" }
@@ -24,8 +25,8 @@ func (c *mockConn) WriteArray(int)                 {}
 func (c *mockConn) WriteNull()                     {}
 func (c *mockConn) WriteRaw([]byte)                {}
 func (c *mockConn) WriteAny(interface{})           {}
-func (c *mockConn) Context() interface{}           { return nil }
-func (c *mockConn) SetContext(interface{})         {}
+func (c *mockConn) Context() interface{}           { return c.ctx }
+func (c *mockConn) SetContext(v interface{})       { c.ctx = v }
 func (c *mockConn) SetReadBuffer(int)              {}
 func (c *mockConn) Detach() redcon.DetachedConn    { return nil }
 func (c *mockConn) ReadPipeline() []redcon.Command { return nil }

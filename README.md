@@ -124,6 +124,6 @@ ruby test/persistence_test.rb
 
 ## 版本
 
-当前版本：1.1.2-rc1
+当前版本：1.1.2-rc2
 
 详见 [CHANGELOG.md](CHANGELOG.md)

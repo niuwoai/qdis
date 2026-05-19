@@ -12,20 +12,21 @@ import (
 type connCtx struct {
 	instanceID    string
 	authenticated bool
-	subscribed    bool   // 是否处于 Pub/Sub 订阅模式
-	remoteAddr    string // 用于安全模块（连接关闭时减计数）
-	selectedDB    int    // 当前选中的数据库 0-15
+	subscribed    bool       // 是否处于 Pub/Sub 订阅模式
+	remoteAddr    string     // 用于安全模块（连接关闭时减计数）
+	selectedDB    int        // 当前选中的数据库 0-15
 	responseMu    sync.Mutex // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
-	lastUsed      int64  // 最后使用时间（Unix 纳秒时间戳，用于清理过期连接）
+	lastUsed      int64      // 最后使用时间（Unix 纳秒时间戳，用于观测）
 }
 
 var (
-	connCtxs      = make(map[redcon.Conn]*connCtx)
-	connMu        sync.RWMutex
+	connCtxs           = make(map[redcon.Conn]*connCtx)
+	connMu             sync.RWMutex
 	connCleanerStarted int32 // 原子操作标记清理器是否已启动
 )
 
-// 启动连接上下文清理器（防止 connCtxs 无限增长）
+// 启动连接上下文观测器。
+// 连接上下文不能按空闲时间删除：长连接可能合法空闲很久，删除会导致下一条命令丢失认证状态。
 func startConnCleaner() {
 	if !atomic.CompareAndSwapInt32(&connCleanerStarted, 0, 1) {
 		return
@@ -36,34 +37,25 @@ func startConnCleaner() {
 		defer ticker.Stop()
 
 		for range ticker.C {
-			cleanStaleConns()
+			touchConnStats()
 		}
 	}()
 }
 
-// cleanStaleConns 清理过期的连接上下文
-func cleanStaleConns() {
-	connMu.Lock()
-	defer connMu.Unlock()
-
-	now := time.Now().UnixNano()
-	var threshold int64 = 30 * 60 * 1000000000 // 30 分钟（纳秒）
-
-	for conn, ctx := range connCtxs {
-		// 如果连接超过 30 分钟未使用，检查连接是否仍然有效
-		lastUsed := atomic.LoadInt64(&ctx.lastUsed)
-		if now-lastUsed > threshold {
-			// 尝试检测连接是否已关闭
-			// redcon.Conn 没有 IsActive 方法，我们通过其他方式判断
-			// 如果连接已关闭，通常会在 disconnect handler 中调用 removeConnCtx
-			// 这里作为兜底，清理超过阈值的条目
-			delete(connCtxs, conn)
-		}
-	}
+// touchConnStats 保留定时入口，避免未来误把活跃长连接当作垃圾连接删除。
+func touchConnStats() {
+	connMu.RLock()
+	defer connMu.RUnlock()
+	_ = len(connCtxs)
 }
 
 // getConnCtx 获取连接上下文
 func getConnCtx(conn redcon.Conn) *connCtx {
+	if c, ok := conn.Context().(*connCtx); ok && c != nil {
+		atomic.StoreInt64(&c.lastUsed, time.Now().UnixNano())
+		return c
+	}
+
 	connMu.RLock()
 	defer connMu.RUnlock()
 	if c, ok := connCtxs[conn]; ok {
@@ -77,6 +69,7 @@ func getConnCtx(conn redcon.Conn) *connCtx {
 // setConnCtx 设置连接上下文
 func setConnCtx(conn redcon.Conn, c *connCtx) {
 	c.lastUsed = time.Now().UnixNano()
+	conn.SetContext(c)
 	connMu.Lock()
 	defer connMu.Unlock()
 	connCtxs[conn] = c
@@ -91,6 +84,7 @@ func setConnCtx(conn redcon.Conn, c *connCtx) {
 func removeConnCtx(conn redcon.Conn) {
 	connMu.Lock()
 	defer connMu.Unlock()
+	conn.SetContext(nil)
 	delete(connCtxs, conn)
 }
 

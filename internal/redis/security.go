@@ -49,6 +49,7 @@ type SecurityGuard struct {
 	// 未认证命令限速：IP -> [秒级窗口计数]
 	unauthCmdCounts map[string]int
 	unauthCmdWindow map[string]time.Time
+	lastCleanup     time.Time
 }
 
 var globalGuard = &SecurityGuard{
@@ -96,6 +97,7 @@ func (g *SecurityGuard) RecordAuthFailure(connAddr string) bool {
 	defer g.mu.Unlock()
 
 	now := time.Now()
+	g.cleanupExpiredLocked(now)
 	t, ok := g.authFails[ip]
 	if !ok {
 		g.authFails[ip] = &authFailTracker{
@@ -135,6 +137,7 @@ func (g *SecurityGuard) CheckUnauthCmdRate(connAddr string) bool {
 	defer g.mu.Unlock()
 
 	now := time.Now()
+	g.cleanupExpiredLocked(now)
 	win, ok := g.unauthCmdWindow[ip]
 	if !ok || now.Sub(win) >= time.Second {
 		g.unauthCmdCounts[ip] = 1
@@ -147,4 +150,25 @@ func (g *SecurityGuard) CheckUnauthCmdRate(connAddr string) bool {
 		return true
 	}
 	return false
+}
+
+func (g *SecurityGuard) cleanupExpiredLocked(now time.Time) {
+	if !g.lastCleanup.IsZero() && now.Sub(g.lastCleanup) < time.Minute {
+		return
+	}
+	g.lastCleanup = now
+
+	for ip, tracker := range g.authFails {
+		windowExpired := now.Sub(tracker.windowStart) > AuthLockoutDuration
+		lockExpired := tracker.lockUntil.IsZero() || now.After(tracker.lockUntil)
+		if windowExpired && lockExpired {
+			delete(g.authFails, ip)
+		}
+	}
+	for ip, win := range g.unauthCmdWindow {
+		if now.Sub(win) > time.Minute {
+			delete(g.unauthCmdWindow, ip)
+			delete(g.unauthCmdCounts, ip)
+		}
+	}
 }
