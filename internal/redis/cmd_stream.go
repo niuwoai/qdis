@@ -96,11 +96,9 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	stream, ok := db.streamKeys[key]
-	if !ok {
+	stream, exists := db.streamKeys[key]
+	if !exists {
 		stream = &Stream{Entries: make([]StreamEntry, 0)}
-		db.streamKeys[key] = stream
-		db.keys[key] = "stream"
 	}
 
 	// 估算内存增量
@@ -134,6 +132,10 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		delta -= freed
 	}
 
+	if !exists {
+		db.streamKeys[key] = stream
+		db.keys[key] = "stream"
+	}
 	tenant.usedBytes += delta
 	conn.WriteBulkString(id)
 }

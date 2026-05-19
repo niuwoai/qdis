@@ -26,17 +26,13 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	// 初始化 zset
-	if _, ok := db.sortedsetKeys[key]; !ok {
-		db.sortedsetKeys[key] = make(SortedSet)
-		db.keys[key] = "zset"
+	zset, exists := db.sortedsetKeys[key]
+	if !exists {
+		zset = make(SortedSet)
 	}
-
-	zset := db.sortedsetKeys[key]
 	added := 0
+	parsed := make(map[string]float64)
 
-	// 计算内存变化
-	var totalDelta int64
 	for i := 0; i < len(pairs); i += 2 {
 		score, err := strconv.ParseFloat(pairs[i], 64)
 		if err != nil {
@@ -44,7 +40,12 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 			return
 		}
 		member := pairs[i+1]
+		parsed[member] = score
+	}
 
+	// 计算内存变化
+	var totalDelta int64
+	for member := range parsed {
 		oldSize := int64(0)
 		if _, exists := zset[member]; exists {
 			oldSize = int64(len(member) + 8) // member + float64
@@ -55,7 +56,6 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		if _, exists := zset[member]; !exists {
 			added++
 		}
-		zset[member] = score
 	}
 
 	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
@@ -63,6 +63,13 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
+	for member, score := range parsed {
+		zset[member] = score
+	}
+	if !exists {
+		db.sortedsetKeys[key] = zset
+		db.keys[key] = "zset"
+	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
 }

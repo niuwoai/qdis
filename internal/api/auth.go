@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 )
@@ -22,7 +23,7 @@ func AuthMiddleware(token string) func(http.Handler) http.Handler {
 			if authHeader != "" {
 				if strings.HasPrefix(authHeader, "Bearer ") {
 					providedToken := strings.TrimPrefix(authHeader, "Bearer ")
-					if providedToken == token {
+					if constantTimeEqual(providedToken, token) {
 						next.ServeHTTP(w, r)
 						return
 					}
@@ -31,7 +32,7 @@ func AuthMiddleware(token string) func(http.Handler) http.Handler {
 
 			// 检查 X-API-Key header
 			apiKey := r.Header.Get("X-API-Key")
-			if apiKey == token {
+			if constantTimeEqual(apiKey, token) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -42,4 +43,11 @@ func AuthMiddleware(token string) func(http.Handler) http.Handler {
 			w.Write([]byte(`{"error":"unauthorized"}`))
 		})
 	}
+}
+
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }

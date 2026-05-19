@@ -2,6 +2,7 @@ package redis
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -37,30 +38,23 @@ func (s *Server) cmdSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 
 	key := args[0]
 	value := args[1]
-	oldSize := int64(0)
-	db.tenant.mu.RLock()
-	if oldVal, exists := db.stringKeys[key]; exists {
-		oldSize = tenant.EstimateMemory(key, oldVal)
-	}
-	db.tenant.mu.RUnlock()
+
+	db.tenant.mu.Lock()
+	defer db.tenant.mu.Unlock()
+
+	oldSize := db.estimateKeyMemoryUnsafe(key)
 	newSize := tenant.EstimateMemory(key, value)
-	delta := newSize - oldSize
-	if err := tenant.CheckMemory(delta); err != nil {
+	if tenant.usedBytes+newSize-oldSize > tenant.memoryLimit {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
 
-	db.tenant.mu.Lock()
-	if oldTyp, exists := db.keys[key]; exists && oldTyp != "string" {
+	if _, exists := db.keys[key]; exists {
 		db.deleteKeyUnsafe(key)
 	}
 	db.keys[key] = "string"
 	db.stringKeys[key] = value
-	if oldSize > 0 {
-		db.tenant.usedBytes -= oldSize
-	}
 	db.tenant.usedBytes += newSize
-	db.tenant.mu.Unlock()
 	conn.WriteString("OK")
 }
 
@@ -259,9 +253,10 @@ func (s *Server) cmdMGet(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+	now := time.Now()
 	conn.WriteArray(len(args))
 	for _, key := range args {
-		if db.IsKeyExpired(key) {
+		if db.isKeyExpiredUnsafe(key, now) {
 			conn.WriteNull()
 			continue
 		}
@@ -281,30 +276,22 @@ func (s *Server) cmdMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-	var totalDelta int64
 	updates := make(map[string]string)
 	for i := 0; i < len(args); i += 2 {
-		key := args[i]
-		value := args[i+1]
-		oldSize := int64(0)
-		if oldVal, exists := db.stringKeys[key]; exists {
-			oldSize = tenant.EstimateMemory(key, oldVal)
-		}
+		updates[args[i]] = args[i+1]
+	}
+	var totalDelta int64
+	for key, value := range updates {
+		oldSize := db.estimateKeyMemoryUnsafe(key)
 		newSize := tenant.EstimateMemory(key, value)
 		totalDelta += newSize - oldSize
-		updates[key] = value
 	}
 	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
 	for key, value := range updates {
-		oldSize := int64(0)
-		if oldVal, exists := db.stringKeys[key]; exists {
-			oldSize = tenant.EstimateMemory(key, oldVal)
-			tenant.usedBytes -= oldSize
-		}
-		if oldTyp, exists := db.keys[key]; exists && oldTyp != "string" {
+		if _, exists := db.keys[key]; exists {
 			db.deleteKeyUnsafe(key)
 		}
 		db.keys[key] = "string"

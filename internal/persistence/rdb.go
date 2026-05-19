@@ -13,17 +13,20 @@ import (
 
 // RDB RDB 持久化管理器
 type RDB struct {
-	path      string
-	interval  time.Duration
-	manager   *redis.TenantManager
-	mu        sync.Mutex
-	ticker    *time.Ticker
-	stopCh    chan struct{}
-	stopOnce  sync.Once // 确保 stopCh 只关闭一次
+	path     string
+	interval time.Duration
+	manager  *redis.TenantManager
+	mu       sync.Mutex
+	ticker   *time.Ticker
+	stopCh   chan struct{}
+	stopOnce sync.Once // 确保 stopCh 只关闭一次
 }
 
 // NewRDB 创建 RDB 管理器
 func NewRDB(path string, intervalMinutes int, manager *redis.TenantManager) *RDB {
+	if intervalMinutes <= 0 {
+		intervalMinutes = 5
+	}
 	return &RDB{
 		path:     path,
 		interval: time.Duration(intervalMinutes) * time.Minute,
@@ -97,9 +100,9 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 		instanceID: instanceID,
 		data: TenantData{
 			Password:         tenant.Password,
-			MemoryLimitBytes: tenant.GetMemoryLimit(),
-			QPSLimit:         tenant.GetQPSLimit(),
-			TPSLimit:         tenant.GetTPSLimit(),
+			MemoryLimitBytes: tenant.MemoryLimitUnsafe(),
+			QPSLimit:         tenant.QPSLimitUnsafe(),
+			TPSLimit:         tenant.TPSLimitUnsafe(),
 			Databases:        make(map[int]DBData),
 		},
 	}

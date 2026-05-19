@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,14 +14,16 @@ const apiRequestsPerMinute = 120
 type apiRateLimitEntry struct {
 	count    int
 	windowAt time.Time
+	lastSeen time.Time
 }
 
 // apiRateLimiter API 按 IP 限速
 type apiRateLimiter struct {
-	mu     sync.Mutex
-	byIP   map[string]*apiRateLimitEntry
-	limit  int
-	window time.Duration
+	mu          sync.Mutex
+	byIP        map[string]*apiRateLimitEntry
+	limit       int
+	window      time.Duration
+	lastCleanup time.Time
 }
 
 var apiLimiter = &apiRateLimiter{
@@ -34,11 +37,13 @@ func (rl *apiRateLimiter) allow(ip string) bool {
 	defer rl.mu.Unlock()
 
 	now := time.Now()
+	rl.cleanupExpired(now)
 	e, ok := rl.byIP[ip]
 	if !ok {
-		rl.byIP[ip] = &apiRateLimitEntry{count: 1, windowAt: now}
+		rl.byIP[ip] = &apiRateLimitEntry{count: 1, windowAt: now, lastSeen: now}
 		return true
 	}
+	e.lastSeen = now
 
 	if now.Sub(e.windowAt) >= rl.window {
 		e.count = 1
@@ -53,6 +58,18 @@ func (rl *apiRateLimiter) allow(ip string) bool {
 	return true
 }
 
+func (rl *apiRateLimiter) cleanupExpired(now time.Time) {
+	if !rl.lastCleanup.IsZero() && now.Sub(rl.lastCleanup) < rl.window {
+		return
+	}
+	rl.lastCleanup = now
+	for ip, e := range rl.byIP {
+		if now.Sub(e.lastSeen) > 10*rl.window {
+			delete(rl.byIP, ip)
+		}
+	}
+}
+
 // getClientIP 从请求中提取客户端 IP
 func getClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
@@ -63,13 +80,16 @@ func getClientIP(r *http.Request) string {
 		return strings.TrimSpace(xff)
 	}
 	if xrip := r.Header.Get("X-Real-IP"); xrip != "" {
-		return xrip
+		return strings.TrimSpace(xrip)
 	}
-	addr := r.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx >= 0 {
-		return addr[:idx]
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
 	}
-	return addr
+	if ip := net.ParseIP(r.RemoteAddr); ip != nil {
+		return ip.String()
+	}
+	return strings.TrimSpace(r.RemoteAddr)
 }
 
 // RateLimitMiddleware 按 IP 限速中间件
@@ -79,6 +99,7 @@ func RateLimitMiddleware(next http.Handler) http.Handler {
 		if !apiLimiter.allow(ip) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
+			// 忽略写入错误，避免在连接已关闭时阻塞
 			w.Write([]byte(`{"error":"rate limit exceeded"}`))
 			return
 		}

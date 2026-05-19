@@ -12,8 +12,8 @@ REDIS_PORT = ENV.fetch('REDIS_PORT', '16379').to_i
 API_ADDR = ENV.fetch('API_ADDR', '127.0.0.1')
 API_PORT = ENV.fetch('API_PORT', '16380').to_i
 API_TOKEN = ENV.fetch('API_TOKEN', 'test-token-123')
-BINARY_PATH = File.join(File.dirname(__FILE__), '..', 'qlite-redis')
-DUMP_PATH = File.join(File.dirname(__FILE__), '..', 'dump.rdb')
+BINARY_PATH = ENV.fetch('BINARY_PATH', File.join(File.dirname(__FILE__), '..', 'qlite-redis'))
+DUMP_PATH = ENV.fetch('DUMP_PATH', File.join(File.dirname(__FILE__), '..', 'dump.rdb'))
 
 # 颜色输出
 module Colors
@@ -81,7 +81,7 @@ class API
     rescue JSON::ParserError
       body = response.body
     end
-    { code: response.code.to_i, body: body }
+    { code: response.code.to_i, body: body, headers: response.to_hash }
   rescue => e
     { code: 0, error: e.message, body: nil }
   end

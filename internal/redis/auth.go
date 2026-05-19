@@ -47,15 +47,17 @@ func cleanStaleConns() {
 	defer connMu.Unlock()
 
 	now := time.Now().UnixNano()
-	threshold := 30 * 60 * 1000000000 // 30 分钟（纳秒）
+	var threshold int64 = 30 * 60 * 1000000000 // 30 分钟（纳秒）
 
 	for conn, ctx := range connCtxs {
 		// 如果连接超过 30 分钟未使用，检查连接是否仍然有效
-		if now-atomic.LoadInt64(&ctx.lastUsed) > threshold {
+		lastUsed := atomic.LoadInt64(&ctx.lastUsed)
+		if now-lastUsed > threshold {
 			// 尝试检测连接是否已关闭
-			if conn == nil || !conn.IsActive() {
-				delete(connCtxs, conn)
-			}
+			// redcon.Conn 没有 IsActive 方法，我们通过其他方式判断
+			// 如果连接已关闭，通常会在 disconnect handler 中调用 removeConnCtx
+			// 这里作为兜底，清理超过阈值的条目
+			delete(connCtxs, conn)
 		}
 	}
 }

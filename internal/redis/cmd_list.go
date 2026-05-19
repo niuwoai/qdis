@@ -25,13 +25,7 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	// 初始化 list
-	if _, ok := db.listKeys[key]; !ok {
-		db.listKeys[key] = make([]string, 0)
-		db.keys[key] = "list"
-	}
-
-	list := db.listKeys[key]
+	list, exists := db.listKeys[key]
 
 	// 计算内存变化
 	var totalDelta int64
@@ -49,6 +43,9 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		list = append([]string{val}, list...)
 	}
 	db.listKeys[key] = list
+	if !exists {
+		db.keys[key] = "list"
+	}
 	tenant.usedBytes += totalDelta
 
 	conn.WriteInt(len(list))
@@ -73,13 +70,7 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	// 初始化 list
-	if _, ok := db.listKeys[key]; !ok {
-		db.listKeys[key] = make([]string, 0)
-		db.keys[key] = "list"
-	}
-
-	list := db.listKeys[key]
+	list, exists := db.listKeys[key]
 
 	// 计算内存变化
 	var totalDelta int64
@@ -95,6 +86,9 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	// 从尾部插入
 	list = append(list, values...)
 	db.listKeys[key] = list
+	if !exists {
+		db.keys[key] = "list"
+	}
 	tenant.usedBytes += totalDelta
 
 	conn.WriteInt(len(list))
@@ -108,7 +102,7 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	key := args[0]
-	
+
 	// 检查是否过期
 	if db.CheckAndDeleteExpired(key) {
 		conn.WriteNull()
@@ -149,7 +143,7 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	key := args[0]
-	
+
 	// 检查是否过期
 	if db.CheckAndDeleteExpired(key) {
 		conn.WriteNull()
@@ -256,7 +250,7 @@ func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 
 	key := args[0]
-	
+
 	// 检查是否过期
 	if db.CheckAndDeleteExpired(key) {
 		conn.WriteInt(0)

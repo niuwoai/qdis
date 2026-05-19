@@ -32,6 +32,7 @@ class TestSuite
     test_get_tenant
     test_get_nonexistent_tenant
     test_update_tenant
+    test_update_invalid_values
     test_update_memory_below_used
     test_get_stats
     test_redis_full_commands
@@ -78,6 +79,7 @@ class TestSuite
     r = @api.request('GET', '/api/v1/health')
     assert(r[:code] == 200, "健康检查返回 200")
     assert(r[:body] && r[:body]['status'] == 'ok', "状态为 ok")
+    assert(r[:headers]&.dig('x-qlite-version')&.first == '1.1.2-rc1', "健康检查响应包含版本头")
   end
 
   def test_create_tenant
@@ -171,6 +173,21 @@ class TestSuite
       assert(r[:code] == 400 || r[:body]&.dig('error'), "内存低于已使用应失败")
     else
       log_warn("无法获取 used_bytes，跳过")
+    end
+  end
+
+  def test_update_invalid_values
+    log_info("\n测试: 拒绝无效租户配置")
+    invalid_cases = [
+      [{ memory_limit_bytes: 0 }, '拒绝 0 内存限制'],
+      [{ qps_limit: 0 }, '拒绝 0 QPS 限制'],
+      [{ tps_limit: 0 }, '拒绝 0 TPS 限制'],
+      [{ password: '' }, '拒绝空密码']
+    ]
+
+    invalid_cases.each do |body, message|
+      r = @api.request('PATCH', "/api/v1/tenants/#{TEST_INSTANCE_ID}", body: body)
+      assert(r[:code] == 400 && r[:body]&.dig('error'), message)
     end
   end
 

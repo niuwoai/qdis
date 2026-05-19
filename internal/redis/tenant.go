@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"crypto/subtle"
 	"sync"
 	"time"
 )
@@ -15,21 +16,21 @@ type TenantStore struct {
 	dbs [NumDBs]*RedisDB // 16 个逻辑数据库
 
 	// 多租户扩展
-	InstanceID   string
-	Password     string
-	usedBytes   int64
-	memoryLimit  int64
-	qpsLimit    int
-	qpsCounter  int
-	qpsWindow   time.Time
-	tpsLimit    int
-	tpsCounter  int
-	tpsWindow   time.Time
-	CreatedAt   time.Time
+	InstanceID     string
+	Password       string
+	usedBytes      int64
+	memoryLimit    int64
+	qpsLimit       int
+	qpsCounter     int
+	qpsWindow      time.Time
+	tpsLimit       int
+	tpsCounter     int
+	tpsWindow      time.Time
+	CreatedAt      time.Time
 	stopCh         chan struct{}
-	stopOnce       sync.Once     // 确保 stopCh 只关闭一次
-	cleanerStarted bool          // 标记清理 goroutine 是否已启动
-	cleanerMu      sync.Mutex    // 保护 cleanerStarted
+	stopOnce       sync.Once  // 确保 stopCh 只关闭一次
+	cleanerStarted bool       // 标记清理 goroutine 是否已启动
+	cleanerMu      sync.Mutex // 保护 cleanerStarted
 }
 
 // NewTenantStore 创建新的租户存储
@@ -62,7 +63,12 @@ func (ts *TenantStore) GetDB(index int) *RedisDB {
 
 // CheckPassword 检查密码
 func (ts *TenantStore) CheckPassword(pwd string) bool {
-	return ts.Password == pwd
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if len(ts.Password) != len(pwd) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(ts.Password), []byte(pwd)) == 1
 }
 
 // cleanExpiredKeys 清理所有 16 个数据库的过期键
@@ -169,20 +175,35 @@ func (ts *TenantStore) GetUsedBytes() int64 {
 func (ts *TenantStore) GetMemoryLimit() int64 {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
-	return ts.memoryLimit
+	return ts.MemoryLimitUnsafe()
 }
 
 // GetQPSLimit 获取 QPS 限制
 func (ts *TenantStore) GetQPSLimit() int {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
-	return ts.qpsLimit
+	return ts.QPSLimitUnsafe()
 }
 
 // GetTPSLimit 获取 TPS 限制
 func (ts *TenantStore) GetTPSLimit() int {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
+	return ts.TPSLimitUnsafe()
+}
+
+// MemoryLimitUnsafe 返回内存限制，调用方必须已持有 tenant 锁。
+func (ts *TenantStore) MemoryLimitUnsafe() int64 {
+	return ts.memoryLimit
+}
+
+// QPSLimitUnsafe 返回 QPS 限制，调用方必须已持有 tenant 锁。
+func (ts *TenantStore) QPSLimitUnsafe() int {
+	return ts.qpsLimit
+}
+
+// TPSLimitUnsafe 返回 TPS 限制，调用方必须已持有 tenant 锁。
+func (ts *TenantStore) TPSLimitUnsafe() int {
 	return ts.tpsLimit
 }
 

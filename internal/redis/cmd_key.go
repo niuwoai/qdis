@@ -17,8 +17,9 @@ func (s *Server) cmdExists(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 	count := 0
+	now := time.Now()
 	for _, key := range args {
-		if db.IsKeyExpired(key) {
+		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
 		if _, ok := db.keys[key]; ok {

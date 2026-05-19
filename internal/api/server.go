@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"qlite-redis/config"
 	"qlite-redis/internal/logger"
@@ -84,8 +85,11 @@ func (s *Server) Start() error {
 		})
 	}
 	s.server = &http.Server{
-		Addr:    s.addr,
-		Handler: versionHeader(LoggingMiddleware(RateLimitMiddleware(mux))),
+		Addr:         s.addr,
+		Handler:      versionHeader(LoggingMiddleware(RateLimitMiddleware(mux))),
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	logger.Info("Control API server listening", "addr", s.addr)

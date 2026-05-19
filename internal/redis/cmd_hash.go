@@ -49,19 +49,19 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError("ERR wrong type")
 		return
 	}
-	if _, ok := db.hashKeys[key]; !ok {
-		db.hashKeys[key] = make(map[string]string)
-		db.keys[key] = "hash"
+	hash, exists := db.hashKeys[key]
+	if !exists {
+		hash = make(map[string]string)
 	}
-	hash := db.hashKeys[key]
-	added := 0
+	updates := make(map[string]string)
+	for i := 0; i < len(pairs); i += 2 {
+		updates[pairs[i]] = pairs[i+1]
+	}
 
 	// 计算内存变化
+	added := 0
 	var totalDelta int64
-	for i := 0; i < len(pairs); i += 2 {
-		field := pairs[i]
-		value := pairs[i+1]
-
+	for field, value := range updates {
 		oldSize := int64(0)
 		if oldVal, exists := hash[field]; exists {
 			oldSize = int64(len(field) + len(oldVal))
@@ -72,12 +72,18 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		if _, exists := hash[field]; !exists {
 			added++
 		}
-		hash[field] = value
 	}
 
 	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
 		conn.WriteError("ERR memory limit exceeded")
 		return
+	}
+	for field, value := range updates {
+		hash[field] = value
+	}
+	if !exists {
+		db.hashKeys[key] = hash
+		db.keys[key] = "hash"
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)

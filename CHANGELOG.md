@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2-rc1] - 2026-05-19
+
+### Fixed
+- API 限速器增加过期 IP 清理，避免长期运行时限速表持续增长。
+- API 客户端 IP 解析支持 IPv6 `RemoteAddr`，避免把 IPv6 地址截断。
+- 控制 API token 与 Redis 租户密码使用常量时间比较，并修复密码更新与认证读取之间的数据竞争风险。
+- PATCH 租户配置时拒绝非正数配额与空密码，避免把租户更新成不可用状态。
+- 写命令在内存限制检查失败时不再留下半写入数据，并修复删除 key 后内存统计回收不完整的问题。
+- RDB 持久化间隔配置为非正数时回退到默认值，避免 `time.NewTicker` panic。
+- Ruby 集成测试支持通过 `BINARY_PATH` 与 `DUMP_PATH` 指定测试产物和持久化文件。
+
 ## [1.1.2] - 2026-03-15
 
 ### Fixed

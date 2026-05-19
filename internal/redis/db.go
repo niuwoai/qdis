@@ -22,28 +22,28 @@ type Stream struct {
 type RedisDB struct {
 	tenant *TenantStore
 
-	keys         map[string]string
-	stringKeys   map[string]string
-	hashKeys     map[string]map[string]string
-	listKeys     map[string][]string
-	setKeys      map[string]map[string]struct{}
+	keys          map[string]string
+	stringKeys    map[string]string
+	hashKeys      map[string]map[string]string
+	listKeys      map[string][]string
+	setKeys       map[string]map[string]struct{}
 	sortedsetKeys map[string]SortedSet
-	streamKeys   map[string]*Stream
-	ttl          map[string]time.Time
+	streamKeys    map[string]*Stream
+	ttl           map[string]time.Time
 }
 
 // newRedisDB 创建新的逻辑数据库
 func newRedisDB(tenant *TenantStore) *RedisDB {
 	return &RedisDB{
-		tenant:       tenant,
-		keys:         make(map[string]string),
-		stringKeys:   make(map[string]string),
-		hashKeys:     make(map[string]map[string]string),
-		listKeys:     make(map[string][]string),
-		setKeys:      make(map[string]map[string]struct{}),
+		tenant:        tenant,
+		keys:          make(map[string]string),
+		stringKeys:    make(map[string]string),
+		hashKeys:      make(map[string]map[string]string),
+		listKeys:      make(map[string][]string),
+		setKeys:       make(map[string]map[string]struct{}),
 		sortedsetKeys: make(map[string]SortedSet),
-		streamKeys:   make(map[string]*Stream),
-		ttl:          make(map[string]time.Time),
+		streamKeys:    make(map[string]*Stream),
+		ttl:           make(map[string]time.Time),
 	}
 }
 
@@ -86,13 +86,60 @@ func (db *RedisDB) IsKeyExpired(key string) bool {
 func (db *RedisDB) CheckAndDeleteExpired(key string) bool {
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
-	if expireTime, ok := db.ttl[key]; ok {
-		if time.Now().After(expireTime) {
-			db.deleteKeyUnsafe(key)
-			return true
-		}
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
+		db.deleteKeyUnsafe(key)
+		return true
 	}
 	return false
+}
+
+// isKeyExpiredUnsafe 检查键是否过期，调用方必须已持有 tenant 锁。
+func (db *RedisDB) isKeyExpiredUnsafe(key string, now time.Time) bool {
+	expireTime, ok := db.ttl[key]
+	return ok && now.After(expireTime)
+}
+
+// estimateKeyMemoryUnsafe 估算一个已存在 key 的内存占用，调用方必须已持有 tenant 锁。
+func (db *RedisDB) estimateKeyMemoryUnsafe(key string) int64 {
+	typ, exists := db.keys[key]
+	if !exists {
+		return 0
+	}
+	switch typ {
+	case "string":
+		if val, ok := db.stringKeys[key]; ok {
+			return db.tenant.EstimateMemory(key, val)
+		}
+	case "hash":
+		if hash, ok := db.hashKeys[key]; ok {
+			return db.tenant.EstimateMemory(key, hash)
+		}
+	case "list":
+		if list, ok := db.listKeys[key]; ok {
+			return db.tenant.EstimateMemory(key, list)
+		}
+	case "set":
+		if set, ok := db.setKeys[key]; ok {
+			return db.tenant.EstimateMemory(key, set)
+		}
+	case "zset":
+		if zset, ok := db.sortedsetKeys[key]; ok {
+			return db.tenant.EstimateMemory(key, zset)
+		}
+	case "stream":
+		if stream, ok := db.streamKeys[key]; ok {
+			var size int64
+			size += int64(len(key)) + 64
+			for _, e := range stream.Entries {
+				size += int64(len(e.ID))
+				for k, v := range e.Fields {
+					size += int64(len(k) + len(v))
+				}
+			}
+			return size
+		}
+	}
+	return int64(len(key)) + 64
 }
 
 // deleteKeyUnsafe 删除 key，调用方必须已持有 tenant 写锁
@@ -101,53 +148,20 @@ func (db *RedisDB) deleteKeyUnsafe(key string) bool {
 	if !exists {
 		return false
 	}
-	var freedBytes int64
-	freedBytes += int64(len(key))
+	freedBytes := db.estimateKeyMemoryUnsafe(key)
 	switch typ {
 	case "string":
-		if val, ok := db.stringKeys[key]; ok {
-			freedBytes += int64(len(val))
-			delete(db.stringKeys, key)
-		}
+		delete(db.stringKeys, key)
 	case "hash":
-		if hash, ok := db.hashKeys[key]; ok {
-			for k, v := range hash {
-				freedBytes += int64(len(k) + len(v))
-			}
-			delete(db.hashKeys, key)
-		}
+		delete(db.hashKeys, key)
 	case "list":
-		if list, ok := db.listKeys[key]; ok {
-			for _, v := range list {
-				freedBytes += int64(len(v))
-			}
-			delete(db.listKeys, key)
-		}
+		delete(db.listKeys, key)
 	case "set":
-		if set, ok := db.setKeys[key]; ok {
-			for k := range set {
-				freedBytes += int64(len(k))
-			}
-			delete(db.setKeys, key)
-		}
+		delete(db.setKeys, key)
 	case "zset":
-		if zset, ok := db.sortedsetKeys[key]; ok {
-			for k := range zset {
-				freedBytes += int64(len(k))
-			}
-			freedBytes += int64(len(zset) * 8)
-			delete(db.sortedsetKeys, key)
-		}
+		delete(db.sortedsetKeys, key)
 	case "stream":
-		if stream, ok := db.streamKeys[key]; ok {
-			for _, e := range stream.Entries {
-				freedBytes += int64(len(e.ID))
-				for k, v := range e.Fields {
-					freedBytes += int64(len(k) + len(v))
-				}
-			}
-			delete(db.streamKeys, key)
-		}
+		delete(db.streamKeys, key)
 	}
 	delete(db.keys, key)
 	delete(db.ttl, key)
@@ -178,20 +192,20 @@ func (db *RedisDB) cleanExpiredKeysUnsafe() {
 }
 
 // 持久化用 Accessors（调用方需持有 tenant 锁）
-func (db *RedisDB) GetKeys() map[string]string       { return db.keys }
-func (db *RedisDB) GetStringKeys() map[string]string { return db.stringKeys }
-func (db *RedisDB) GetHashKeys() map[string]map[string]string { return db.hashKeys }
-func (db *RedisDB) GetListKeys() map[string][]string { return db.listKeys }
+func (db *RedisDB) GetKeys() map[string]string                 { return db.keys }
+func (db *RedisDB) GetStringKeys() map[string]string           { return db.stringKeys }
+func (db *RedisDB) GetHashKeys() map[string]map[string]string  { return db.hashKeys }
+func (db *RedisDB) GetListKeys() map[string][]string           { return db.listKeys }
 func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} { return db.setKeys }
-func (db *RedisDB) GetSortedsetKeys() map[string]SortedSet { return db.sortedsetKeys }
-func (db *RedisDB) GetStreamKeys() map[string]*Stream     { return db.streamKeys }
-func (db *RedisDB) GetTTL() map[string]time.Time           { return db.ttl }
+func (db *RedisDB) GetSortedsetKeys() map[string]SortedSet     { return db.sortedsetKeys }
+func (db *RedisDB) GetStreamKeys() map[string]*Stream          { return db.streamKeys }
+func (db *RedisDB) GetTTL() map[string]time.Time               { return db.ttl }
 
-func (db *RedisDB) SetKeys(keys map[string]string)       { db.keys = keys }
-func (db *RedisDB) SetStringKeys(m map[string]string)     { db.stringKeys = m }
-func (db *RedisDB) SetHashKeys(m map[string]map[string]string) { db.hashKeys = m }
-func (db *RedisDB) SetListKeys(m map[string][]string)     { db.listKeys = m }
+func (db *RedisDB) SetKeys(keys map[string]string)              { db.keys = keys }
+func (db *RedisDB) SetStringKeys(m map[string]string)           { db.stringKeys = m }
+func (db *RedisDB) SetHashKeys(m map[string]map[string]string)  { db.hashKeys = m }
+func (db *RedisDB) SetListKeys(m map[string][]string)           { db.listKeys = m }
 func (db *RedisDB) SetSetKeys(m map[string]map[string]struct{}) { db.setKeys = m }
-func (db *RedisDB) SetSortedsetKeys(m map[string]SortedSet) { db.sortedsetKeys = m }
-func (db *RedisDB) SetStreamKeys(m map[string]*Stream)     { db.streamKeys = m }
-func (db *RedisDB) SetTTL(m map[string]time.Time)          { db.ttl = m }
+func (db *RedisDB) SetSortedsetKeys(m map[string]SortedSet)     { db.sortedsetKeys = m }
+func (db *RedisDB) SetStreamKeys(m map[string]*Stream)          { db.streamKeys = m }
+func (db *RedisDB) SetTTL(m map[string]time.Time)               { db.ttl = m }

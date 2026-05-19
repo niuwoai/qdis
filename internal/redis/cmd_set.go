@@ -23,23 +23,23 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	// 初始化 set
-	if _, ok := db.setKeys[key]; !ok {
-		db.setKeys[key] = make(map[string]struct{})
-		db.keys[key] = "set"
+	set, exists := db.setKeys[key]
+	if !exists {
+		set = make(map[string]struct{})
+	}
+	uniqueMembers := make(map[string]struct{}, len(members))
+	for _, member := range members {
+		uniqueMembers[member] = struct{}{}
 	}
 
-	set := db.setKeys[key]
-	added := 0
-
 	// 计算内存变化
+	added := 0
 	var totalDelta int64
-	for _, member := range members {
+	for member := range uniqueMembers {
 		if _, exists := set[member]; !exists {
 			totalDelta += int64(len(member))
 			added++
 		}
-		set[member] = struct{}{}
 	}
 
 	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
@@ -47,6 +47,13 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
+	for member := range uniqueMembers {
+		set[member] = struct{}{}
+	}
+	if !exists {
+		db.setKeys[key] = set
+		db.keys[key] = "set"
+	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
 }
@@ -101,7 +108,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 
 	key := args[0]
-	
+
 	// 检查是否过期
 	if db.CheckAndDeleteExpired(key) {
 		conn.WriteArray(0)
