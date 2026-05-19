@@ -116,21 +116,53 @@ func (a *AOF) syncLoop(ticker *time.Ticker) {
 func (a *AOF) Sync() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.syncLocked()
+}
+
+func (a *AOF) syncLocked() error {
 	if a.file == nil {
 		return nil
 	}
 	return a.file.Sync()
 }
 
+// Lock 阻塞 AOF 写入，用于把一组内存变更与 AOF 追加做成原子顺序。
+func (a *AOF) Lock() {
+	a.mu.Lock()
+}
+
+// Unlock 释放 AOF 写入锁。
+func (a *AOF) Unlock() {
+	a.mu.Unlock()
+}
+
 func (a *AOF) AppendRedis(instanceID string, db int, command string, args []string) error {
-	return a.append(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: cloneStrings(args)})
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.appendLocked(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: cloneStrings(args)})
+}
+
+func (a *AOF) AppendRedisLocked(instanceID string, db int, command string, args []string) error {
+	return a.appendLocked(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: cloneStrings(args)})
 }
 
 func (a *AOF) AppendTenantCreate(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
-	return a.append(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit})
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.AppendTenantCreateLocked(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+}
+
+func (a *AOF) AppendTenantCreateLocked(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
+	return a.appendLocked(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit})
 }
 
 func (a *AOF) AppendTenantUpdate(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.AppendTenantUpdateLocked(instanceID, memoryLimit, qpsLimit, tpsLimit, password)
+}
+
+func (a *AOF) AppendTenantUpdateLocked(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string) error {
 	entry := AOFEntry{Type: "tenant_update", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID}
 	if memoryLimit != nil {
 		entry.MemoryLimitBytes = *memoryLimit
@@ -144,16 +176,20 @@ func (a *AOF) AppendTenantUpdate(instanceID string, memoryLimit *int64, qpsLimit
 	if password != nil {
 		entry.Password = *password
 	}
-	return a.append(entry)
+	return a.appendLocked(entry)
 }
 
 func (a *AOF) AppendTenantDelete(instanceID string) error {
-	return a.append(AOFEntry{Type: "tenant_delete", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID})
-}
-
-func (a *AOF) append(entry AOFEntry) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.AppendTenantDeleteLocked(instanceID)
+}
+
+func (a *AOF) AppendTenantDeleteLocked(instanceID string) error {
+	return a.appendLocked(AOFEntry{Type: "tenant_delete", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID})
+}
+
+func (a *AOF) appendLocked(entry AOFEntry) error {
 	if a.file == nil {
 		return errors.New("aof is not open")
 	}
@@ -169,6 +205,27 @@ func (a *AOF) append(entry AOFEntry) error {
 		return a.file.Sync()
 	}
 	return nil
+}
+
+func (a *AOF) Rewrite(rdb *RDB) error {
+	if rdb == nil {
+		return errors.New("rdb is required for aof rewrite")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.file == nil {
+		return errors.New("aof is not open")
+	}
+	if err := rdb.Dump(); err != nil {
+		return err
+	}
+	if err := a.file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := a.file.Seek(0, 0); err != nil {
+		return err
+	}
+	return a.syncLocked()
 }
 
 func (a *AOF) Replay() error {

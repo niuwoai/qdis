@@ -183,6 +183,17 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 	// 路由到具体命令
 	db := tenant.GetDB(getSelectedDB(conn))
 	tracked := &trackingConn{Conn: conn}
+	if s.aof != nil && isPersistentWriteCommand(command) {
+		s.aof.Lock()
+		defer s.aof.Unlock()
+		s.routeCommand(tracked, tenant, db, command, args)
+		if !tracked.hadError {
+			if err := s.aof.AppendRedisLocked(instanceID, getSelectedDB(conn), command, args); err != nil {
+				logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", command)
+			}
+		}
+		return
+	}
 	s.routeCommand(tracked, tenant, db, command, args)
 	if s.aof != nil && isPersistentWriteCommand(command) && !tracked.hadError {
 		if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), command, args); err != nil {

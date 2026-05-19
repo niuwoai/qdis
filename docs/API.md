@@ -389,6 +389,31 @@ X-API-Key: < CONTROL_TOKEN >
 
 ---
 
+### 3.9 压缩 AOF 日志
+
+| 项目 | 值 |
+|------|-----|
+| 方法 | POST |
+| 路径 | `/api/v1/aof/rewrite` |
+| 认证 | 是 |
+
+在 AOF 开启时，将当前内存状态写入 RDB 基线快照，然后清空 AOF 增量日志。执行期间会短暂阻塞持久化写命令，确保 RDB 与 AOF 边界一致。
+
+**响应 200**
+
+```json
+{"status":"ok"}
+```
+
+**错误响应**
+
+| 状态码 | 说明 |
+|--------|------|
+| 503 | AOF 未开启 |
+| 500 | rewrite 失败 |
+
+---
+
 ## 4. 调用示例
 
 ### 4.1 cURL
@@ -419,6 +444,10 @@ curl "http://localhost:16380/api/v1/status?instance_id=qlite_u_xxx" \
 curl http://localhost:16380/api/v1/rdb/export \
   -H "X-API-Key: your-token" \
   -o dump.rdb
+
+# 压缩 AOF 日志
+curl -X POST http://localhost:16380/api/v1/aof/rewrite \
+  -H "X-API-Key: your-token"
 ```
 
 ### 4.2 连接 Redis

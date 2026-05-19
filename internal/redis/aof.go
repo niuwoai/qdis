@@ -12,7 +12,10 @@ import (
 
 // AOFLogger 记录成功写命令与租户控制变更。
 type AOFLogger interface {
+	Lock()
+	Unlock()
 	AppendRedis(instanceID string, db int, command string, args []string) error
+	AppendRedisLocked(instanceID string, db int, command string, args []string) error
 }
 
 // ReplayCommand 回放一条 Redis 写命令。

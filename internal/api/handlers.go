@@ -99,6 +99,7 @@ type Handlers struct {
 	redisPort       string
 	persistencePath string
 	aof             *persistence.AOF
+	rdb             *persistence.RDB
 }
 
 // NewHandlers 创建处理器
@@ -113,6 +114,11 @@ func NewHandlers(manager *redis.TenantManager, redisPort string, persistencePath
 // SetAOF 设置 AOF 追加日志。
 func (h *Handlers) SetAOF(aof *persistence.AOF) {
 	h.aof = aof
+}
+
+// SetRDB 设置 RDB 管理器。
+func (h *Handlers) SetRDB(rdb *persistence.RDB) {
+	h.rdb = rdb
 }
 
 // CreateTenant 创建租户
@@ -147,6 +153,11 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 		req.TPSLimit = 100 // 默认 100 TPS（免费套餐）
 	}
 
+	if h.aof != nil {
+		h.aof.Lock()
+		defer h.aof.Unlock()
+	}
+
 	err := h.manager.CreateTenant(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit)
 	if err != nil {
 		if err == redis.ErrTenantExists {
@@ -161,7 +172,7 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.aof != nil {
-		if err := h.aof.AppendTenantCreate(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit); err != nil {
+		if err := h.aof.AppendTenantCreateLocked(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit); err != nil {
 			logger.Error("failed to append AOF tenant_create", "error", err, "instance_id", req.InstanceID)
 		}
 	}
@@ -197,6 +208,11 @@ func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.aof != nil {
+		h.aof.Lock()
+		defer h.aof.Unlock()
+	}
+
 	err := h.manager.DeleteTenant(instanceID)
 	if err != nil {
 		if err == redis.ErrTenantNotFound {
@@ -211,7 +227,7 @@ func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.aof != nil {
-		if err := h.aof.AppendTenantDelete(instanceID); err != nil {
+		if err := h.aof.AppendTenantDeleteLocked(instanceID); err != nil {
 			logger.Error("failed to append AOF tenant_delete", "error", err, "instance_id", instanceID)
 		}
 	}
@@ -338,6 +354,11 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.aof != nil {
+		h.aof.Lock()
+		defer h.aof.Unlock()
+	}
+
 	// 验证内存限制
 	if req.MemoryLimitBytes != nil {
 		if *req.MemoryLimitBytes <= 0 {
@@ -392,7 +413,7 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		tenant.SetPassword(*req.Password)
 	}
 	if h.aof != nil {
-		if err := h.aof.AppendTenantUpdate(instanceID, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, req.Password); err != nil {
+		if err := h.aof.AppendTenantUpdateLocked(instanceID, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, req.Password); err != nil {
 			logger.Error("failed to append AOF tenant_update", "error", err, "instance_id", instanceID)
 		}
 	}
@@ -410,6 +431,29 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp)
+}
+
+// RewriteAOF 将当前状态写入 RDB 并清空 AOF 增量日志
+func (h *Handlers) RewriteAOF(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if h.aof == nil || h.rdb == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "AOF is not enabled"})
+		return
+	}
+	if err := h.aof.Rewrite(h.rdb); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
 // Status 状态接口：返回空间占用、进程内存、磁盘、CPU 负载、当前 QPS；或按 instance_id 返回指定租户

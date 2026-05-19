@@ -21,6 +21,7 @@ type Server struct {
 	version         string
 	server          *http.Server
 	aof             *persistence.AOF
+	rdb             *persistence.RDB
 }
 
 // NewServer 创建 REST API 服务器
@@ -40,6 +41,11 @@ func (s *Server) SetAOF(aof *persistence.AOF) {
 	s.aof = aof
 }
 
+// SetRDB 设置 RDB 管理器，用于触发 AOF rewrite 时写入基线快照。
+func (s *Server) SetRDB(rdb *persistence.RDB) {
+	s.rdb = rdb
+}
+
 // 请求体最大 1MB
 const maxRequestBodyBytes = 1024 * 1024
 
@@ -47,6 +53,7 @@ const maxRequestBodyBytes = 1024 * 1024
 func (s *Server) Start() error {
 	handlers := NewHandlers(s.manager, s.redisPort, s.persistencePath)
 	handlers.SetAOF(s.aof)
+	handlers.SetRDB(s.rdb)
 	mux := http.NewServeMux()
 
 	// 健康检查不需要认证（仍需限速）
@@ -66,6 +73,10 @@ func (s *Server) Start() error {
 		}
 		if path == "/api/v1/rdb/export" && r.Method == http.MethodGet {
 			handlers.ExportRDB(w, r)
+			return
+		}
+		if path == "/api/v1/aof/rewrite" && r.Method == http.MethodPost {
+			handlers.RewriteAOF(w, r)
 			return
 		}
 		if strings.HasPrefix(path, "/api/v1/tenants/") {

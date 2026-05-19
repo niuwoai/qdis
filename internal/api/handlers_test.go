@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"qlite-redis/internal/persistence"
 	"qlite-redis/internal/redis"
 )
 
@@ -87,5 +88,52 @@ func TestExportRDBFallsBackToBackupSnapshot(t *testing.T) {
 	}
 	if got := w.Header().Get("X-RDB-Backup"); got != "true" {
 		t.Fatalf("X-RDB-Backup = %q, want true", got)
+	}
+}
+
+func TestRewriteAOFRequiresEnabledAOF(t *testing.T) {
+	h := NewHandlers(redis.NewTenantManager(), ":16379", filepath.Join(t.TempDir(), "dump.rdb"))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/aof/rewrite", nil)
+	w := httptest.NewRecorder()
+
+	h.RewriteAOF(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("RewriteAOF() status = %d, want 503", w.Code)
+	}
+}
+
+func TestRewriteAOFCompactsLog(t *testing.T) {
+	dir := t.TempDir()
+	manager := redis.NewTenantManager()
+	if err := manager.CreateTenant("tenant-a", "secret", 4096, 100, 100); err != nil {
+		t.Fatalf("CreateTenant() error = %v", err)
+	}
+	aof := persistence.NewAOF(filepath.Join(dir, "appendonly.aof"), persistence.AOFSyncAlways, manager)
+	if err := aof.Open(); err != nil {
+		t.Fatalf("AOF Open() error = %v", err)
+	}
+	defer aof.Close()
+	if err := aof.AppendTenantCreate("old-tenant", "old", 4096, 100, 100); err != nil {
+		t.Fatalf("AppendTenantCreate() error = %v", err)
+	}
+	rdb := persistence.NewRDB(filepath.Join(dir, "dump.rdb"), 1, manager)
+	h := NewHandlers(manager, ":16379", filepath.Join(dir, "dump.rdb"))
+	h.SetAOF(aof)
+	h.SetRDB(rdb)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/aof/rewrite", nil)
+	w := httptest.NewRecorder()
+
+	h.RewriteAOF(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("RewriteAOF() status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	info, err := os.Stat(filepath.Join(dir, "appendonly.aof"))
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("AOF size = %d, want 0 after rewrite", info.Size())
 	}
 }

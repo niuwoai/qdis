@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2-rc6] - 2026-05-19
+
+### Added
+- 新增 `POST /api/v1/aof/rewrite`，支持在 AOF 开启时手动压缩 append-only log。
+
+### Changed
+- AOF rewrite 会短暂阻塞持久化写命令，先写入最新 RDB 基线，再清空 AOF 增量日志，避免重放时重复执行写命令。
+
 ## [1.1.2-rc5] - 2026-05-19
 
 ### Added

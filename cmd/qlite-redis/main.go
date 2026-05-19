@@ -55,6 +55,7 @@ func main() {
 
 	// REST API 服务器
 	apiSrv := api.NewServer(cfg.ControlListenAddr, cfg.ControlToken, manager, cfg.RedisListenAddr, cfg.PersistencePath)
+	apiSrv.SetRDB(rdb)
 	if aof != nil {
 		apiSrv.SetAOF(aof)
 	}
