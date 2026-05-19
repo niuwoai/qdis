@@ -13,11 +13,11 @@ import (
 var writeCommands = map[string]struct{}{
 	"SET": {}, "DEL": {}, "INCR": {}, "INCRBY": {}, "DECR": {}, "DECRBY": {}, "MSET": {},
 	"EXPIRE": {},
-	"HSET": {}, "HDEL": {}, "HINCRBY": {},
+	"HSET":   {}, "HDEL": {}, "HINCRBY": {},
 	"LPUSH": {}, "RPUSH": {}, "LPOP": {}, "RPOP": {},
 	"SADD": {}, "SREM": {},
 	"ZADD": {}, "ZREM": {},
-	"XADD": {},
+	"XADD":    {},
 	"PUBLISH": {},
 }
 
@@ -26,12 +26,17 @@ func isWriteCommand(cmd string) bool {
 	return ok
 }
 
+func isPersistentWriteCommand(cmd string) bool {
+	return isWriteCommand(cmd) && cmd != "PUBLISH"
+}
+
 // Server Redis 协议服务器
 type Server struct {
 	addr        string
 	manager     *TenantManager
 	pubSub      *PubSubManager
 	redisServer *redcon.Server
+	aof         AOFLogger
 }
 
 // NewServer 创建新的 Redis 服务器
@@ -43,9 +48,14 @@ func NewServer(addr string, manager *TenantManager) *Server {
 	}
 }
 
+// SetAOF 设置 AOF 追加日志。
+func (s *Server) SetAOF(aof AOFLogger) {
+	s.aof = aof
+}
+
 // Start 启动服务器
 func (s *Server) Start() error {
-		s.redisServer = redcon.NewServer(s.addr,
+	s.redisServer = redcon.NewServer(s.addr,
 		s.handleCommand,
 		func(conn redcon.Conn) bool {
 			// 单 IP 连接数限制
@@ -172,7 +182,13 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 
 	// 路由到具体命令
 	db := tenant.GetDB(getSelectedDB(conn))
-	s.routeCommand(conn, tenant, db, command, args)
+	tracked := &trackingConn{Conn: conn}
+	s.routeCommand(tracked, tenant, db, command, args)
+	if s.aof != nil && isPersistentWriteCommand(command) && !tracked.hadError {
+		if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), command, args); err != nil {
+			logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", command)
+		}
+	}
 }
 
 // routeCommand 路由命令到具体实现

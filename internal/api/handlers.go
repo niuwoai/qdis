@@ -11,6 +11,7 @@ import (
 
 	"qlite-redis/internal/logger"
 	"qlite-redis/internal/metrics"
+	"qlite-redis/internal/persistence"
 	"qlite-redis/internal/redis"
 )
 
@@ -97,6 +98,7 @@ type Handlers struct {
 	manager         *redis.TenantManager
 	redisPort       string
 	persistencePath string
+	aof             *persistence.AOF
 }
 
 // NewHandlers 创建处理器
@@ -106,6 +108,11 @@ func NewHandlers(manager *redis.TenantManager, redisPort string, persistencePath
 		redisPort:       redisPort,
 		persistencePath: persistencePath,
 	}
+}
+
+// SetAOF 设置 AOF 追加日志。
+func (h *Handlers) SetAOF(aof *persistence.AOF) {
+	h.aof = aof
 }
 
 // CreateTenant 创建租户
@@ -153,6 +160,11 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
+	if h.aof != nil {
+		if err := h.aof.AppendTenantCreate(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit); err != nil {
+			logger.Error("failed to append AOF tenant_create", "error", err, "instance_id", req.InstanceID)
+		}
+	}
 
 	tenant, _ := h.manager.GetTenant(req.InstanceID)
 	resp := TenantResponse{
@@ -197,6 +209,11 @@ func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
+	}
+	if h.aof != nil {
+		if err := h.aof.AppendTenantDelete(instanceID); err != nil {
+			logger.Error("failed to append AOF tenant_delete", "error", err, "instance_id", instanceID)
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -373,6 +390,11 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tenant.SetPassword(*req.Password)
+	}
+	if h.aof != nil {
+		if err := h.aof.AppendTenantUpdate(instanceID, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, req.Password); err != nil {
+			logger.Error("failed to append AOF tenant_update", "error", err, "instance_id", instanceID)
+		}
 	}
 
 	// 返回更新后的租户信息

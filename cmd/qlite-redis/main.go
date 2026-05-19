@@ -25,10 +25,28 @@ func main() {
 		logger.Error("failed to load RDB", "error", err)
 		os.Exit(1)
 	}
+
+	var aof *persistence.AOF
+	if cfg.AOFEnabled {
+		aof = persistence.NewAOF(cfg.AOFPath, cfg.AOFFsync, manager)
+		if err := aof.Replay(); err != nil {
+			logger.Error("failed to replay AOF", "error", err, "path", cfg.AOFPath)
+			os.Exit(1)
+		}
+		if err := aof.Open(); err != nil {
+			logger.Error("failed to open AOF", "error", err, "path", cfg.AOFPath)
+			os.Exit(1)
+		}
+		defer aof.Close()
+		logger.Info("AOF enabled", "path", cfg.AOFPath, "fsync", cfg.AOFFsync)
+	}
 	rdb.Start()
 
 	// Redis 协议服务器
 	redisSrv := redis.NewServer(cfg.RedisListenAddr, manager)
+	if aof != nil {
+		redisSrv.SetAOF(aof)
+	}
 	go func() {
 		if err := redisSrv.Start(); err != nil {
 			logger.Error("Redis server error", "error", err)
@@ -37,6 +55,9 @@ func main() {
 
 	// REST API 服务器
 	apiSrv := api.NewServer(cfg.ControlListenAddr, cfg.ControlToken, manager, cfg.RedisListenAddr, cfg.PersistencePath)
+	if aof != nil {
+		apiSrv.SetAOF(aof)
+	}
 	go func() {
 		if err := apiSrv.Start(); err != nil && err != http.ErrServerClosed {
 			logger.Error("API server error", "error", err)

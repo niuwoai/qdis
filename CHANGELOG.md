@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2-rc5] - 2026-05-19
+
+### Added
+- 新增可选 AOF append-only log，支持记录成功 Redis 写命令和租户创建、更新、删除控制面变更。
+- 新增 `AOF_ENABLED`、`AOF_PATH`、`AOF_FSYNC` 配置，支持 `always`、`everysec`、`no` 三种 fsync 策略。
+- 启动时在加载 RDB 后回放 AOF，用于降低两次 RDB 快照之间的单机数据丢失窗口。
+
 ## [1.1.2-rc4] - 2026-05-19
 
 ### Added

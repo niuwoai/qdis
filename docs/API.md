@@ -7,6 +7,15 @@
 - **请求体限制**：POST/PATCH 最大 1MB
 - **全局限速**：每 IP 每分钟 120 次请求
 
+## 1.1 单机持久化
+
+- RDB：通过 `PERSISTENCE_PATH` 与 `PERSISTENCE_INTERVAL` 配置定期快照。
+- AOF：可通过 `AOF_ENABLED=true` 开启 append-only log。
+- AOF 配置：
+  - `AOF_PATH`：AOF 文件路径，默认 `./appendonly.aof`
+  - `AOF_FSYNC`：`always`、`everysec`、`no`，默认 `everysec`
+- 启动恢复顺序：先加载 RDB，再回放 AOF。
+
 ## 2. 认证
 
 除健康检查外，所有接口均需认证。

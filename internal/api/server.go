@@ -7,6 +7,7 @@ import (
 
 	"qlite-redis/config"
 	"qlite-redis/internal/logger"
+	"qlite-redis/internal/persistence"
 	"qlite-redis/internal/redis"
 )
 
@@ -19,6 +20,7 @@ type Server struct {
 	persistencePath string
 	version         string
 	server          *http.Server
+	aof             *persistence.AOF
 }
 
 // NewServer 创建 REST API 服务器
@@ -33,12 +35,18 @@ func NewServer(addr, token string, manager *redis.TenantManager, redisPort strin
 	}
 }
 
+// SetAOF 设置 AOF 追加日志。
+func (s *Server) SetAOF(aof *persistence.AOF) {
+	s.aof = aof
+}
+
 // 请求体最大 1MB
 const maxRequestBodyBytes = 1024 * 1024
 
 // Start 启动服务器
 func (s *Server) Start() error {
 	handlers := NewHandlers(s.manager, s.redisPort, s.persistencePath)
+	handlers.SetAOF(s.aof)
 	mux := http.NewServeMux()
 
 	// 健康检查不需要认证（仍需限速）
