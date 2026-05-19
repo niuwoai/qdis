@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2-rc4] - 2026-05-19
+
+### Added
+- 控制 API 新增 `GET /api/v1/rdb/export`，支持鉴权下载当前 RDB 快照文件。
+- RDB 导出在主快照缺失时可回退导出 `.bak` 备份，并通过响应头标记备份来源与文件大小。
+
 ## [1.1.2-rc3] - 2026-05-19
 
 ### Fixed

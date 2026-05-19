@@ -12,13 +12,13 @@ import (
 
 // Server REST API 服务器
 type Server struct {
-	addr             string
-	token            string
-	manager          *redis.TenantManager
-	redisPort        string
-	persistencePath  string
-	version          string
-	server           *http.Server
+	addr            string
+	token           string
+	manager         *redis.TenantManager
+	redisPort       string
+	persistencePath string
+	version         string
+	server          *http.Server
 }
 
 // NewServer 创建 REST API 服务器
@@ -54,6 +54,10 @@ func (s *Server) Start() error {
 
 		if path == "/api/v1/status" && r.Method == http.MethodGet {
 			handlers.Status(w, r)
+			return
+		}
+		if path == "/api/v1/rdb/export" && r.Method == http.MethodGet {
+			handlers.ExportRDB(w, r)
 			return
 		}
 		if strings.HasPrefix(path, "/api/v1/tenants/") {

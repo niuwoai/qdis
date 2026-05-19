@@ -350,6 +350,36 @@ X-API-Key: < CONTROL_TOKEN >
 
 ---
 
+### 3.8 导出 RDB 快照
+
+| 项目 | 值 |
+|------|-----|
+| 方法 | GET |
+| 路径 | `/api/v1/rdb/export` |
+| 认证 | 是 |
+
+导出当前 `dump.rdb` 快照文件。若主快照不存在但存在 `.bak` 备份，则导出备份文件，并在响应头中标记。
+
+**响应 200**
+
+响应体为二进制快照内容。
+
+| 响应头 | 说明 |
+|--------|------|
+| Content-Type | `application/octet-stream` |
+| Content-Disposition | 附件文件名 |
+| X-RDB-Size-Bytes | 导出文件大小 |
+| X-RDB-Backup | 为 `true` 时表示导出的是 `.bak` 备份 |
+
+**错误响应**
+
+| 状态码 | 说明 |
+|--------|------|
+| 404 | 快照文件不存在 |
+| 500 | 服务内部错误 |
+
+---
+
 ## 4. 调用示例
 
 ### 4.1 cURL
@@ -375,6 +405,11 @@ curl http://localhost:16380/api/v1/status \
 # 状态接口（指定租户）
 curl "http://localhost:16380/api/v1/status?instance_id=qlite_u_xxx" \
   -H "X-API-Key: your-token"
+
+# 导出 RDB 快照
+curl http://localhost:16380/api/v1/rdb/export \
+  -H "X-API-Key: your-token" \
+  -o dump.rdb
 ```
 
 ### 4.2 连接 Redis

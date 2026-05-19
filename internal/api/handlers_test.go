@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -37,5 +39,53 @@ func TestUpdateTenantRejectsInvalidLimitsAndEmptyPassword(t *testing.T) {
 		if !strings.Contains(w.Body.String(), "error") {
 			t.Fatalf("UpdateTenant(%s) body = %q, want error response", body, w.Body.String())
 		}
+	}
+}
+
+func TestExportRDBServesPrimarySnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dump.rdb")
+	body := []byte(`{"version":1}`)
+	if err := os.WriteFile(path, body, 0644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	h := NewHandlers(redis.NewTenantManager(), ":16379", path)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/rdb/export", nil)
+	w := httptest.NewRecorder()
+
+	h.ExportRDB(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("ExportRDB() status = %d, want 200", w.Code)
+	}
+	if got := w.Body.String(); got != string(body) {
+		t.Fatalf("ExportRDB() body = %q, want %q", got, string(body))
+	}
+	if got := w.Header().Get("Content-Disposition"); !strings.Contains(got, "dump.rdb") {
+		t.Fatalf("Content-Disposition = %q, want dump.rdb", got)
+	}
+}
+
+func TestExportRDBFallsBackToBackupSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dump.rdb")
+	body := []byte(`{"version":1,"backup":true}`)
+	if err := os.WriteFile(path+".bak", body, 0644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	h := NewHandlers(redis.NewTenantManager(), ":16379", path)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/rdb/export", nil)
+	w := httptest.NewRecorder()
+
+	h.ExportRDB(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("ExportRDB() status = %d, want 200", w.Code)
+	}
+	if got := w.Body.String(); got != string(body) {
+		t.Fatalf("ExportRDB() body = %q, want %q", got, string(body))
+	}
+	if got := w.Header().Get("X-RDB-Backup"); got != "true" {
+		t.Fatalf("X-RDB-Backup = %q, want true", got)
 	}
 }

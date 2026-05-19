@@ -2,7 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"qlite-redis/internal/logger"
@@ -78,6 +82,14 @@ type TenantStatusResponse struct {
 	MemoryLimit int64  `json:"memory_limit_bytes"`
 	CurrentQPS  int    `json:"current_qps"`
 	QPSLimit    int    `json:"qps_limit"`
+}
+
+// RDBExportInfo RDB 导出元信息
+type RDBExportInfo struct {
+	Path       string
+	SizeBytes  int64
+	IsBackup   bool
+	ExportName string
 }
 
 // Handlers API 处理器
@@ -454,4 +466,72 @@ func (h *Handlers) Health(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp)
+}
+
+// ExportRDB 导出当前 RDB 快照文件
+func (h *Handlers) ExportRDB(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	info, err := h.findRDBExport()
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		if os.IsNotExist(err) {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "rdb snapshot not found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, info.ExportName))
+	w.Header().Set("X-RDB-Size-Bytes", fmt.Sprintf("%d", info.SizeBytes))
+	if info.IsBackup {
+		w.Header().Set("X-RDB-Backup", "true")
+	}
+	http.ServeFile(w, r, info.Path)
+}
+
+func (h *Handlers) findRDBExport() (*RDBExportInfo, error) {
+	path := h.persistencePath
+	info, err := os.Stat(path)
+	if err == nil && !info.IsDir() {
+		return &RDBExportInfo{
+			Path:       path,
+			SizeBytes:  info.Size(),
+			ExportName: safeExportName(path),
+		}, nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	bakPath := path + ".bak"
+	bakInfo, bakErr := os.Stat(bakPath)
+	if bakErr == nil && !bakInfo.IsDir() {
+		return &RDBExportInfo{
+			Path:       bakPath,
+			SizeBytes:  bakInfo.Size(),
+			IsBackup:   true,
+			ExportName: safeExportName(bakPath),
+		}, nil
+	}
+	if bakErr != nil {
+		return nil, bakErr
+	}
+	return nil, os.ErrNotExist
+}
+
+func safeExportName(path string) string {
+	name := filepath.Base(path)
+	name = strings.ReplaceAll(name, `"`, "")
+	if name == "." || name == string(filepath.Separator) || name == "" {
+		return "dump.rdb"
+	}
+	return name
 }
