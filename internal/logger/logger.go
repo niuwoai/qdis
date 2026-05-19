@@ -51,25 +51,32 @@ func getEnv(key, defaultValue string) string {
 
 // Info 记录 INFO 级别
 func Info(msg string, args ...any) {
-	L.Info(msg, args...)
+	current().Info(msg, args...)
 }
 
 // Warn 记录 WARN 级别
 func Warn(msg string, args ...any) {
-	L.Warn(msg, args...)
+	current().Warn(msg, args...)
 }
 
 // Error 记录 ERROR 级别
 func Error(msg string, args ...any) {
-	L.Error(msg, args...)
+	current().Error(msg, args...)
 }
 
 // Debug 记录 DEBUG 级别
 func Debug(msg string, args ...any) {
-	L.Debug(msg, args...)
+	current().Debug(msg, args...)
 }
 
 // With 返回带固定字段的 logger
 func With(args ...any) *slog.Logger {
-	return L.With(args...)
+	return current().With(args...)
+}
+
+func current() *slog.Logger {
+	if L != nil {
+		return L
+	}
+	return slog.Default()
 }

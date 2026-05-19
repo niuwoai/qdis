@@ -8,8 +8,9 @@ import (
 )
 
 type mockConn struct {
-	err string
-	ctx interface{}
+	err  string
+	ctx  interface{}
+	ints []int
 }
 
 func (c *mockConn) RemoteAddr() string             { return "127.0.0.1:12345" }
@@ -18,7 +19,7 @@ func (c *mockConn) WriteError(msg string)          { c.err = msg }
 func (c *mockConn) WriteString(string)             {}
 func (c *mockConn) WriteBulk([]byte)               {}
 func (c *mockConn) WriteBulkString(string)         {}
-func (c *mockConn) WriteInt(int)                   {}
+func (c *mockConn) WriteInt(v int)                 { c.ints = append(c.ints, v) }
 func (c *mockConn) WriteInt64(int64)               {}
 func (c *mockConn) WriteUint64(uint64)             {}
 func (c *mockConn) WriteArray(int)                 {}

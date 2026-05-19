@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2-rc3] - 2026-05-19
+
+### Fixed
+- RDB 快照写入增加目录创建、文件 fsync、目录 fsync 与 `.bak` 备份回退，提高单机断电/异常退出后的恢复韧性。
+- RDB 加载在主快照损坏时自动尝试 `.bak` 备份，降低单文件损坏造成无法启动的风险。
+- Stream 快照字段改为深拷贝，避免 Dump 释放租户锁后 JSON 编码与写入命令共享 map。
+- TTL 快照对亚秒级剩余时间向上取整，避免重启后短 TTL key 被恢复成永久 key。
+- `EXPIRE key 0` 现在按 Redis 语义删除 key，并让 `KEYS`/`SCAN` 跳过已过期 key。
+- logger 在未显式初始化时安全回退到默认 slog，避免测试或早期错误路径触发 nil panic。
+
 ## [1.1.2-rc2] - 2026-05-19
 
 ### Fixed

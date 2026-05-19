@@ -51,8 +51,8 @@ func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 		db.ttl[key] = time.Now().Add(time.Duration(seconds) * time.Second)
 		conn.WriteInt(1)
 	} else {
-		delete(db.ttl, key)
-		conn.WriteInt(0)
+		db.deleteKeyUnsafe(key)
+		conn.WriteInt(1)
 	}
 }
 
@@ -124,7 +124,11 @@ func (s *Server) cmdKeys(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 	var matches []string
+	now := time.Now()
 	for key := range db.keys {
+		if db.isKeyExpiredUnsafe(key, now) {
+			continue
+		}
 		if matchPattern(pattern, key) {
 			matches = append(matches, key)
 		}
@@ -168,7 +172,11 @@ func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 	var keys []string
+	now := time.Now()
 	for key := range db.keys {
+		if db.isKeyExpiredUnsafe(key, now) {
+			continue
+		}
 		if matchPattern(pattern, key) {
 			keys = append(keys, key)
 		}

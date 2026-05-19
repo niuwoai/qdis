@@ -79,7 +79,7 @@ class TestSuite
     r = @api.request('GET', '/api/v1/health')
     assert(r[:code] == 200, "健康检查返回 200")
     assert(r[:body] && r[:body]['status'] == 'ok', "状态为 ok")
-    assert(r[:headers]&.dig('x-qlite-version')&.first == '1.1.2-rc2', "健康检查响应包含版本头")
+    assert(r[:headers]&.dig('x-qlite-version')&.first == '1.1.2-rc3', "健康检查响应包含版本头")
   end
 
   def test_create_tenant
@@ -260,6 +260,9 @@ class TestSuite
 
       redis.set('no_ttl_key', 'v')
       assert(redis.ttl('no_ttl_key') == -1, "无 TTL 返回 -1")
+      redis.set('expire_now_key', 'v')
+      redis.expire('expire_now_key', 0)
+      assert(redis.get('expire_now_key').nil?, "EXPIRE 0 删除 key")
 
       keys_result = redis.keys('str_*')
       assert(keys_result.size >= 1, "KEYS 匹配")

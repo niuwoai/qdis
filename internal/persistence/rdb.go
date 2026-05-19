@@ -2,8 +2,11 @@ package persistence
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -150,7 +153,11 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 		for k, stream := range db.GetStreamKeys() {
 			entries := make([]StreamEntryData, 0, len(stream.Entries))
 			for _, e := range stream.Entries {
-				entries = append(entries, StreamEntryData{ID: e.ID, Fields: e.Fields})
+				fields := make(map[string]string, len(e.Fields))
+				for fk, fv := range e.Fields {
+					fields[fk] = fv
+				}
+				entries = append(entries, StreamEntryData{ID: e.ID, Fields: fields})
 			}
 			dbData.StreamKeys[k] = entries
 		}
@@ -158,7 +165,14 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 		for k, expireTime := range db.GetTTL() {
 			if now.Before(expireTime) {
 				remaining := expireTime.Sub(now)
-				dbData.TTL[k] = int64(remaining.Seconds())
+				seconds := int64(remaining / time.Second)
+				if remaining%time.Second != 0 {
+					seconds++
+				}
+				if seconds <= 0 {
+					seconds = 1
+				}
+				dbData.TTL[k] = seconds
 			}
 		}
 
@@ -200,21 +214,7 @@ func (r *RDB) Dump() error {
 		return fmt.Errorf("failed to marshal RDB: %w", err)
 	}
 
-	// 先写入临时文件，然后重命名（原子操作）
-	tmpPath := r.path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		// 清理临时文件
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to write RDB: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, r.path); err != nil {
-		// 清理临时文件
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to rename RDB: %w", err)
-	}
-
-	return nil
+	return writeAtomicWithBackup(r.path, data)
 }
 
 // Load 加载快照
@@ -222,18 +222,9 @@ func (r *RDB) Load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	data, err := os.ReadFile(r.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// 文件不存在，正常情况
-			return nil
-		}
-		return fmt.Errorf("failed to read RDB: %w", err)
-	}
-
 	var format RDBFormat
-	if err := json.Unmarshal(data, &format); err != nil {
-		return fmt.Errorf("failed to unmarshal RDB: %w", err)
+	if err := loadRDBFormat(r.path, &format); err != nil {
+		return err
 	}
 
 	// 恢复租户数据
@@ -429,4 +420,114 @@ func (r *RDB) Load() error {
 		logger.Info("RDB loaded", "tenant_count", len(format.Tenants), "path", r.path)
 	}
 	return nil
+}
+
+func loadRDBFormat(path string, format *RDBFormat) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to read RDB: %w", err)
+	}
+	if err := json.Unmarshal(data, format); err == nil {
+		return nil
+	}
+
+	bakPath := backupPath(path)
+	bakData, bakErr := os.ReadFile(bakPath)
+	if bakErr != nil {
+		if os.IsNotExist(bakErr) {
+			return fmt.Errorf("failed to unmarshal RDB and no backup is available: %w", err)
+		}
+		return fmt.Errorf("failed to unmarshal RDB and read backup: %w", bakErr)
+	}
+	if bakErr := json.Unmarshal(bakData, format); bakErr != nil {
+		return fmt.Errorf("failed to unmarshal RDB and backup: primary=%w backup=%v", err, bakErr)
+	}
+	logger.Warn("loaded RDB backup after primary snapshot failed", "path", path, "backup", bakPath, "error", err)
+	return nil
+}
+
+func writeAtomicWithBackup(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create RDB directory: %w", err)
+	}
+
+	tmpPath := path + ".tmp"
+	if err := writeAndSyncFile(tmpPath, data, 0644); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to write RDB: %w", err)
+	}
+
+	if err := copyFile(path, backupPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to write RDB backup: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename RDB: %w", err)
+	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("failed to sync RDB directory: %w", err)
+	}
+	return nil
+}
+
+func backupPath(path string) string {
+	return path + ".bak"
+}
+
+func writeAndSyncFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return syncDir(filepath.Dir(dst))
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
