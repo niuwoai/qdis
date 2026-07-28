@@ -99,7 +99,9 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **哈希**：HGET, HSET, HGETALL, HDEL, HINCRBY
 - **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN
 - **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
-- **有序集合**：ZADD, ZRANGE, ZREM, ZCARD
+- **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZREM, ZCARD, ZSCORE, ZCOUNT, ZRANK, ZREVRANK, ZINCRBY
+  - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
+  - 区间端点支持 `-inf`、`+inf` 与 `(` 开区间
 - **Stream**：XADD, XRANGE, XLEN, XREAD
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **服务器**：INFO, DBSIZE
@@ -116,6 +118,9 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - 位图、HyperLogLog、GEO
 - 主从复制、Sentinel、Cluster
 - 内存淘汰策略（`maxmemory-policy`）：内存达限时写入直接报错，不做淘汰
+
+已知性能约束：`LPUSH` 到长列表仍是 O(N)（10 万元素约 2.7 毫秒/次），
+底层是切片整体拷贝，尚未换成双端结构。
 
 ## REST API
 
@@ -158,6 +163,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.2.0-rc1
+当前版本：1.3.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)
