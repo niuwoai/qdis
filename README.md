@@ -91,13 +91,15 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 ## 支持的命令
 
 - **连接**：PING, AUTH, QUIT, SELECT
+- **事务**：MULTI, EXEC, DISCARD, WATCH, UNWATCH
 - **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET
   - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
 - **键**：EXISTS, EXPIRE, TTL, PTTL, KEYS, SCAN, TYPE
   - `KEYS` / `SCAN` 支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、`[a-z]` 与反斜杠转义
   - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，按游标分批返回，需循环到游标为 `0`
 - **哈希**：HGET, HSET, HGETALL, HDEL, HINCRBY
-- **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN
+- **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
+  - `LPOP` / `RPOP` 支持 count 参数
 - **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
 - **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZREM, ZCARD, ZSCORE, ZCOUNT, ZRANK, ZREVRANK, ZINCRBY
   - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
@@ -110,7 +112,6 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
-- 事务：`MULTI` / `EXEC` / `DISCARD` / `WATCH`
 - 脚本：`EVAL` / `EVALSHA` / `SCRIPT`
 - 阻塞命令：`BLPOP` / `BRPOP` / `BLMOVE` / `BZPOPMIN`
 - RESP3 与 `HELLO`、`CLIENT`、`CONFIG`、`COMMAND`
@@ -119,8 +120,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - 主从复制、Sentinel、Cluster
 - 内存淘汰策略（`maxmemory-policy`）：内存达限时写入直接报错，不做淘汰
 
-已知性能约束：`LPUSH` 到长列表仍是 O(N)（10 万元素约 2.7 毫秒/次），
-底层是切片整体拷贝，尚未换成双端结构。
+内存计量按逻辑字节数统计，实际 RSS 约为其 3.6 倍；内存达限时写入报错，
+不做淘汰。按 `memory_limit_bytes` 规划容量时需要考虑这个放大系数。
 
 ## REST API
 
@@ -151,8 +152,12 @@ ruby test/run_tests.rb
 ruby test/persistence_test.rb
 
 # P0 缺陷回归：锁语义、类型校验、Pub/Sub 投递、SCAN 游标、连接限速
-# 报告输出到 reports/p0_regression.{json,md}
 ruby test/p0_regression_test.rb
+
+# 功能端到端：事务、WATCH、列表与有序集合命令
+ruby test/feature_test.rb
+
+# 报告输出到 reports/*.{json,md}
 ```
 
 Go 单元测试：
@@ -163,6 +168,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.3.0-rc1
+当前版本：1.4.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)

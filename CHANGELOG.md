@@ -2,6 +2,55 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.0-rc1] - 2026-07-28
+
+补上事务，并把列表这个最后的性能地雷拆掉。
+
+### Added
+- **事务**：`MULTI` / `EXEC` / `DISCARD` / `WATCH` / `UNWATCH`。
+  原子性由租户级事务屏障保证——普通命令持读锁、EXEC 持写锁，
+  事务内的命令之间不会插入其他连接的命令。
+- 列表补齐命令：`LINDEX`、`LSET`、`LTRIM`、`LREM`、`LINSERT`、`LPOS`、
+  `RPOPLPUSH`、`LMOVE`，以及 `LPOP` / `RPOP` 的 count 参数。
+- 新增 `commands.go` 命令元信息表，集中登记参数个数范围、是否写命令、
+  受影响的 key 位置。
+- 新增 `test/feature_test.rb`（46 条）功能端到端套件，与 P0 套件共用报告器。
+
+### Performance
+**列表**：底层从 `[]string` 换成环形缓冲双端队列。
+
+| 操作 | 改造前 | 改造后 | 倍数 |
+| --- | --- | --- | --- |
+| `LPUSH`（10 万元素） | 2,705,708 ns | 79.07 ns | 3.4 万× |
+| `LPUSH`（1 万元素） | 169,809 ns | 86.85 ns | 1955× |
+| 队列 churn（压一弹一） | — | 138.4 ns，0 allocs/op | — |
+
+两个规模耗时基本持平，符合 O(1) 摊还；churn 场景零分配。
+
+事务屏障的开销经同条件 A/B 对比落在测量噪声以内（`ConcurrentGET`
+有屏障 211~250 ns、无屏障 196~295 ns，两组重叠）。
+
+> 说明：本文件中的基准数值均在机器空闲时采集。持续跑测试会让绝对值
+> 明显抬高（实测负载 50+ 时同一基准可劣化 6 倍），横向比较请在同一轮内进行。
+
+### Fixed
+- 列表 `LPOP` 此前用 `list[1:]` 前移切片，底层数组不释放，被弹出的字符串
+  一直被数组槽位引用——队列场景下内存只涨不落。现在弹出时清空槽位，
+  并在元素数远小于容量时收缩数组。
+
+### Changed
+- `isWriteCommand` 改由命令表推导，不再单独维护 `writeCommands` 集合。
+  新增命令时必须在 `commandTable` 登记，否则无法用于事务，也不会计入
+  TPS 与 AOF；`TestCommandTableMatchesRouter` 会解析路由代码校验一致性。
+
+### Known Limitations
+- `WATCH` 的失效判定按命令声明的 key 位置进行，可能过度失效：例如
+  `SET k v NX` 未满足条件时并未真的改动 k，但仍会让监视 k 的事务作废。
+  客户端多重试一次即可，方向是安全的。
+- 事务内不允许订阅类命令。
+- `EVAL` / 阻塞命令 / RESP3 / Stream 消费组仍未实现。
+- 内存计量仍按逻辑字节数统计，实际 RSS 约为其 3.6 倍，且没有淘汰策略。
+
 ## [1.3.0-rc1] - 2026-07-28
 
 本版聚焦并发与数据结构。P0 修的是「结果是错的」，本版修的是「结果是对的但慢到
