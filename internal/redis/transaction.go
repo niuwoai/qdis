@@ -106,6 +106,21 @@ func (r *watchRegistry) touch(db int, keys []string) {
 	}
 }
 
+// touchAll 让全部在监视的事务作废（FLUSHDB/FLUSHALL 用：受影响的 key
+// 无法从命令参数列出）。
+func (r *watchRegistry) touchAll() {
+	if r.active.Load() == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, set := range r.watchers {
+		for state := range set {
+			state.dirty.Store(true)
+		}
+	}
+}
+
 // txStateFor 返回连接的事务状态，必要时创建。
 func txStateFor(conn redcon.Conn) *txState {
 	c := getConnCtx(conn)
@@ -285,6 +300,9 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 	if s.aof != nil && isPersistentWriteCommand(qc.name) {
 		s.appendEvictions(tenant)
 		aofCmd, aofArgs := normalizeForAOF(qc.name, qc.args)
+		if tracked.effCmd != "" {
+			aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
+		}
 		if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, aofCmd, aofArgs); err != nil {
 			logAOFFailure(tenant.InstanceID, aofCmd, err)
 		}

@@ -43,6 +43,12 @@ func ReplayCommand(manager *TenantManager, instanceID string, dbIndex int, comma
 type trackingConn struct {
 	redcon.Conn
 	hadError bool
+
+	// effCmd/effArgs 非空时替代原始命令写入 AOF/复制流。
+	// 供 SPOP 这类结果不确定的写命令把实际效果固化成确定形式
+	//（SPOP → SREM 实际弹出的成员），保证重放与从节点收敛。
+	effCmd  string
+	effArgs []string
 }
 
 func (c *trackingConn) WriteError(msg string) {

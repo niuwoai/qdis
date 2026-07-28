@@ -43,6 +43,50 @@ func normalizeForAOF(command string, args []string) (string, []string) {
 		}
 		return command, out
 
+	case "EXPIRE", "PEXPIRE":
+		if len(args) != 2 {
+			return command, args
+		}
+		n, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return command, args
+		}
+		unit := time.Second
+		if command == "PEXPIRE" {
+			unit = time.Millisecond
+		}
+		at := time.Now().Add(time.Duration(n) * unit).UnixMilli()
+		return "PEXPIREAT", []string{args[0], strconv.FormatInt(at, 10)}
+
+	case "EXPIREAT":
+		if len(args) != 2 {
+			return command, args
+		}
+		sec, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return command, args
+		}
+		return "PEXPIREAT", []string{args[0], strconv.FormatInt(sec*1000, 10)}
+
+	case "GETEX":
+		// GETEX 的 EX/PX 同样是相对时间，重写为 PXAT；PERSIST/EXAT/PXAT 原样
+		if len(args) >= 3 {
+			switch strings.ToUpper(args[1]) {
+			case "EX", "PX":
+				n, err := strconv.ParseInt(args[2], 10, 64)
+				if err != nil {
+					return command, args
+				}
+				unit := time.Second
+				if strings.ToUpper(args[1]) == "PX" {
+					unit = time.Millisecond
+				}
+				at := time.Now().Add(time.Duration(n) * unit).UnixMilli()
+				return command, []string{args[0], "PXAT", strconv.FormatInt(at, 10)}
+			}
+		}
+		return command, args
+
 	case "SETEX", "PSETEX":
 		if len(args) != 3 {
 			return command, args
@@ -456,6 +500,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	tracked := &cctx.tracked
 	tracked.Conn = conn
 	tracked.hadError = false
+	tracked.effCmd, tracked.effArgs = "", nil
 	if s.aof != nil && isWrite && command != "PUBLISH" {
 		// 顺序屏障读锁只挡控制面变更，不同租户的写命令可以并行通过；
 		// 本租户的顺序由 aofMu 保证。此前这里用的是全局互斥锁，
@@ -472,6 +517,9 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 			// 恰好有空间容纳本次写入，也不会替换掉主节点未淘汰的 key
 			s.appendEvictions(tenant)
 			aofCmd, aofArgs := normalizeForAOF(command, args)
+			if tracked.effCmd != "" {
+				aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
+			}
 			if err := s.aof.AppendRedis(instanceID, dbIndex, aofCmd, aofArgs); err != nil {
 				logAOFFailure(instanceID, aofCmd, err)
 			}
@@ -528,6 +576,22 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdSetEX(conn, tenant, db, args, time.Millisecond, "PSETEX")
 	case "GETSET":
 		s.cmdGetSet(conn, tenant, db, args)
+	case "APPEND":
+		s.cmdAppend(conn, tenant, db, args)
+	case "STRLEN":
+		s.cmdStrLen(conn, db, args)
+	case "GETRANGE":
+		s.cmdGetRange(conn, db, args)
+	case "SETRANGE":
+		s.cmdSetRange(conn, tenant, db, args)
+	case "GETDEL":
+		s.cmdGetDel(conn, tenant, db, args)
+	case "GETEX":
+		s.cmdGetEx(conn, tenant, db, args)
+	case "INCRBYFLOAT":
+		s.cmdIncrByFloat(conn, tenant, db, args)
+	case "MSETNX":
+		s.cmdMSetNX(conn, tenant, db, args)
 	case "DEL":
 		s.cmdDel(conn, db, args)
 	case "INCR":
@@ -548,6 +612,34 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdExists(conn, db, args)
 	case "EXPIRE":
 		s.cmdExpire(conn, db, args)
+	case "PEXPIRE":
+		s.cmdPExpire(conn, db, args)
+	case "EXPIREAT":
+		s.cmdExpireAt(conn, db, args)
+	case "PEXPIREAT":
+		s.cmdPExpireAt(conn, db, args)
+	case "EXPIRETIME":
+		s.cmdExpireTime(conn, db, args)
+	case "PEXPIRETIME":
+		s.cmdPExpireTime(conn, db, args)
+	case "PERSIST":
+		s.cmdPersist(conn, db, args)
+	case "RENAME":
+		s.cmdRename(conn, tenant, db, args)
+	case "RENAMENX":
+		s.cmdRenameNX(conn, tenant, db, args)
+	case "COPY":
+		s.cmdCopy(conn, tenant, db, args)
+	case "UNLINK":
+		s.cmdDel(conn, db, args)
+	case "TOUCH":
+		s.cmdTouch(conn, tenant, db, args)
+	case "RANDOMKEY":
+		s.cmdRandomKey(conn, db, args)
+	case "FLUSHDB":
+		s.cmdFlushDB(conn, tenant, db, args)
+	case "FLUSHALL":
+		s.cmdFlushAll(conn, tenant, args)
 	case "TTL":
 		s.cmdTTL(conn, db, args)
 	case "PTTL":
@@ -570,6 +662,26 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdHDel(conn, tenant, db, args)
 	case "HINCRBY":
 		s.cmdHIncrBy(conn, tenant, db, args)
+	case "HMGET":
+		s.cmdHMGet(conn, db, args)
+	case "HMSET":
+		s.cmdHMSet(conn, tenant, db, args)
+	case "HLEN":
+		s.cmdHLen(conn, db, args)
+	case "HKEYS":
+		s.cmdHKeys(conn, db, args)
+	case "HVALS":
+		s.cmdHVals(conn, db, args)
+	case "HEXISTS":
+		s.cmdHExists(conn, db, args)
+	case "HSETNX":
+		s.cmdHSetNX(conn, tenant, db, args)
+	case "HINCRBYFLOAT":
+		s.cmdHIncrByFloat(conn, tenant, db, args)
+	case "HRANDFIELD":
+		s.cmdHRandField(conn, db, args)
+	case "HSCAN":
+		s.cmdHScan(conn, db, args)
 
 	// 列表命令
 	case "LPUSH":
@@ -620,6 +732,28 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdSIsMember(conn, db, args)
 	case "SCARD":
 		s.cmdSCard(conn, db, args)
+	case "SINTER":
+		s.cmdSetAlgebra(conn, db, 0, "SINTER", args)
+	case "SUNION":
+		s.cmdSetAlgebra(conn, db, 1, "SUNION", args)
+	case "SDIFF":
+		s.cmdSetAlgebra(conn, db, 2, "SDIFF", args)
+	case "SINTERSTORE":
+		s.cmdSetAlgebraStore(conn, tenant, db, 0, "SINTERSTORE", args)
+	case "SUNIONSTORE":
+		s.cmdSetAlgebraStore(conn, tenant, db, 1, "SUNIONSTORE", args)
+	case "SDIFFSTORE":
+		s.cmdSetAlgebraStore(conn, tenant, db, 2, "SDIFFSTORE", args)
+	case "SPOP":
+		s.cmdSPop(conn, tenant, db, args)
+	case "SRANDMEMBER":
+		s.cmdSRandMember(conn, db, args)
+	case "SMOVE":
+		s.cmdSMove(conn, tenant, db, args)
+	case "SMISMEMBER":
+		s.cmdSMIsMember(conn, db, args)
+	case "SSCAN":
+		s.cmdSScan(conn, db, args)
 
 	// 有序集合命令
 	case "ZADD":
@@ -646,6 +780,20 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdZRevRank(conn, db, args)
 	case "ZINCRBY":
 		s.cmdZIncrBy(conn, tenant, db, args)
+	case "ZPOPMIN":
+		s.cmdZPop(conn, tenant, db, false, "ZPOPMIN", args)
+	case "ZPOPMAX":
+		s.cmdZPop(conn, tenant, db, true, "ZPOPMAX", args)
+	case "ZREMRANGEBYRANK":
+		s.cmdZRemRangeByRank(conn, tenant, db, args)
+	case "ZREMRANGEBYSCORE":
+		s.cmdZRemRangeByScore(conn, tenant, db, args)
+	case "ZMSCORE":
+		s.cmdZMScore(conn, db, args)
+	case "ZRANDMEMBER":
+		s.cmdZRandMember(conn, db, args)
+	case "ZSCAN":
+		s.cmdZScan(conn, db, args)
 
 	// Stream 命令
 	case "XADD":

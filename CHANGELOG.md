@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.0-rc1] - 2026-07-29
+
+### Added
+一次性补齐 44 个常用命令，命令总数 86 → 130：
+
+- **键**：PEXPIRE、EXPIREAT、PEXPIREAT、EXPIRETIME、PEXPIRETIME、PERSIST、
+  RENAME、RENAMENX、COPY（含 REPLACE，深拷贝）、UNLINK、TOUCH、RANDOMKEY、
+  FLUSHDB、FLUSHALL
+- **字符串**：APPEND、STRLEN、GETRANGE、SETRANGE、GETDEL、GETEX、
+  INCRBYFLOAT、MSETNX
+- **哈希**：HMGET、HMSET、HLEN、HKEYS、HVALS、HEXISTS、HSETNX、
+  HINCRBYFLOAT、HRANDFIELD、HSCAN
+- **集合**：SINTER、SUNION、SDIFF 及 *STORE 变体、SPOP、SRANDMEMBER、
+  SMOVE、SMISMEMBER、SSCAN
+- **有序集合**：ZPOPMIN、ZPOPMAX、ZREMRANGEBYRANK、ZREMRANGEBYSCORE、
+  ZMSCORE、ZRANDMEMBER、ZSCAN
+
+### Fixed
+- **EXPIRE/PEXPIRE 此前原样写入 AOF**，重放（重启或从节点）会以应用时刻
+  重新起算 TTL，本该早已过期的 key 会复活。现统一归一化为 PEXPIREAT
+  绝对时刻（GETEX 的 EX/PX 同理归一化为 PXAT）。
+
+### 复制与重放正确性
+- **SPOP 以确定性 SREM 进入 AOF/复制流**（记录实际弹出的成员）：随机弹出
+  原样重放会让主从各弹各的，必然分叉。新增 trackingConn 的「有效命令」
+  机制承载这类改写，事务路径同样生效。
+- FLUSHDB/FLUSHALL 无法从参数列出受影响的 key，WATCH 失效走新增的
+  touchAll（全量作废）。
+- RENAME 结清 key 名长度差额的固定成本；COPY 深拷贝并全额计费；
+  所有删除路径账面归零有测试看守。
+
+### Known Limitations
+- HSCAN/SSCAN/ZSCAN 为单批返回（游标恒 0）——SCAN 契约允许，容器大小
+  受租户内存配额约束；HRANDFIELD/SRANDMEMBER/ZRANDMEMBER 正 count 的
+  去重抽样为 O(n) 洗牌实现。
+- 仍未支持：SETBIT/位图、PFADD/HyperLogLog、GEO、Stream 消费组、
+  EVAL/脚本、SORT、OBJECT、DUMP/RESTORE。
+
 ## [1.9.0-rc1] - 2026-07-29
 
 ### Added
