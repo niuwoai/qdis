@@ -100,6 +100,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **哈希**：HGET, HSET, HGETALL, HDEL, HINCRBY
 - **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
   - `LPOP` / `RPOP` 支持 count 参数
+- **阻塞命令**：BLPOP, BRPOP, BLMOVE, BRPOPLPUSH
+  - 超时支持小数秒，`0` 表示无限等待；`MULTI` 内退化为非阻塞版本
 - **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
 - **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZREM, ZCARD, ZSCORE, ZCOUNT, ZRANK, ZREVRANK, ZINCRBY
   - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
@@ -113,7 +115,7 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
 - 脚本：`EVAL` / `EVALSHA` / `SCRIPT`
-- 阻塞命令：`BLPOP` / `BRPOP` / `BLMOVE` / `BZPOPMIN`
+- 有序集合的阻塞命令：`BZPOPMIN` / `BZPOPMAX`
 - RESP3 与 `HELLO`、`CLIENT`、`CONFIG`、`COMMAND`
 - Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
 - 位图、HyperLogLog、GEO
@@ -168,6 +170,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.4.0-rc1
+当前版本：1.5.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)
