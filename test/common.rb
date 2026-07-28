@@ -5,6 +5,7 @@ require 'net/http'
 require 'json'
 require 'timeout'
 require 'fileutils'
+require 'time'
 
 # 配置（可通过环境变量覆盖）
 REDIS_ADDR = ENV.fetch('REDIS_ADDR', '127.0.0.1')
@@ -84,6 +85,70 @@ class API
     { code: response.code.to_i, body: body, headers: response.to_hash }
   rescue => e
     { code: 0, error: e.message, body: nil }
+  end
+end
+
+# 单条用例的结果
+Result = Struct.new(:group, :name, :passed, :expected, :actual, :note, keyword_init: true)
+
+# 测试报告输出：同时产出 JSON 与 Markdown 两种格式
+class Reporter
+  def initialize(name, suite, title: nil)
+    @name = name
+    @suite = suite
+    @title = title || name
+  end
+
+  def write_all(dir)
+    FileUtils.mkdir_p(dir)
+    json_path = File.join(dir, "#{@name}.json")
+    md_path = File.join(dir, "#{@name}.md")
+    File.write(json_path, JSON.pretty_generate(payload))
+    File.write(md_path, markdown)
+    [json_path, md_path]
+  end
+
+  private
+
+  def payload
+    {
+      suite: @name,
+      generated_at: Time.now.utc.iso8601,
+      summary: {
+        total: @suite.results.size,
+        passed: @suite.passed_count,
+        failed: @suite.failed_count,
+        status: @suite.ok? ? 'pass' : 'fail'
+      },
+      cases: @suite.results.map do |r|
+        { group: r.group, name: r.name, status: r.passed ? 'pass' : 'fail',
+          expected: r.expected, actual: r.actual, note: r.note }.compact
+      end
+    }
+  end
+
+  def markdown
+    lines = []
+    lines << "# #{@title} 测试报告"
+    lines << ''
+    lines << "生成时间：#{Time.now.utc.iso8601}"
+    lines << ''
+    status = @suite.ok? ? '✅ 全部通过' : "❌ #{@suite.failed_count} 条失败"
+    lines << "结果：**#{status}**（共 #{@suite.results.size} 条，通过 #{@suite.passed_count}）"
+    lines << ''
+
+    @suite.results.group_by(&:group).each do |group, rows|
+      failed = rows.count { |r| !r.passed }
+      lines << "## #{group}（#{rows.size - failed}/#{rows.size}）"
+      lines << ''
+      lines << '| 用例 | 结果 | 期望 | 实际 |'
+      lines << '| --- | --- | --- | --- |'
+      rows.each do |r|
+        lines << "| #{r.name} | #{r.passed ? '✅' : '❌'} | `#{r.expected}` | `#{r.actual}` |"
+      end
+      lines << ''
+    end
+    lines.join("\n")
   end
 end
 

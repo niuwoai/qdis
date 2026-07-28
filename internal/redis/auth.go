@@ -18,6 +18,7 @@ type connCtx struct {
 	responseMu    sync.Mutex  // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
 	lastUsed      int64       // 最后使用时间（Unix 纳秒时间戳，用于观测）
 	sub           *subscriber // 非 nil 表示连接已被订阅循环接管
+	tx            *txState    // 事务状态，首次用到 MULTI/WATCH 时创建
 }
 
 var (

@@ -22,9 +22,6 @@ INSTANCE_ID = 'qlite_u_p0test'
 PASSWORD = 'p0testpass'
 REPORT_DIR = ENV.fetch('REPORT_DIR', File.join(File.dirname(__FILE__), '..', 'reports'))
 
-# 单条用例的结果
-Result = Struct.new(:group, :name, :passed, :expected, :actual, :note, keyword_init: true)
-
 class P0RegressionSuite
   attr_reader :results
 
@@ -297,65 +294,6 @@ class P0RegressionSuite
   end
 end
 
-# 报告输出
-class Reporter
-  def initialize(suite)
-    @suite = suite
-  end
-
-  def write_all(dir)
-    FileUtils.mkdir_p(dir)
-    json_path = File.join(dir, 'p0_regression.json')
-    md_path = File.join(dir, 'p0_regression.md')
-    File.write(json_path, JSON.pretty_generate(payload))
-    File.write(md_path, markdown)
-    [json_path, md_path]
-  end
-
-  private
-
-  def payload
-    {
-      suite: 'p0_regression',
-      generated_at: Time.now.utc.iso8601,
-      summary: {
-        total: @suite.results.size,
-        passed: @suite.passed_count,
-        failed: @suite.failed_count,
-        status: @suite.ok? ? 'pass' : 'fail'
-      },
-      cases: @suite.results.map do |r|
-        { group: r.group, name: r.name, status: r.passed ? 'pass' : 'fail',
-          expected: r.expected, actual: r.actual, note: r.note }.compact
-      end
-    }
-  end
-
-  def markdown
-    lines = []
-    lines << '# P0 缺陷回归测试报告'
-    lines << ''
-    lines << "生成时间：#{Time.now.utc.iso8601}"
-    lines << ''
-    status = @suite.ok? ? '✅ 全部通过' : "❌ #{@suite.failed_count} 条失败"
-    lines << "结果：**#{status}**（共 #{@suite.results.size} 条，通过 #{@suite.passed_count}）"
-    lines << ''
-
-    @suite.results.group_by(&:group).each do |group, rows|
-      failed = rows.count { |r| !r.passed }
-      lines << "## #{group}（#{rows.size - failed}/#{rows.size}）"
-      lines << ''
-      lines << '| 用例 | 结果 | 期望 | 实际 |'
-      lines << '| --- | --- | --- | --- |'
-      rows.each do |r|
-        lines << "| #{r.name} | #{r.passed ? '✅' : '❌'} | `#{r.expected}` | `#{r.actual}` |"
-      end
-      lines << ''
-    end
-    lines.join("\n")
-  end
-end
-
 if __FILE__ == $PROGRAM_NAME
   service = ServiceManager.new
   started_by_us = false
@@ -378,7 +316,7 @@ if __FILE__ == $PROGRAM_NAME
     service.stop if started_by_us
   end
 
-  json_path, md_path = Reporter.new(suite).write_all(REPORT_DIR)
+  json_path, md_path = Reporter.new('p0_regression', suite, title: 'P0 缺陷回归').write_all(REPORT_DIR)
   log_info("JSON 报告: #{json_path}")
   log_info("Markdown 报告: #{md_path}")
   log_info("通过 #{suite.passed_count} / #{suite.results.size}，失败 #{suite.failed_count}")

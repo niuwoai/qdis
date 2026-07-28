@@ -1,0 +1,183 @@
+package redis
+
+// commandSpec 描述一条命令的元信息。
+//
+// 集中成表主要是事务的需要：MULTI 期间要在**入队时**就判断命令是否存在、
+// 参数个数是否合法（Redis 在这一步报错并让整个事务作废，而不是执行到一半），
+// 还要知道一条命令会改动哪些 key 才能让 WATCH 失效。
+// 顺带把「是否写命令」的判定也统一到这里，不再另维护一份集合。
+type commandSpec struct {
+	// minArgs / maxArgs 是命令名之后的参数个数范围，maxArgs 为 -1 表示不限
+	minArgs int
+	maxArgs int
+	// write 表示该命令会修改数据，用于 TPS 计数与 AOF 记录
+	write bool
+	// keys 返回受影响的 key，供 WATCH 失效使用；nil 表示不针对具体 key
+	keys func(args []string) []string
+}
+
+// 常见的 key 位置约定。
+func firstArgKey(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	return args[:1]
+}
+
+// allArgKeys 用于 DEL / EXISTS / MGET 这类把全部参数都当 key 的命令。
+func allArgKeys(args []string) []string { return args }
+
+// everyOtherKey 用于 MSET：参数是 key value 交替出现。
+func everyOtherKey(args []string) []string {
+	keys := make([]string, 0, len(args)/2)
+	for i := 0; i < len(args); i += 2 {
+		keys = append(keys, args[i])
+	}
+	return keys
+}
+
+// firstTwoKeys 用于 RPOPLPUSH / LMOVE 这类涉及源与目的两个 key 的命令。
+func firstTwoKeys(args []string) []string {
+	if len(args) < 2 {
+		return firstArgKey(args)
+	}
+	return args[:2]
+}
+
+// commandTable 是全部已实现命令的元信息。
+// 新增命令时必须同时在这里登记，否则该命令无法在 MULTI 中入队。
+// TestCommandTableMatchesRouter 会校验表与路由的一致性。
+var commandTable = map[string]commandSpec{
+	// 连接
+	"PING":   {minArgs: 0, maxArgs: 1},
+	"AUTH":   {minArgs: 1, maxArgs: 2},
+	"QUIT":   {minArgs: 0, maxArgs: 0},
+	"SELECT": {minArgs: 1, maxArgs: 1},
+
+	// 事务
+	"MULTI":   {minArgs: 0, maxArgs: 0},
+	"EXEC":    {minArgs: 0, maxArgs: 0},
+	"DISCARD": {minArgs: 0, maxArgs: 0},
+	"WATCH":   {minArgs: 1, maxArgs: -1, keys: allArgKeys},
+	"UNWATCH": {minArgs: 0, maxArgs: 0},
+
+	// 字符串
+	"GET":    {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"SET":    {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"SETNX":  {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
+	"SETEX":  {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"PSETEX": {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"GETSET": {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
+	"DEL":    {minArgs: 1, maxArgs: -1, write: true, keys: allArgKeys},
+	"INCR":   {minArgs: 1, maxArgs: 1, write: true, keys: firstArgKey},
+	"INCRBY": {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
+	"DECR":   {minArgs: 1, maxArgs: 1, write: true, keys: firstArgKey},
+	"DECRBY": {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
+	"MGET":   {minArgs: 1, maxArgs: -1, keys: allArgKeys},
+	"MSET":   {minArgs: 2, maxArgs: -1, write: true, keys: everyOtherKey},
+
+	// 键
+	"EXISTS": {minArgs: 1, maxArgs: -1, keys: allArgKeys},
+	"EXPIRE": {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
+	"TTL":    {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"PTTL":   {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"KEYS":   {minArgs: 1, maxArgs: 1},
+	"SCAN":   {minArgs: 1, maxArgs: -1},
+	"TYPE":   {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+
+	// 哈希
+	"HGET":    {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"HSET":    {minArgs: 3, maxArgs: -1, write: true, keys: firstArgKey},
+	"HGETALL": {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"HDEL":    {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"HINCRBY": {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+
+	// 列表
+	"LPUSH":     {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"RPUSH":     {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"LPOP":      {minArgs: 1, maxArgs: 2, write: true, keys: firstArgKey},
+	"RPOP":      {minArgs: 1, maxArgs: 2, write: true, keys: firstArgKey},
+	"LRANGE":    {minArgs: 3, maxArgs: 3, keys: firstArgKey},
+	"LLEN":      {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"LINDEX":    {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"LSET":      {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"LTRIM":     {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"LREM":      {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"LINSERT":   {minArgs: 4, maxArgs: 4, write: true, keys: firstArgKey},
+	"LPOS":      {minArgs: 2, maxArgs: -1, keys: firstArgKey},
+	"RPOPLPUSH": {minArgs: 2, maxArgs: 2, write: true, keys: firstTwoKeys},
+	"LMOVE":     {minArgs: 4, maxArgs: 4, write: true, keys: firstTwoKeys},
+
+	// 集合
+	"SADD":      {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"SREM":      {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"SMEMBERS":  {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"SISMEMBER": {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"SCARD":     {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+
+	// 有序集合
+	"ZADD":             {minArgs: 3, maxArgs: -1, write: true, keys: firstArgKey},
+	"ZRANGE":           {minArgs: 3, maxArgs: -1, keys: firstArgKey},
+	"ZREVRANGE":        {minArgs: 3, maxArgs: -1, keys: firstArgKey},
+	"ZRANGEBYSCORE":    {minArgs: 3, maxArgs: -1, keys: firstArgKey},
+	"ZREVRANGEBYSCORE": {minArgs: 3, maxArgs: -1, keys: firstArgKey},
+	"ZREM":             {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"ZCARD":            {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"ZSCORE":           {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"ZCOUNT":           {minArgs: 3, maxArgs: 3, keys: firstArgKey},
+	"ZRANK":            {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"ZREVRANK":         {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"ZINCRBY":          {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+
+	// Stream
+	"XADD":   {minArgs: 4, maxArgs: -1, write: true, keys: firstArgKey},
+	"XRANGE": {minArgs: 3, maxArgs: -1, keys: firstArgKey},
+	"XLEN":   {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"XREAD":  {minArgs: 3, maxArgs: -1},
+
+	// Pub/Sub
+	"SUBSCRIBE":    {minArgs: 1, maxArgs: -1},
+	"UNSUBSCRIBE":  {minArgs: 0, maxArgs: -1},
+	"PSUBSCRIBE":   {minArgs: 1, maxArgs: -1},
+	"PUNSUBSCRIBE": {minArgs: 0, maxArgs: -1},
+	"PUBLISH":      {minArgs: 2, maxArgs: 2, write: true},
+	"PUBSUB":       {minArgs: 1, maxArgs: -1},
+
+	// 服务器
+	"INFO":   {minArgs: 0, maxArgs: 1},
+	"DBSIZE": {minArgs: 0, maxArgs: 0},
+}
+
+// lookupCommand 返回命令元信息。
+func lookupCommand(name string) (commandSpec, bool) {
+	spec, ok := commandTable[name]
+	return spec, ok
+}
+
+// isWriteCommand 报告命令是否会修改数据（计入 TPS）。
+func isWriteCommand(cmd string) bool {
+	spec, ok := commandTable[cmd]
+	return ok && spec.write
+}
+
+// isPersistentWriteCommand 报告命令是否需要写入 AOF。
+// PUBLISH 会改变订阅者可见的状态但不落盘，因此排除在外。
+func isPersistentWriteCommand(cmd string) bool {
+	return isWriteCommand(cmd) && cmd != "PUBLISH"
+}
+
+// checkArity 校验参数个数，返回 false 表示个数不合法。
+func (spec commandSpec) checkArity(n int) bool {
+	if n < spec.minArgs {
+		return false
+	}
+	return spec.maxArgs < 0 || n <= spec.maxArgs
+}
+
+// affectedKeys 返回该命令会读写的 key 列表。
+func (spec commandSpec) affectedKeys(args []string) []string {
+	if spec.keys == nil {
+		return nil
+	}
+	return spec.keys(args)
+}

@@ -1,0 +1,274 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# 功能端到端测试
+#
+# 覆盖 1.3.0 / 1.4.0 新增的能力，重点是那些「客户端库有固定用法」的部分——
+# 单元测试能验证语义，但只有真实客户端才能验证协议层面是否被正确识别，
+# 例如 WATCH 冲突必须让客户端拿到可判定的失败信号，而不是一个成功的空结果。
+#
+# 报告同时输出 JSON 与 Markdown 两种格式。
+
+require_relative 'common'
+require 'redis'
+
+INSTANCE_ID = 'qlite_u_feature'
+PASSWORD = 'featurepass'
+REPORT_DIR = ENV.fetch('REPORT_DIR', File.join(File.dirname(__FILE__), '..', 'reports'))
+
+class FeatureSuite
+  attr_reader :results
+
+  def initialize(api)
+    @api = api
+    @results = []
+  end
+
+  def run
+    setup_tenant
+    check_transactions
+    check_watch
+    check_list_commands
+    check_zset_commands
+  ensure
+    @api.request('DELETE', "/api/v1/tenants/#{INSTANCE_ID}")
+  end
+
+  def passed_count = @results.count(&:passed)
+  def failed_count = @results.count { |r| !r.passed }
+  def ok? = failed_count.zero?
+
+  private
+
+  def record(group, name, passed, expected, actual, note = nil)
+    @results << Result.new(group: group, name: name, passed: passed,
+                           expected: expected.to_s, actual: actual.to_s, note: note)
+    passed ? log_success("[#{group}] #{name}") : log_error("[#{group}] #{name}：期望 #{expected}，实际 #{actual}")
+  end
+
+  def expect(group, name, expected, actual, note = nil)
+    record(group, name, expected == actual, expected.inspect, actual.inspect, note)
+  end
+
+  def client
+    Redis.new(host: REDIS_ADDR, port: REDIS_PORT, timeout: 5,
+              username: INSTANCE_ID, password: PASSWORD)
+  end
+
+  def setup_tenant
+    @api.request('DELETE', "/api/v1/tenants/#{INSTANCE_ID}")
+    resp = @api.request('POST', '/api/v1/tenants', body: {
+                          instance_id: INSTANCE_ID, password: PASSWORD,
+                          memory_limit_bytes: 268_435_456,
+                          qps_limit: 1_000_000, tps_limit: 1_000_000
+                        })
+    raise "创建测试租户失败: #{resp.inspect}" unless [200, 201].include?(resp[:code])
+  end
+
+  # ---- 事务 -----------------------------------------------------------
+
+  def check_transactions
+    g = '事务'
+    r = client
+    r.del('counter', 'intx', 'nested')
+
+    results = r.multi do |tx|
+      tx.incr('counter')
+      tx.incr('counter')
+      tx.set('intx', 'yes')
+    end
+    expect(g, 'MULTI/EXEC 返回逐条结果', [1, 2, 'OK'], results)
+    expect(g, '事务内的写入已生效', '2', r.get('counter'))
+    expect(g, '事务内的 SET 已生效', 'yes', r.get('intx'))
+
+    # 入队期间不应产生任何写入：用原始连接手工发命令观察
+    raw = client
+    raw.call(%w[MULTI])
+    expect(g, '命令入队返回 QUEUED', 'QUEUED', raw.call(%w[SET queued_only v]))
+    probe = client
+    expect(g, 'EXEC 之前不可见', nil, probe.get('queued_only'))
+    raw.call(%w[EXEC])
+    expect(g, 'EXEC 之后可见', 'v', probe.get('queued_only'))
+
+    # DISCARD 丢弃整批
+    raw.call(%w[MULTI])
+    raw.call(%w[SET discarded v])
+    raw.call(%w[DISCARD])
+    expect(g, 'DISCARD 后未写入', nil, probe.get('discarded'))
+
+    # 入队期错误让整个事务作废
+    raw.call(%w[MULTI])
+    raw.call(%w[SET good 1])
+    queue_err = begin
+      raw.call(%w[NOSUCHCOMMAND])
+      nil
+    rescue Redis::CommandError => e
+      e.message
+    end
+    record(g, '未知命令在入队时报错', !queue_err.nil?, '报错', queue_err || '无报错')
+    exec_err = begin
+      raw.call(%w[EXEC])
+      nil
+    rescue Redis::CommandError => e
+      e.message
+    end
+    record(g, 'EXEC 以 EXECABORT 失败', exec_err.to_s.include?('EXECABORT'),
+           'EXECABORT...', exec_err || '无报错')
+    expect(g, '作废的事务不留下任何写入', nil, probe.get('good'))
+
+    # 运行期错误不回滚其余命令
+    r.del('mylist', 'before', 'after')
+    r.rpush('mylist', 'a')
+    mixed = begin
+      r.multi do |tx|
+        tx.set('before', '1')
+        tx.incr('mylist') # WRONGTYPE
+        tx.set('after', '1')
+      end
+    rescue StandardError => e
+      e
+    end
+    record(g, '运行期错误只影响该条命令',
+           r.get('before') == '1' && r.get('after') == '1',
+           'before/after 均已写入', "before=#{r.get('before')} after=#{r.get('after')}",
+           mixed.class.to_s)
+  ensure
+    r&.close
+  end
+
+  # ---- WATCH 乐观锁 -----------------------------------------------------
+
+  def check_watch
+    g = 'WATCH'
+    r = client
+    other = client
+    r.set('balance', '100')
+
+    # 无冲突：事务应当成功
+    ok = r.watch('balance') do
+      current = r.get('balance').to_i
+      r.multi { |tx| tx.set('balance', current - 30) }
+    end
+    record(g, '无冲突时事务提交', !ok.nil?, '非 nil', ok.inspect)
+    expect(g, '无冲突时结果正确', '70', r.get('balance'))
+
+    # 有冲突：被监视的 key 在事务提交前被别的连接改掉
+    conflict = r.watch('balance') do
+      other.set('balance', '999')
+      r.multi { |tx| tx.set('balance', '0') }
+    end
+    expect(g, '冲突时 EXEC 返回 nil', nil, conflict)
+    expect(g, '冲突时事务未生效', '999', r.get('balance'))
+
+    # UNWATCH 之后不再作废
+    r.watch('balance')
+    r.unwatch
+    other.set('balance', 'changed-again')
+    after_unwatch = r.multi { |tx| tx.set('balance', 'fromtx') }
+    record(g, 'UNWATCH 后事务正常提交', !after_unwatch.nil?, '非 nil', after_unwatch.inspect)
+    expect(g, 'UNWATCH 后写入生效', 'fromtx', r.get('balance'))
+  ensure
+    r&.close
+    other&.close
+  end
+
+  # ---- 列表 -------------------------------------------------------------
+
+  def check_list_commands
+    g = '列表'
+    r = client
+    r.del('L', 'src', 'dst')
+    r.rpush('L', %w[a b c d])
+
+    expect(g, 'LINDEX 正向下标', 'a', r.lindex('L', 0))
+    expect(g, 'LINDEX 负向下标', 'd', r.lindex('L', -1))
+    expect(g, 'LINDEX 越界返回 nil', nil, r.lindex('L', 99))
+    r.lset('L', 1, 'B')
+    expect(g, 'LSET 覆盖指定位置', %w[a B c d], r.lrange('L', 0, -1))
+    expect(g, 'LINSERT BEFORE', 5, r.linsert('L', :before, 'c', 'bb'))
+    expect(g, 'LINSERT pivot 不存在', -1, r.linsert('L', :before, 'nope', 'x'))
+    expect(g, 'LPOS 定位元素', 3, r.lpos('L', 'c'))
+    expect(g, 'LREM 删除指定值', 1, r.lrem('L', 0, 'bb'))
+    r.ltrim('L', 0, 1)
+    expect(g, 'LTRIM 保留区间', %w[a B], r.lrange('L', 0, -1))
+    expect(g, 'LPOP 带 count', %w[a B], r.lpop('L', 2))
+    expect(g, '弹空后 key 消失', 'none', r.type('L'))
+
+    r.rpush('src', %w[1 2 3])
+    expect(g, 'RPOPLPUSH 搬运元素', '3', r.rpoplpush('src', 'dst'))
+    expect(g, 'LMOVE 搬运元素', '1', r.lmove('src', 'dst', 'LEFT', 'RIGHT'))
+    expect(g, 'LMOVE 目的列表内容', %w[3 1], r.lrange('dst', 0, -1))
+
+    # 队列场景：大量进出后长度与内容仍然正确
+    r.del('Q')
+    r.pipelined { |p| 5000.times { |i| p.rpush('Q', "item-#{i}") } }
+    r.pipelined { |p| 4990.times { p.lpop('Q') } }
+    expect(g, '大量进出后长度正确', 10, r.llen('Q'))
+    expect(g, '大量进出后内容正确', 'item-4990', r.lindex('Q', 0))
+  ensure
+    r&.close
+  end
+
+  # ---- 有序集合 ---------------------------------------------------------
+
+  def check_zset_commands
+    g = '有序集合'
+    r = client
+    r.del('z')
+    r.zadd('z', [[1, 'a'], [2, 'b'], [3, 'c']])
+
+    expect(g, 'ZSCORE', 2.0, r.zscore('z', 'b'))
+    expect(g, 'ZRANK', 1, r.zrank('z', 'b'))
+    expect(g, 'ZREVRANK', 1, r.zrevrank('z', 'b'))
+    expect(g, 'ZRANGE', %w[a b c], r.zrange('z', 0, -1))
+    expect(g, 'ZREVRANGE', %w[c b a], r.zrevrange('z', 0, -1))
+    expect(g, 'ZRANGEBYSCORE 闭区间', %w[b c], r.zrangebyscore('z', '2', '+inf'))
+    expect(g, 'ZRANGEBYSCORE 开区间', %w[c], r.zrangebyscore('z', '(2', '+inf'))
+    expect(g, 'ZRANGEBYSCORE LIMIT', %w[b], r.zrangebyscore('z', '-inf', '+inf', limit: [1, 1]))
+    expect(g, 'ZCOUNT', 2, r.zcount('z', '2', '3'))
+    expect(g, 'ZINCRBY', 6.0, r.zincrby('z', 5, 'a'))
+    expect(g, 'ZINCRBY 后次序变化', %w[b c a], r.zrange('z', 0, -1))
+
+    # 大集合上的范围查询必须是对数级：10 万成员取 top1 不应耗时可感知
+    r.del('big')
+    r.pipelined { |p| 100_000.times { |i| p.zadd('big', i, "m#{i}") } }
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    top = r.zrange('big', 0, 0)
+    elapsed_ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000
+    expect(g, '10 万成员取 top1 结果正确', ['m0'], top)
+    record(g, '10 万成员取 top1 耗时可忽略', elapsed_ms < 50,
+           '< 50 ms', format('%.2f ms', elapsed_ms))
+  ensure
+    r&.close
+  end
+end
+
+if __FILE__ == $PROGRAM_NAME
+  service = ServiceManager.new
+  started_by_us = false
+
+  unless service_running?
+    unless service.start
+      log_error('无法启动服务，测试终止')
+      exit 1
+    end
+    started_by_us = true
+  end
+
+  suite = FeatureSuite.new(API.new)
+  begin
+    suite.run
+  rescue StandardError => e
+    log_error("测试执行异常: #{e.class}: #{e.message}")
+    log_error(e.backtrace.first(5).join("\n"))
+  ensure
+    service.stop if started_by_us
+  end
+
+  json_path, md_path = Reporter.new('feature', suite, title: '功能端到端').write_all(REPORT_DIR)
+  log_info("JSON 报告: #{json_path}")
+  log_info("Markdown 报告: #{md_path}")
+  log_info("通过 #{suite.passed_count} / #{suite.results.size}，失败 #{suite.failed_count}")
+
+  exit(suite.ok? ? 0 : 1)
+end

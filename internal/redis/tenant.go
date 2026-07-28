@@ -28,6 +28,13 @@ type TenantStore struct {
 
 	CreatedAt time.Time
 
+	// txMu 是事务屏障：普通命令持读锁，EXEC 持写锁，
+	// 从而保证事务内的命令之间不会插入其他连接的命令。
+	txMu sync.RWMutex
+
+	// watch 维护 WATCH 的反向索引
+	watch watchRegistry
+
 	// aofMu 串行化本租户「执行命令 + 追加 AOF」，保证落盘顺序与内存变更顺序
 	// 一致。按租户而非全局加锁：重放按 instanceID 分派，租户之间的相对顺序
 	// 不影响任何一个租户的最终状态。
