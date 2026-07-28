@@ -25,7 +25,7 @@ type RedisDB struct {
 	keys          map[string]string
 	stringKeys    map[string]string
 	hashKeys      map[string]map[string]string
-	listKeys      map[string][]string
+	listKeys      map[string]*List
 	setKeys       map[string]map[string]struct{}
 	sortedsetKeys map[string]*SortedSet
 	streamKeys    map[string]*Stream
@@ -45,7 +45,7 @@ func newRedisDB(tenant *TenantStore) *RedisDB {
 		keys:          make(map[string]string),
 		stringKeys:    make(map[string]string),
 		hashKeys:      make(map[string]map[string]string),
-		listKeys:      make(map[string][]string),
+		listKeys:      make(map[string]*List),
 		setKeys:       make(map[string]map[string]struct{}),
 		sortedsetKeys: make(map[string]*SortedSet),
 		streamKeys:    make(map[string]*Stream),
@@ -203,7 +203,7 @@ func (db *RedisDB) cleanExpiredKeysUnsafe() {
 func (db *RedisDB) GetKeys() map[string]string                 { return db.keys }
 func (db *RedisDB) GetStringKeys() map[string]string           { return db.stringKeys }
 func (db *RedisDB) GetHashKeys() map[string]map[string]string  { return db.hashKeys }
-func (db *RedisDB) GetListKeys() map[string][]string           { return db.listKeys }
+func (db *RedisDB) GetListKeys() map[string]*List              { return db.listKeys }
 func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} { return db.setKeys }
 func (db *RedisDB) GetSortedsetKeys() map[string]*SortedSet    { return db.sortedsetKeys }
 func (db *RedisDB) GetStreamKeys() map[string]*Stream          { return db.streamKeys }
@@ -217,7 +217,7 @@ func (db *RedisDB) SetKeys(keys map[string]string) {
 
 func (db *RedisDB) SetStringKeys(m map[string]string)           { db.stringKeys = m }
 func (db *RedisDB) SetHashKeys(m map[string]map[string]string)  { db.hashKeys = m }
-func (db *RedisDB) SetListKeys(m map[string][]string)           { db.listKeys = m }
+func (db *RedisDB) SetListKeys(m map[string]*List)              { db.listKeys = m }
 func (db *RedisDB) SetSetKeys(m map[string]map[string]struct{}) { db.setKeys = m }
 func (db *RedisDB) SetSortedsetKeys(m map[string]*SortedSet)    { db.sortedsetKeys = m }
 func (db *RedisDB) SetStreamKeys(m map[string]*Stream)          { db.streamKeys = m }

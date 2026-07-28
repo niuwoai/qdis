@@ -134,8 +134,7 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 			}
 		}
 		for k, v := range db.GetListKeys() {
-			dbData.ListKeys[k] = make([]string, len(v))
-			copy(dbData.ListKeys[k], v)
+			dbData.ListKeys[k] = v.ToSlice()
 		}
 		for k, v := range db.GetSetKeys() {
 			members := make([]string, 0, len(v))
@@ -256,7 +255,7 @@ func (r *RDB) Load() error {
 				keys := make(map[string]string)
 				stringKeys := make(map[string]string)
 				hashKeys := make(map[string]map[string]string)
-				listKeys := make(map[string][]string)
+				listKeys := make(map[string]*redis.List)
 				setKeys := make(map[string]map[string]struct{})
 				sortedsetKeys := make(map[string]*redis.SortedSet)
 				streamKeys := make(map[string]*redis.Stream)
@@ -272,7 +271,7 @@ func (r *RDB) Load() error {
 				}
 				for k, v := range dbData.ListKeys {
 					keys[k] = "list"
-					listKeys[k] = v
+					listKeys[k] = redis.ListFromSlice(v)
 				}
 				for k, members := range dbData.SetKeys {
 					keys[k] = "set"
@@ -340,7 +339,7 @@ func (r *RDB) Load() error {
 			keys := make(map[string]string)
 			stringKeys := make(map[string]string)
 			hashKeys := make(map[string]map[string]string)
-			listKeys := make(map[string][]string)
+			listKeys := make(map[string]*redis.List)
 			setKeys := make(map[string]map[string]struct{})
 			sortedsetKeys := make(map[string]*redis.SortedSet)
 			ttl := make(map[string]time.Time)
@@ -355,7 +354,7 @@ func (r *RDB) Load() error {
 			}
 			for k, v := range tenantData.ListKeys {
 				keys[k] = "list"
-				listKeys[k] = v
+				listKeys[k] = redis.ListFromSlice(v)
 			}
 			for k, members := range tenantData.SetKeys {
 				keys[k] = "set"

@@ -190,3 +190,41 @@ func BenchmarkZAddExisting(b *testing.B) {
 			[]string{"z", strconv.Itoa(i % 100000), "m" + strconv.Itoa(i%100000)})
 	}
 }
+
+// BenchmarkLPushLargeList 盯住列表头部插入的复杂度。
+//
+// 改造前列表是 []string，LPUSH 每次都 make 新切片再整体拷贝：
+// 10 万元素的列表单次 LPUSH 需要 2.7 毫秒，建队列整体退化成 O(N²)。
+// 换成环形缓冲后应为 O(1) 摊还，两个规模的耗时应当接近。
+func benchLPush(b *testing.B, n int) {
+	s, tenant, db := benchServer(b)
+	conn := &benchDiscardConn{}
+	for i := 0; i < n; i++ {
+		s.routeCommand(conn, tenant, db, "RPUSH", []string{"L", "v"})
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.routeCommand(conn, tenant, db, "LPUSH", []string{"L", "v"})
+	}
+}
+
+func BenchmarkLPush_10k(b *testing.B)  { benchLPush(b, 10000) }
+func BenchmarkLPush_100k(b *testing.B) { benchLPush(b, 100000) }
+
+// BenchmarkQueueChurn 模拟队列用法：一端压一端弹，长度稳定。
+// 旧实现里 LPOP 的切片前移不会释放底层数组，这个场景内存只涨不落。
+func BenchmarkQueueChurn(b *testing.B) {
+	s, tenant, db := benchServer(b)
+	conn := &benchDiscardConn{}
+	for i := 0; i < 1000; i++ {
+		s.routeCommand(conn, tenant, db, "RPUSH", []string{"Q", "seed"})
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		s.routeCommand(conn, tenant, db, "RPUSH", []string{"Q", "payload"})
+		s.routeCommand(conn, tenant, db, "LPOP", []string{"Q"})
+	}
+}

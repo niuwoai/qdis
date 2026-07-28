@@ -19,6 +19,7 @@ var writeCommands = map[string]struct{}{
 	"EXPIRE": {},
 	"HSET":   {}, "HDEL": {}, "HINCRBY": {},
 	"LPUSH": {}, "RPUSH": {}, "LPOP": {}, "RPOP": {},
+	"LSET": {}, "LTRIM": {}, "LREM": {}, "LINSERT": {}, "RPOPLPUSH": {}, "LMOVE": {},
 	"SADD": {}, "SREM": {},
 	"ZADD": {}, "ZREM": {}, "ZINCRBY": {},
 	"XADD":    {},
@@ -427,6 +428,22 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdLRange(conn, db, args)
 	case "LLEN":
 		s.cmdLLen(conn, db, args)
+	case "LINDEX":
+		s.cmdLIndex(conn, db, args)
+	case "LSET":
+		s.cmdLSet(conn, tenant, db, args)
+	case "LTRIM":
+		s.cmdLTrim(conn, tenant, db, args)
+	case "LREM":
+		s.cmdLRem(conn, tenant, db, args)
+	case "LINSERT":
+		s.cmdLInsert(conn, tenant, db, args)
+	case "LPOS":
+		s.cmdLPos(conn, db, args)
+	case "RPOPLPUSH":
+		s.cmdRPopLPush(conn, tenant, db, args)
+	case "LMOVE":
+		s.cmdLMove(conn, tenant, db, args)
 
 	// 集合命令
 	case "SADD":

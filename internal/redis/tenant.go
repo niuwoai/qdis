@@ -81,8 +81,8 @@ func (ts *TenantStore) EstimateMemory(key string, value interface{}) int64 {
 		for k, val := range v {
 			size += int64(len(k) + len(val))
 		}
-	case []string:
-		for _, s := range v {
+	case *List:
+		for _, s := range v.ToSlice() {
 			size += int64(len(s))
 		}
 	case map[string]struct{}:

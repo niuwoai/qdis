@@ -2,182 +2,192 @@ package redis
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tidwall/redcon"
 )
 
-// cmdLPush 处理 LPUSH 命令
-func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+// listForRead 在读锁下取出列表，并处理过期与类型校验。
+// 返回 nil 表示响应已写出，调用方应直接返回。
+func (s *Server) listForRead(conn redcon.Conn, db *RedisDB, key string, empty func()) *List {
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
+		empty()
+		return nil
+	}
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
+		return nil
+	}
+	list, ok := db.listKeys[key]
+	if !ok {
+		empty()
+		return nil
+	}
+	return list
+}
+
+// listForWrite 在写锁下取出列表；create 为真时不存在会新建。
+// 返回 nil 表示响应已写出，调用方应直接返回。
+func (s *Server) listForWrite(conn redcon.Conn, db *RedisDB, key string, create bool, empty func()) *List {
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
+		return nil
+	}
+	list, ok := db.listKeys[key]
+	if ok {
+		return list
+	}
+	if !create {
+		empty()
+		return nil
+	}
+	return NewList()
+}
+
+// attachList 把新建的列表挂进 keyspace；已存在则只维护类型登记。
+func (db *RedisDB) attachList(key string, list *List) {
+	if _, ok := db.listKeys[key]; !ok {
+		db.listKeys[key] = list
+		db.setKeyTypeUnsafe(key, TypeList)
+	}
+}
+
+// releaseListIfEmpty 列表被清空后删除整个 key，与 Redis 一致。
+func (db *RedisDB) releaseListIfEmpty(key string, list *List) {
+	if list.Len() == 0 {
+		delete(db.listKeys, key)
+		db.dropEmptyCollectionUnsafe(key)
+	}
+}
+
+// push 是 LPUSH / RPUSH 的共同实现。
+func (s *Server) push(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, front bool, cmdName string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'LPUSH' command")
+		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
 		return
 	}
-
-	key := args[0]
-	values := args[1:]
+	key, values := args[0], args[1:]
 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	db.expireIfNeededUnsafe(key)
-	if db.wrongTypeUnsafe(key, TypeList) {
-		conn.WriteError(ErrMsgWrongType)
+	list := s.listForWrite(conn, db, key, true, nil)
+	if list == nil {
 		return
 	}
 
-	list, exists := db.listKeys[key]
-
-	// 计算内存变化
-	var totalDelta int64
-	for _, val := range values {
-		totalDelta += int64(len(val))
+	var delta int64
+	for _, v := range values {
+		delta += int64(len(v))
 	}
-
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
-		conn.WriteError("ERR memory limit exceeded")
+	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
 
-	newList := make([]string, 0, len(values)+len(list))
-	for i := len(values) - 1; i >= 0; i-- {
-		newList = append(newList, values[i])
+	if front {
+		list.PushFront(values...)
+	} else {
+		list.PushBack(values...)
 	}
-	newList = append(newList, list...)
-	db.listKeys[key] = newList
-	if !exists {
-		db.setKeyTypeUnsafe(key, TypeList)
-	}
-	tenant.usedBytes += totalDelta
+	db.attachList(key, list)
+	tenant.usedBytes += delta
+	conn.WriteInt(list.Len())
+}
 
-	conn.WriteInt(len(newList))
+// cmdLPush 处理 LPUSH 命令
+func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	s.push(conn, tenant, db, args, true, "LPUSH")
 }
 
 // cmdRPush 处理 RPUSH 命令
 func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'RPUSH' command")
+	s.push(conn, tenant, db, args, false, "RPUSH")
+}
+
+// pop 是 LPOP / RPOP 的共同实现，支持可选的 count 参数（Redis 6.2）。
+func (s *Server) pop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, front bool, cmdName string) {
+	if len(args) < 1 || len(args) > 2 {
+		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
 		return
 	}
-
 	key := args[0]
-	values := args[1:]
+
+	count, hasCount := 1, false
+	if len(args) == 2 {
+		n, err := strconv.Atoi(args[1])
+		if err != nil {
+			conn.WriteError(errMsgNotInteger)
+			return
+		}
+		if n < 0 {
+			conn.WriteError("ERR value is out of range, must be positive")
+			return
+		}
+		count, hasCount = n, true
+	}
 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	db.expireIfNeededUnsafe(key)
-	if db.wrongTypeUnsafe(key, TypeList) {
-		conn.WriteError(ErrMsgWrongType)
+	// key 不存在时，带不带 count 都回 nil（Redis 6.2 语义）
+	list := s.listForWrite(conn, db, key, false, func() { conn.WriteNull() })
+	if list == nil {
 		return
 	}
 
-	list, exists := db.listKeys[key]
-
-	// 计算内存变化
-	var totalDelta int64
-	for _, val := range values {
-		totalDelta += int64(len(val))
+	popped := make([]string, 0, count)
+	var freed int64
+	for i := 0; i < count; i++ {
+		var v string
+		var ok bool
+		if front {
+			v, ok = list.PopFront()
+		} else {
+			v, ok = list.PopBack()
+		}
+		if !ok {
+			break
+		}
+		popped = append(popped, v)
+		freed += int64(len(v))
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
-		conn.WriteError("ERR memory limit exceeded")
+	s.releaseList(tenant, db, key, list, freed)
+
+	if !hasCount {
+		if len(popped) == 0 {
+			conn.WriteNull()
+			return
+		}
+		conn.WriteBulkString(popped[0])
 		return
 	}
-
-	// 从尾部插入
-	list = append(list, values...)
-	db.listKeys[key] = list
-	if !exists {
-		db.setKeyTypeUnsafe(key, TypeList)
+	conn.WriteArray(len(popped))
+	for _, v := range popped {
+		conn.WriteBulkString(v)
 	}
-	tenant.usedBytes += totalDelta
+}
 
-	conn.WriteInt(len(list))
+// releaseList 归还内存计量并在列表清空时删除 key。
+func (s *Server) releaseList(tenant *TenantStore, db *RedisDB, key string, list *List, freed int64) {
+	tenant.usedBytes -= freed
+	if tenant.usedBytes < 0 {
+		tenant.usedBytes = 0
+	}
+	db.releaseListIfEmpty(key, list)
 }
 
 // cmdLPop 处理 LPOP 命令
 func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'LPOP' command")
-		return
-	}
-
-	key := args[0]
-
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
-
-	db.expireIfNeededUnsafe(key)
-
-	if db.wrongTypeUnsafe(key, TypeList) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-
-	list, ok := db.listKeys[key]
-	if !ok || len(list) == 0 {
-		conn.WriteNull()
-		return
-	}
-
-	val := list[0]
-	list = list[1:]
-	db.listKeys[key] = list
-
-	if len(list) == 0 {
-		delete(db.listKeys, key)
-		db.dropEmptyCollectionUnsafe(key)
-	}
-
-	tenant.usedBytes -= int64(len(val))
-	if tenant.usedBytes < 0 {
-		tenant.usedBytes = 0
-	}
-
-	conn.WriteBulkString(val)
+	s.pop(conn, tenant, db, args, true, "LPOP")
 }
 
 // cmdRPop 处理 RPOP 命令
 func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'RPOP' command")
-		return
-	}
-
-	key := args[0]
-
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
-
-	db.expireIfNeededUnsafe(key)
-
-	if db.wrongTypeUnsafe(key, TypeList) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-
-	list, ok := db.listKeys[key]
-	if !ok || len(list) == 0 {
-		conn.WriteNull()
-		return
-	}
-
-	val := list[len(list)-1]
-	list = list[:len(list)-1]
-	db.listKeys[key] = list
-
-	if len(list) == 0 {
-		delete(db.listKeys, key)
-		db.dropEmptyCollectionUnsafe(key)
-	}
-
-	tenant.usedBytes -= int64(len(val))
-	if tenant.usedBytes < 0 {
-		tenant.usedBytes = 0
-	}
-
-	conn.WriteBulkString(val)
+	s.pop(conn, tenant, db, args, false, "RPOP")
 }
 
 // cmdLRange 处理 LRANGE 命令
@@ -186,69 +196,28 @@ func (s *Server) cmdLRange(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError("ERR wrong number of arguments for 'LRANGE' command")
 		return
 	}
-
-	key := args[0]
 	start, err := strconv.Atoi(args[1])
 	if err != nil {
-		conn.WriteError("ERR value is not an integer or out of range")
+		conn.WriteError(errMsgNotInteger)
 		return
 	}
-
 	stop, err := strconv.Atoi(args[2])
 	if err != nil {
-		conn.WriteError("ERR value is not an integer or out of range")
+		conn.WriteError(errMsgNotInteger)
 		return
 	}
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
-	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
-	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
-		conn.WriteArray(0)
+	list := s.listForRead(conn, db, args[0], func() { conn.WriteArray(0) })
+	if list == nil {
 		return
 	}
-
-	if db.wrongTypeUnsafe(key, TypeList) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-
-	list, ok := db.listKeys[key]
-	if !ok {
-		conn.WriteArray(0)
-		return
-	}
-
-	// 处理负数索引
-	length := len(list)
-	if start < 0 {
-		start = length + start
-	}
-	if stop < 0 {
-		stop = length + stop
-	}
-
-	if start < 0 {
-		start = 0
-	}
-	if start >= length {
-		conn.WriteArray(0)
-		return
-	}
-	if stop >= length {
-		stop = length - 1
-	}
-	if start > stop {
-		conn.WriteArray(0)
-		return
-	}
-
-	result := list[start : stop+1]
-	conn.WriteArray(len(result))
-	for _, val := range result {
-		conn.WriteBulkString(val)
+	values := list.Range(start, stop)
+	conn.WriteArray(len(values))
+	for _, v := range values {
+		conn.WriteBulkString(v)
 	}
 }
 
@@ -258,29 +227,350 @@ func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError("ERR wrong number of arguments for 'LLEN' command")
 		return
 	}
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
 
-	key := args[0]
+	list := s.listForRead(conn, db, args[0], func() { conn.WriteInt(0) })
+	if list == nil {
+		return
+	}
+	conn.WriteInt(list.Len())
+}
+
+// cmdLIndex 处理 LINDEX 命令
+func (s *Server) cmdLIndex(conn redcon.Conn, db *RedisDB, args []string) {
+	if len(args) != 2 {
+		conn.WriteError("ERR wrong number of arguments for 'LINDEX' command")
+		return
+	}
+	idx, err := strconv.Atoi(args[1])
+	if err != nil {
+		conn.WriteError(errMsgNotInteger)
+		return
+	}
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
-	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
-	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
-		conn.WriteInt(0)
+	list := s.listForRead(conn, db, args[0], func() { conn.WriteNull() })
+	if list == nil {
+		return
+	}
+	v, ok := list.At(idx)
+	if !ok {
+		conn.WriteNull()
+		return
+	}
+	conn.WriteBulkString(v)
+}
+
+// cmdLSet 处理 LSET 命令
+func (s *Server) cmdLSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 3 {
+		conn.WriteError("ERR wrong number of arguments for 'LSET' command")
+		return
+	}
+	idx, err := strconv.Atoi(args[1])
+	if err != nil {
+		conn.WriteError(errMsgNotInteger)
+		return
+	}
+	value := args[2]
+
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+
+	list := s.listForWrite(conn, db, args[0], false,
+		func() { conn.WriteError("ERR no such key") })
+	if list == nil {
 		return
 	}
 
-	if db.wrongTypeUnsafe(key, TypeList) {
+	old, ok := list.At(idx)
+	if !ok {
+		conn.WriteError("ERR index out of range")
+		return
+	}
+	delta := int64(len(value)) - int64(len(old))
+	if delta > 0 && tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+		conn.WriteError(errMsgMemoryLimit)
+		return
+	}
+	list.Set(idx, value)
+	tenant.usedBytes += delta
+	conn.WriteString("OK")
+}
+
+// cmdLTrim 处理 LTRIM 命令
+func (s *Server) cmdLTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 3 {
+		conn.WriteError("ERR wrong number of arguments for 'LTRIM' command")
+		return
+	}
+	start, err := strconv.Atoi(args[1])
+	if err != nil {
+		conn.WriteError(errMsgNotInteger)
+		return
+	}
+	stop, err := strconv.Atoi(args[2])
+	if err != nil {
+		conn.WriteError(errMsgNotInteger)
+		return
+	}
+	key := args[0]
+
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+
+	list := s.listForWrite(conn, db, key, false, func() { conn.WriteString("OK") })
+	if list == nil {
+		return
+	}
+
+	// 裁掉的元素可能在头部也可能在尾部，按前后总量差值计算
+	var freed int64
+	for _, v := range list.ToSlice() {
+		freed += int64(len(v))
+	}
+	list.Trim(start, stop)
+	for _, v := range list.ToSlice() {
+		freed -= int64(len(v))
+	}
+
+	s.releaseList(tenant, db, key, list, freed)
+	conn.WriteString("OK")
+}
+
+// cmdLRem 处理 LREM 命令
+func (s *Server) cmdLRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 3 {
+		conn.WriteError("ERR wrong number of arguments for 'LREM' command")
+		return
+	}
+	count, err := strconv.Atoi(args[1])
+	if err != nil {
+		conn.WriteError(errMsgNotInteger)
+		return
+	}
+	key, value := args[0], args[2]
+
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+
+	list := s.listForWrite(conn, db, key, false, func() { conn.WriteInt(0) })
+	if list == nil {
+		return
+	}
+
+	removed := list.Remove(count, value)
+	s.releaseList(tenant, db, key, list, int64(removed)*int64(len(value)))
+	conn.WriteInt(removed)
+}
+
+// cmdLInsert 处理 LINSERT 命令
+func (s *Server) cmdLInsert(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 4 {
+		conn.WriteError("ERR wrong number of arguments for 'LINSERT' command")
+		return
+	}
+	var before bool
+	switch strings.ToUpper(args[1]) {
+	case "BEFORE":
+		before = true
+	case "AFTER":
+		before = false
+	default:
+		conn.WriteError(errMsgSyntax)
+		return
+	}
+	key, pivot, value := args[0], args[2], args[3]
+
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+
+	list := s.listForWrite(conn, db, key, false, func() { conn.WriteInt(0) })
+	if list == nil {
+		return
+	}
+
+	delta := int64(len(value))
+	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+		conn.WriteError(errMsgMemoryLimit)
+		return
+	}
+
+	n := list.Insert(before, pivot, value)
+	if n < 0 {
+		conn.WriteInt(-1) // pivot 不存在
+		return
+	}
+	tenant.usedBytes += delta
+	conn.WriteInt(n)
+}
+
+// cmdLPos 处理 LPOS 命令
+func (s *Server) cmdLPos(conn redcon.Conn, db *RedisDB, args []string) {
+	if len(args) < 2 {
+		conn.WriteError("ERR wrong number of arguments for 'LPOS' command")
+		return
+	}
+	key, value := args[0], args[1]
+
+	rank, count, maxlen := 1, 0, 0
+	hasCount := false
+	for i := 2; i < len(args); i++ {
+		if i+1 >= len(args) {
+			conn.WriteError(errMsgSyntax)
+			return
+		}
+		n, err := strconv.Atoi(args[i+1])
+		if err != nil {
+			conn.WriteError(errMsgNotInteger)
+			return
+		}
+		switch strings.ToUpper(args[i]) {
+		case "RANK":
+			if n == 0 {
+				conn.WriteError("ERR RANK can't be zero")
+				return
+			}
+			rank = n
+		case "COUNT":
+			if n < 0 {
+				conn.WriteError("ERR COUNT can't be negative")
+				return
+			}
+			count, hasCount = n, true
+		case "MAXLEN":
+			if n < 0 {
+				conn.WriteError("ERR MAXLEN can't be negative")
+				return
+			}
+			maxlen = n
+		default:
+			conn.WriteError(errMsgSyntax)
+			return
+		}
+		i++
+	}
+
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	empty := func() {
+		if hasCount {
+			conn.WriteArray(0)
+		} else {
+			conn.WriteNull()
+		}
+	}
+	list := s.listForRead(conn, db, key, empty)
+	if list == nil {
+		return
+	}
+
+	// 不带 COUNT 时只要第一个匹配
+	want := count
+	if !hasCount {
+		want = 1
+	}
+	positions := list.Positions(value, rank, want, maxlen)
+
+	if !hasCount {
+		if len(positions) == 0 {
+			conn.WriteNull()
+			return
+		}
+		conn.WriteInt(positions[0])
+		return
+	}
+	conn.WriteArray(len(positions))
+	for _, p := range positions {
+		conn.WriteInt(p)
+	}
+}
+
+// cmdRPopLPush 处理 RPOPLPUSH 命令
+func (s *Server) cmdRPopLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 2 {
+		conn.WriteError("ERR wrong number of arguments for 'RPOPLPUSH' command")
+		return
+	}
+	s.moveBetweenLists(conn, tenant, db, args[0], args[1], false, true)
+}
+
+// cmdLMove 处理 LMOVE 命令
+func (s *Server) cmdLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 4 {
+		conn.WriteError("ERR wrong number of arguments for 'LMOVE' command")
+		return
+	}
+	var fromFront, toFront bool
+	switch strings.ToUpper(args[2]) {
+	case "LEFT":
+		fromFront = true
+	case "RIGHT":
+		fromFront = false
+	default:
+		conn.WriteError(errMsgSyntax)
+		return
+	}
+	switch strings.ToUpper(args[3]) {
+	case "LEFT":
+		toFront = true
+	case "RIGHT":
+		toFront = false
+	default:
+		conn.WriteError(errMsgSyntax)
+		return
+	}
+	s.moveBetweenLists(conn, tenant, db, args[0], args[1], fromFront, toFront)
+}
+
+// moveBetweenLists 是 RPOPLPUSH / LMOVE 的共同实现。
+// 源与目的同为一个 key 时相当于列表内部的轮转，Redis 允许这种用法。
+func (s *Server) moveBetweenLists(conn redcon.Conn, tenant *TenantStore, db *RedisDB, srcKey, dstKey string, fromFront, toFront bool) {
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+
+	db.expireIfNeededUnsafe(srcKey)
+	db.expireIfNeededUnsafe(dstKey)
+	if db.wrongTypeUnsafe(srcKey, TypeList) || db.wrongTypeUnsafe(dstKey, TypeList) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
-	list, ok := db.listKeys[key]
-	if !ok {
-		conn.WriteInt(0)
+	src, ok := db.listKeys[srcKey]
+	if !ok || src.Len() == 0 {
+		conn.WriteNull()
 		return
 	}
 
-	conn.WriteInt(len(list))
+	var value string
+	if fromFront {
+		value, _ = src.PopFront()
+	} else {
+		value, _ = src.PopBack()
+	}
+
+	dst := src
+	if dstKey != srcKey {
+		if existing, found := db.listKeys[dstKey]; found {
+			dst = existing
+		} else {
+			dst = NewList()
+		}
+	}
+	if toFront {
+		dst.PushFront(value)
+	} else {
+		dst.PushBack(value)
+	}
+
+	if dstKey != srcKey {
+		db.attachList(dstKey, dst)
+		// 源列表可能因这次弹出而清空
+		db.releaseListIfEmpty(srcKey, src)
+	}
+	conn.WriteBulkString(value)
 }
