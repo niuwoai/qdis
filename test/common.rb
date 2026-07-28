@@ -87,6 +87,15 @@ class API
   end
 end
 
+# 从 config/config.go 读取当前版本号。
+# 测试里不要写死版本字符串——那样每次升版本都会多出一条无意义的失败。
+def expected_version
+  path = File.join(File.dirname(__FILE__), '..', 'config', 'config.go')
+  # 显式指定 UTF-8：源码里有中文注释，默认外部编码在部分 locale 下是 US-ASCII
+  source = File.read(path, encoding: 'UTF-8')
+  source[/var\s+Version\s*=\s*"([^"]+)"/, 1] or raise "无法从 #{path} 解析版本号"
+end
+
 # 探测服务是否已经在运行（便于复用外部拉起的实例）
 def service_running?
   uri = URI("http://#{API_ADDR}:#{API_PORT}/api/v1/health")

@@ -79,7 +79,8 @@ class TestSuite
     r = @api.request('GET', '/api/v1/health')
     assert(r[:code] == 200, "健康检查返回 200")
     assert(r[:body] && r[:body]['status'] == 'ok', "状态为 ok")
-    assert(r[:headers]&.dig('x-qlite-version')&.first == '1.1.2-rc6', "健康检查响应包含版本头")
+    assert(r[:headers]&.dig('x-qlite-version')&.first == expected_version,
+           "健康检查响应包含版本头 (#{expected_version})")
   end
 
   def test_create_tenant
