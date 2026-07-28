@@ -7,9 +7,6 @@ import (
 	"time"
 )
 
-// SortedSet 有序集合结构
-type SortedSet map[string]float64
-
 // TenantStore 表示一个租户的 Redis 数据存储（含 16 个逻辑数据库 0-15）
 type TenantStore struct {
 	mu sync.RWMutex
@@ -92,11 +89,11 @@ func (ts *TenantStore) EstimateMemory(key string, value interface{}) int64 {
 		for k := range v {
 			size += int64(len(k))
 		}
-	case SortedSet:
-		for k := range v {
-			size += int64(len(k))
-		}
-		size += int64(len(v) * 8) // float64
+	case *SortedSet:
+		v.Each(func(member string, _ float64) bool {
+			size += int64(len(member)) + 8 // 成员名 + float64 分值
+			return true
+		})
 	}
 
 	return size

@@ -27,7 +27,7 @@ type RedisDB struct {
 	hashKeys      map[string]map[string]string
 	listKeys      map[string][]string
 	setKeys       map[string]map[string]struct{}
-	sortedsetKeys map[string]SortedSet
+	sortedsetKeys map[string]*SortedSet
 	streamKeys    map[string]*Stream
 	ttl           map[string]time.Time
 
@@ -47,7 +47,7 @@ func newRedisDB(tenant *TenantStore) *RedisDB {
 		hashKeys:      make(map[string]map[string]string),
 		listKeys:      make(map[string][]string),
 		setKeys:       make(map[string]map[string]struct{}),
-		sortedsetKeys: make(map[string]SortedSet),
+		sortedsetKeys: make(map[string]*SortedSet),
 		streamKeys:    make(map[string]*Stream),
 		ttl:           make(map[string]time.Time),
 		orderPos:      make(map[string]int),
@@ -205,7 +205,7 @@ func (db *RedisDB) GetStringKeys() map[string]string           { return db.strin
 func (db *RedisDB) GetHashKeys() map[string]map[string]string  { return db.hashKeys }
 func (db *RedisDB) GetListKeys() map[string][]string           { return db.listKeys }
 func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} { return db.setKeys }
-func (db *RedisDB) GetSortedsetKeys() map[string]SortedSet     { return db.sortedsetKeys }
+func (db *RedisDB) GetSortedsetKeys() map[string]*SortedSet    { return db.sortedsetKeys }
 func (db *RedisDB) GetStreamKeys() map[string]*Stream          { return db.streamKeys }
 func (db *RedisDB) GetTTL() map[string]time.Time               { return db.ttl }
 
@@ -219,6 +219,6 @@ func (db *RedisDB) SetStringKeys(m map[string]string)           { db.stringKeys 
 func (db *RedisDB) SetHashKeys(m map[string]map[string]string)  { db.hashKeys = m }
 func (db *RedisDB) SetListKeys(m map[string][]string)           { db.listKeys = m }
 func (db *RedisDB) SetSetKeys(m map[string]map[string]struct{}) { db.setKeys = m }
-func (db *RedisDB) SetSortedsetKeys(m map[string]SortedSet)     { db.sortedsetKeys = m }
+func (db *RedisDB) SetSortedsetKeys(m map[string]*SortedSet)    { db.sortedsetKeys = m }
 func (db *RedisDB) SetStreamKeys(m map[string]*Stream)          { db.streamKeys = m }
 func (db *RedisDB) SetTTL(m map[string]time.Time)               { db.ttl = m }

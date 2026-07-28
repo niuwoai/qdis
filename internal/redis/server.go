@@ -20,7 +20,7 @@ var writeCommands = map[string]struct{}{
 	"HSET":   {}, "HDEL": {}, "HINCRBY": {},
 	"LPUSH": {}, "RPUSH": {}, "LPOP": {}, "RPOP": {},
 	"SADD": {}, "SREM": {},
-	"ZADD": {}, "ZREM": {},
+	"ZADD": {}, "ZREM": {}, "ZINCRBY": {},
 	"XADD":    {},
 	"PUBLISH": {},
 }
@@ -445,10 +445,26 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdZAdd(conn, tenant, db, args)
 	case "ZRANGE":
 		s.cmdZRange(conn, db, args)
+	case "ZREVRANGE":
+		s.cmdZRevRange(conn, db, args)
+	case "ZRANGEBYSCORE":
+		s.cmdZRangeByScore(conn, db, args)
+	case "ZREVRANGEBYSCORE":
+		s.cmdZRevRangeByScore(conn, db, args)
 	case "ZREM":
 		s.cmdZRem(conn, tenant, db, args)
 	case "ZCARD":
 		s.cmdZCard(conn, db, args)
+	case "ZSCORE":
+		s.cmdZScore(conn, db, args)
+	case "ZCOUNT":
+		s.cmdZCount(conn, db, args)
+	case "ZRANK":
+		s.cmdZRank(conn, db, args)
+	case "ZREVRANK":
+		s.cmdZRevRank(conn, db, args)
+	case "ZINCRBY":
+		s.cmdZIncrBy(conn, tenant, db, args)
 
 	// Stream 命令
 	case "XADD":

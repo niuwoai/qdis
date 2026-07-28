@@ -148,3 +148,45 @@ func BenchmarkManyTenantsIdle(b *testing.B) {
 		execFull(s, tenant, db, conn, false, "GET", "k")
 	}
 }
+
+// BenchmarkZRangeTop1LargeSet 盯住有序集合的范围查询复杂度。
+//
+// 改造前 SortedSet 是一个 map，ZRANGE 每次都要全量排序：10 万成员取 top1
+// 需要 33 毫秒，而且全程占着租户读锁。换成 btree 索引后应为 O(log N)，
+// 10k 与 100k 的耗时应当接近；若这里重新出现随规模线性增长的趋势，
+// 说明范围查询又退化回了全量扫描。
+func benchZRangeTop1(b *testing.B, n int) {
+	s, tenant, db := benchServer(b)
+	conn := &benchDiscardConn{}
+
+	args := make([]string, 0, n*2+1)
+	args = append(args, "z")
+	for i := 0; i < n; i++ {
+		args = append(args, strconv.Itoa(i), "m"+strconv.Itoa(i))
+	}
+	s.routeCommand(conn, tenant, db, "ZADD", args)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.routeCommand(conn, tenant, db, "ZRANGE", []string{"z", "0", "0"})
+	}
+}
+
+func BenchmarkZRangeTop1_10k(b *testing.B)  { benchZRangeTop1(b, 10000) }
+func BenchmarkZRangeTop1_100k(b *testing.B) { benchZRangeTop1(b, 100000) }
+
+// BenchmarkZAddExisting 覆盖「改分值」这条路径：它要先从树里摘掉旧节点
+// 再插回新位置，是有序集合写入里最重的一种。
+func BenchmarkZAddExisting(b *testing.B) {
+	s, tenant, db := benchServer(b)
+	conn := &benchDiscardConn{}
+	for i := 0; i < 100000; i++ {
+		s.routeCommand(conn, tenant, db, "ZADD", []string{"z", strconv.Itoa(i), "m" + strconv.Itoa(i)})
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.routeCommand(conn, tenant, db, "ZADD",
+			[]string{"z", strconv.Itoa(i % 100000), "m" + strconv.Itoa(i%100000)})
+	}
+}
