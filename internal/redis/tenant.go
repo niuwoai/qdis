@@ -48,6 +48,13 @@ type TenantStore struct {
 	// blocking 维护 BLPOP 等阻塞命令的等待队列
 	blocking blockingRegistry
 
+	// pendingEvictions 是本次命令执行期间淘汰掉的 key（锁内收集）。
+	// 复制要求淘汰必须以显式 DEL 传播——LRU 抽样是随机的，主从各自淘汰
+	// 必然分叉。不能在淘汰现场直接追加 AOF：Rewrite 持文件锁后会取
+	// tenant 读锁做快照，反向加锁即死锁；因此这里只记录，
+	// 由 dispatch 在释放 tenant 锁之后、追加本命令之前统一落成 DEL。
+	pendingEvictions []evictedKey
+
 	// aofMu 串行化本租户「执行命令 + 追加 AOF」，保证落盘顺序与内存变更顺序
 	// 一致。按租户而非全局加锁：重放按 instanceID 分派，租户之间的相对顺序
 	// 不影响任何一个租户的最终状态。

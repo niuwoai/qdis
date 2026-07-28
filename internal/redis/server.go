@@ -245,6 +245,20 @@ func (s *Server) touchAccessed(tenant *TenantStore, db *RedisDB, command string,
 	}
 }
 
+// appendEvictions 把命令执行期间产生的淘汰以显式 DEL 落入 AOF/复制流。
+// 必须在 tenant 锁之外调用（AOF Rewrite 持文件锁后会取 tenant 读锁，
+// 反向持锁会死锁）；调用方需已持有 aofMu 以保证与本命令的先后顺序。
+func (s *Server) appendEvictions(tenant *TenantStore) {
+	if s.aof == nil {
+		return
+	}
+	for _, ev := range tenant.DrainEvictions() {
+		if err := s.aof.AppendRedis(tenant.InstanceID, ev.db, "DEL", []string{ev.key}); err != nil {
+			logAOFFailure(tenant.InstanceID, "DEL", err)
+		}
+	}
+}
+
 // logAOFFailure 统一记录 AOF 追加失败。
 func logAOFFailure(instanceID, command string, err error) {
 	logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", command)
@@ -423,6 +437,11 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 
 	// 写命令需检查 TPS
 	isWrite := hasSpec && spec.write
+	if isWrite && ReplicaMode.Load() {
+		// 从节点只读；复制流的应用走 routeCommand，不经过这里
+		conn.WriteError("READONLY You can't write against a read only replica.")
+		return
+	}
 	if isWrite {
 		if err := tenant.CheckTPS(); err != nil {
 			conn.WriteError("ERR tps limit exceeded")
@@ -449,6 +468,9 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		s.routeCommand(tracked, tenant, db, command, args)
 		if !tracked.hadError {
 			s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
+			// 先落本命令触发的淘汰 DEL，再落命令本身：从节点按序应用后
+			// 恰好有空间容纳本次写入，也不会替换掉主节点未淘汰的 key
+			s.appendEvictions(tenant)
 			aofCmd, aofArgs := normalizeForAOF(command, args)
 			if err := s.aof.AppendRedis(instanceID, dbIndex, aofCmd, aofArgs); err != nil {
 				logAOFFailure(instanceID, aofCmd, err)
@@ -658,6 +680,8 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdConfig(conn, tenant, args)
 	case "COMMAND":
 		s.cmdCommand(conn, args)
+	case "ROLE":
+		s.cmdRole(conn, args)
 
 	// 服务器命令
 	case "INFO":

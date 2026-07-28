@@ -12,6 +12,7 @@ import (
 	"qlite-redis/internal/logger"
 	"qlite-redis/internal/persistence"
 	"qlite-redis/internal/redis"
+	"qlite-redis/internal/repl"
 )
 
 func main() {
@@ -39,16 +40,22 @@ func main() {
 	})
 
 	manager := redis.NewTenantManager()
+	isReplica := cfg.ReplicaOf != ""
+	if isReplica {
+		redis.ReplicaMode.Store(true)
+	}
 
-	// 加载持久化数据
+	// 加载持久化数据（从节点启动即全量重同步，本地快照仅作 promote 后的基线）
 	rdb := persistence.NewRDB(cfg.PersistencePath, cfg.PersistenceInterval, manager)
-	if err := rdb.Load(); err != nil {
-		logger.Error("failed to load RDB", "error", err)
-		os.Exit(1)
+	if !isReplica {
+		if err := rdb.Load(); err != nil {
+			logger.Error("failed to load RDB", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	var aof *persistence.AOF
-	if cfg.AOFEnabled {
+	if cfg.AOFEnabled && !isReplica {
 		aof = persistence.NewAOF(cfg.AOFPath, cfg.AOFFsync, manager)
 		if err := aof.Replay(); err != nil {
 			logger.Error("failed to replay AOF", "error", err, "path", cfg.AOFPath)
@@ -86,11 +93,27 @@ func main() {
 		}
 	}()
 
+	// 从节点：启动复制循环并注入 promote 回调
+	var replica *repl.Replica
+	if isReplica {
+		replica = repl.Start(cfg.ReplicaOf, cfg.MasterToken, manager, rdb, cfg.PersistencePath)
+		apiSrv.SetPromote(func() error {
+			replica.Stop()
+			redis.ReplicaMode.Store(false)
+			// 固化当前状态为本地基线，promote 后按普通主节点持续快照
+			return rdb.Dump()
+		})
+		logger.Info("running as replica", "master", cfg.ReplicaOf)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
 	logger.Info("shutting down...")
+	if replica != nil {
+		replica.Stop()
+	}
 	redisSrv.Stop()
 	apiSrv.Stop()
 	rdb.Stop()      // 显式调用，不依赖 defer；确保快照在进程退出前保存

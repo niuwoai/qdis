@@ -283,6 +283,7 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 	}
 
 	if s.aof != nil && isPersistentWriteCommand(qc.name) {
+		s.appendEvictions(tenant)
 		aofCmd, aofArgs := normalizeForAOF(qc.name, qc.args)
 		if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, aofCmd, aofArgs); err != nil {
 			logAOFFailure(tenant.InstanceID, aofCmd, err)

@@ -22,6 +22,7 @@ type Server struct {
 	server          *http.Server
 	aof             *persistence.AOF
 	rdb             *persistence.RDB
+	promote         func() error // 从节点转主回调，仅从节点模式注入
 }
 
 // NewServer 创建 REST API 服务器
@@ -42,6 +43,11 @@ func (s *Server) SetAOF(aof *persistence.AOF) {
 }
 
 // SetRDB 设置 RDB 管理器，用于触发 AOF rewrite 时写入基线快照。
+// SetPromote 注入从节点转主的回调（仅从节点模式设置）。
+func (s *Server) SetPromote(fn func() error) {
+	s.promote = fn
+}
+
 func (s *Server) SetRDB(rdb *persistence.RDB) {
 	s.rdb = rdb
 }
@@ -77,6 +83,22 @@ func (s *Server) Start() error {
 		}
 		if path == "/api/v1/aof/rewrite" && r.Method == http.MethodPost {
 			handlers.RewriteAOF(w, r)
+			return
+		}
+		if path == "/api/v1/replication/bootstrap" && r.Method == http.MethodPost {
+			s.handleReplicationBootstrap(w, r)
+			return
+		}
+		if path == "/api/v1/replication/stream" && r.Method == http.MethodGet {
+			s.handleReplicationStream(w, r)
+			return
+		}
+		if path == "/api/v1/replication/status" && r.Method == http.MethodGet {
+			s.handleReplicationStatus(w, r)
+			return
+		}
+		if path == "/api/v1/replication/promote" && r.Method == http.MethodPost {
+			s.handleReplicationPromote(w, r)
 			return
 		}
 		if strings.HasPrefix(path, "/api/v1/tenants/") {

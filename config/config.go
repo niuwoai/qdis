@@ -6,7 +6,7 @@ import (
 )
 
 // Version 当前版本号
-var Version = "1.8.0-rc5"
+var Version = "1.9.0-rc1"
 
 // Config 配置
 type Config struct {
@@ -22,6 +22,11 @@ type Config struct {
 	// GoMemoryLimitBytes 是交给 Go 运行时的软内存上限（GOMEMLIMIT）；
 	// 0 表示不设置，沿用 Go 的默认行为
 	GoMemoryLimitBytes int64
+
+	// ReplicaOf 非空即以从节点启动，值为主节点控制 API 基地址
+	// （如 http://10.0.0.1:16380）。从节点只读，经复制流跟随主节点。
+	ReplicaOf   string
+	MasterToken string // 访问主节点控制 API 的 token，缺省复用 CONTROL_TOKEN
 
 	// 安全阈值，均按来源 IP 统计；0 表示使用内置默认值
 	MaxConnPerIP       int
@@ -43,6 +48,9 @@ func Load() *Config {
 		AOFFsync:            getEnv("AOF_FSYNC", "everysec"),
 
 		GoMemoryLimitBytes: getEnvInt64("GO_MEMORY_LIMIT_BYTES", 0),
+
+		ReplicaOf:   getEnv("REPLICA_OF", ""),
+		MasterToken: getEnv("MASTER_TOKEN", getEnv("CONTROL_TOKEN", "")),
 
 		MaxConnPerIP:       getEnvInt("MAX_CONN_PER_IP", 0),
 		UnauthCmdPerSec:    getEnvInt("UNAUTH_CMD_PER_SEC", 0),

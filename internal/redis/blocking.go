@@ -414,6 +414,7 @@ func (s *Server) recordBlockingPop(tenant *TenantStore, dbIndex int, key string,
 	if s.aof == nil {
 		return
 	}
+	s.appendEvictions(tenant)
 	cmd := popCommandName(front)
 	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, cmd, []string{key}); err != nil {
 		logAOFFailure(tenant.InstanceID, cmd, err)
@@ -425,6 +426,7 @@ func (s *Server) recordBlockingMove(tenant *TenantStore, dbIndex int, srcKey, ds
 	if s.aof == nil {
 		return
 	}
+	s.appendEvictions(tenant)
 	args := []string{srcKey, dstKey, sideName(fromFront), sideName(toFront)}
 	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, "LMOVE", args); err != nil {
 		logAOFFailure(tenant.InstanceID, "LMOVE", err)

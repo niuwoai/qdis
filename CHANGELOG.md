@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.0-rc1] - 2026-07-29
+
+### Added
+**热从节点复制（容灾）**。qlite↔qlite 私有协议，支持一主多从、异步复制。
+
+设计上「AOF 文件即复制日志」：追加点是全部变更（数据命令、租户控制面、
+淘汰 DEL）的唯一收口，文件字节偏移即位点，Rewrite 递增世代号（epoch）。
+此前为 AOF 做的绝对时间改写（EX→PXAT、BLPOP→LPOP）让从节点在任意时刻
+重放都语义正确。**主节点开启复制必须 AOF_ENABLED=true。**
+
+- 主节点新增端点：`POST /api/v1/replication/bootstrap`（固化基线返回位点）、
+  `GET /api/v1/replication/stream?epoch&offset`（NDJSON 长连接追尾 AOF，
+  epoch 不符回 409 触发全量重同步）、`GET /api/v1/replication/status`、
+  `POST /api/v1/replication/promote`（从转主）。
+- 从节点：`REPLICA_OF=http://主控制API地址` + `MASTER_TOKEN` 启动。
+  流程：bootstrap → 拉 RDB 快照 → 持续应用增量；断线指数退避重连续传；
+  epoch 变更自动全量重同步；应用失败以重同步兜底。
+- **淘汰以显式 DEL 传播**：LRU 抽样是随机的，主从各自淘汰必然分叉。
+  主节点把每次淘汰记为 DEL 随流下发（先于触发它的写命令），从节点
+  禁用本地配额与淘汰裁决。过期不传播——绝对时间戳两边确定性一致。
+  淘汰 DEL 在 tenant 锁内收集、锁外落盘：Rewrite 持文件锁后会取
+  tenant 读锁做快照，反向加锁即死锁。
+- 从节点只读（写命令回 `READONLY ...`）；`ROLE`/`HELLO`/复制状态接口
+  如实上报角色；promote 停拉流、固化本地快照、恢复可写。
+
+### Fixed
+- 日志中间件的 responseWriter 包装缺 `Flush` 透传，导致任何流式端点
+  拿不到 `http.Flusher` 直接 500——复制流联调时抓出。
+
+### 验证（真实双进程端到端，16 项全过）
+快照传输（含 TTL）、增量流、只读拒写、**淘汰传播后主从 dbsize 与抽查值
+一致**、持续写入不间断、rewrite 触发全量重同步、promote 转主可写。
+
+### Known Limitations
+- 异步复制：主节点宕机瞬间未流出的写入会丢（RPO≈网络延迟+fsync 间隔）。
+- 全量重同步期间 bootstrap 会短暂阻塞主节点写入（Rewrite 临界区）。
+- 无自动故障转移：promote 是手动/外部编排动作。
+
 ## [1.8.0-rc5] - 2026-07-29
 
 第四轮定向优化：存储层合并为单表。此前一个 key 分散在 4~7 张 map 里

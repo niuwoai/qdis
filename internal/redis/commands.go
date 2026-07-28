@@ -163,6 +163,7 @@ var commandTable = map[string]commandSpec{
 	"CLIENT":  {minArgs: 1, maxArgs: -1},
 	"CONFIG":  {minArgs: 1, maxArgs: -1},
 	"COMMAND": {minArgs: 0, maxArgs: -1},
+	"ROLE":    {minArgs: 0, maxArgs: 0},
 
 	// 服务器
 	"INFO":   {minArgs: 0, maxArgs: 1},

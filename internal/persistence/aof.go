@@ -44,6 +44,14 @@ type AOF struct {
 	ticker   *time.Ticker
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	// epoch 是复制世代号：Rewrite 清空文件、令一切历史位点失效，因此每次
+	// Rewrite 递增。从节点带 (epoch, offset) 续传，epoch 不符即全量重同步。
+	// written 是文件已写入字节数，即复制位点。notify 在每次追加后关闭重建，
+	// 供复制流 tail 等待新数据。三者由 writeMu 保护。
+	epoch   int64
+	written int64
+	notify  chan struct{}
 }
 
 type AOFEntry struct {
@@ -67,7 +75,7 @@ func NewAOF(path, fsync string, manager *redis.TenantManager) *AOF {
 	if fsync != AOFSyncAlways && fsync != AOFSyncEverySec && fsync != AOFSyncNo {
 		fsync = AOFSyncEverySec
 	}
-	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{})}
+	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{}), notify: make(chan struct{})}
 }
 
 func (a *AOF) Open() error {
@@ -84,6 +92,9 @@ func (a *AOF) Open() error {
 		return err
 	}
 	a.file = f
+	if st, err := f.Stat(); err == nil {
+		a.written = st.Size()
+	}
 	if a.fsync == AOFSyncEverySec {
 		a.ticker = time.NewTicker(time.Second)
 		go a.syncLoop(a.ticker)
@@ -230,6 +241,10 @@ func (a *AOF) appendEntry(entry AOFEntry) error {
 	if _, err := a.file.Write(data); err != nil {
 		return err
 	}
+	a.written += int64(len(data))
+	// 唤醒所有等待新数据的复制流
+	close(a.notify)
+	a.notify = make(chan struct{})
 	if a.fsync == AOFSyncAlways {
 		return a.file.Sync()
 	}
@@ -262,7 +277,46 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	if _, err := a.file.Seek(0, 0); err != nil {
 		return err
 	}
+	a.epoch++
+	a.written = 0
+	close(a.notify)
+	a.notify = make(chan struct{})
 	return a.syncLocked()
+}
+
+// Position 返回当前复制世代号与位点（文件字节偏移）。
+func (a *AOF) Position() (epoch, offset int64) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return a.epoch, a.written
+}
+
+// WaitForData 阻塞到位点推进越过 offset、世代变更或 done 关闭。
+// 返回当前 (epoch, written)。
+func (a *AOF) WaitForData(epoch, offset int64, done <-chan struct{}) (int64, int64) {
+	for {
+		a.writeMu.Lock()
+		e, w, ch := a.epoch, a.written, a.notify
+		a.writeMu.Unlock()
+		if e != epoch || w > offset {
+			return e, w
+		}
+		select {
+		case <-ch:
+		case <-done:
+			return e, w
+		case <-a.stopCh:
+			return e, w
+		}
+	}
+}
+
+// Path 返回 AOF 文件路径（复制流直接读文件）。
+func (a *AOF) Path() string { return a.path }
+
+// ApplyEntry 应用一条复制/重放条目（从节点拉流用，与本地重放同一套语义）。
+func ApplyEntry(manager *redis.TenantManager, entry AOFEntry) error {
+	return applyEntry(manager, entry)
 }
 
 func (a *AOF) Replay() error {
@@ -297,15 +351,19 @@ func (a *AOF) Replay() error {
 }
 
 func (a *AOF) replayEntry(entry AOFEntry) error {
+	return applyEntry(a.manager, entry)
+}
+
+func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 	switch entry.Type {
 	case "tenant_create":
-		err := a.manager.CreateTenant(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit)
+		err := manager.CreateTenant(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit)
 		if err == redis.ErrTenantExists {
 			return nil
 		}
 		return err
 	case "tenant_update":
-		tenant, err := a.manager.GetTenant(entry.InstanceID)
+		tenant, err := manager.GetTenant(entry.InstanceID)
 		if err != nil {
 			return err
 		}
@@ -323,13 +381,13 @@ func (a *AOF) replayEntry(entry AOFEntry) error {
 		}
 		return nil
 	case "tenant_delete":
-		err := a.manager.DeleteTenant(entry.InstanceID)
+		err := manager.DeleteTenant(entry.InstanceID)
 		if err == redis.ErrTenantNotFound {
 			return nil
 		}
 		return err
 	case "redis":
-		return redis.ReplayCommand(a.manager, entry.InstanceID, entry.DB, entry.Command, entry.Args)
+		return redis.ReplayCommand(manager, entry.InstanceID, entry.DB, entry.Command, entry.Args)
 	default:
 		return fmt.Errorf("unknown aof entry type %q", entry.Type)
 	}

@@ -60,8 +60,29 @@ func (s *Server) cmdHello(conn redcon.Conn, args []string) {
 	conn.WriteBulkString("mode")
 	conn.WriteBulkString("standalone")
 	conn.WriteBulkString("role")
-	conn.WriteBulkString("master")
+	if ReplicaMode.Load() {
+		conn.WriteBulkString("replica")
+	} else {
+		conn.WriteBulkString("master")
+	}
 	conn.WriteBulkString("modules")
+	conn.WriteArray(0)
+}
+
+// cmdRole 处理 ROLE 命令。
+func (s *Server) cmdRole(conn redcon.Conn, args []string) {
+	if ReplicaMode.Load() {
+		conn.WriteArray(5)
+		conn.WriteBulkString("slave")
+		conn.WriteBulkString("") // 主节点地址由控制面配置，协议层不感知
+		conn.WriteInt(0)
+		conn.WriteBulkString("connected")
+		conn.WriteInt(0)
+		return
+	}
+	conn.WriteArray(3)
+	conn.WriteBulkString("master")
+	conn.WriteInt(0)
 	conn.WriteArray(0)
 }
 
