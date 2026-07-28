@@ -30,6 +30,7 @@ class FeatureSuite
     check_watch
     check_list_commands
     check_zset_commands
+    check_eviction
   ensure
     @api.request('DELETE', "/api/v1/tenants/#{INSTANCE_ID}")
   end
@@ -207,6 +208,66 @@ class FeatureSuite
     expect(g, '大量进出后内容正确', 'item-4990', r.lindex('Q', 0))
   ensure
     r&.close
+  end
+
+  # ---- 内存淘汰 ---------------------------------------------------------
+
+  def check_eviction
+    g = '淘汰策略'
+    id = "#{INSTANCE_ID}_evict"
+    @api.request('DELETE', "/api/v1/tenants/#{id}")
+
+    # 非法策略名必须被拒绝，而不是静默当成 noeviction
+    bad = @api.request('POST', '/api/v1/tenants', body: {
+                         instance_id: id, password: PASSWORD,
+                         memory_limit_bytes: 200_000, qps_limit: 100_000,
+                         tps_limit: 100_000, maxmemory_policy: 'allkeys-lfu'
+                       })
+    expect(g, '未实现的策略被拒绝', 400, bad[:code])
+
+    resp = @api.request('POST', '/api/v1/tenants', body: {
+                          instance_id: id, password: PASSWORD,
+                          memory_limit_bytes: 200_000, qps_limit: 1_000_000,
+                          tps_limit: 1_000_000, maxmemory_policy: 'allkeys-lru'
+                        })
+    expect(g, '创建时可指定策略', 'allkeys-lru', resp[:body] && resp[:body]['maxmemory_policy'])
+
+    r = Redis.new(host: REDIS_ADDR, port: REDIS_PORT, timeout: 5, username: id, password: PASSWORD)
+    value = 'x' * 200
+    errors = []
+    2000.times do |i|
+      r.set("k#{i}", value)
+    rescue Redis::CommandError => e
+      errors << e.message
+    end
+    record(g, '淘汰策略下写入不再因内存报错', errors.empty?, '无报错',
+           "#{errors.size} 次报错", errors.first)
+
+    stats = @api.request('GET', "/api/v1/tenants/#{id}/stats")[:body]
+    record(g, '统计暴露 evicted_keys', (stats['evicted_keys'] || 0) > 0,
+           '> 0', stats['evicted_keys'])
+    record(g, '实际占用未超过上限',
+           stats['used_bytes'] <= stats['memory_limit_bytes'],
+           "<= #{stats['memory_limit_bytes']}", stats['used_bytes'])
+    record(g, '仍保留了部分数据', stats['key_count'].positive?, '> 0', stats['key_count'])
+
+    # 改回 noeviction 之后应恢复「写满报错」
+    @api.request('PATCH', "/api/v1/tenants/#{id}", body: { maxmemory_policy: 'noeviction' })
+    got = @api.request('GET', "/api/v1/tenants/#{id}")[:body]
+    expect(g, 'PATCH 可切换策略', 'noeviction', got['maxmemory_policy'])
+
+    noeviction_error = nil
+    3000.times do |i|
+      r.set("n#{i}", value)
+    rescue Redis::CommandError => e
+      noeviction_error = e.message
+      break
+    end
+    record(g, '切回 noeviction 后写满报错', !noeviction_error.nil?,
+           '报错', noeviction_error || '无报错')
+
+    r.close
+    @api.request('DELETE', "/api/v1/tenants/#{id}")
   end
 
   # ---- 有序集合 ---------------------------------------------------------

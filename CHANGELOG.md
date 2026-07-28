@@ -2,6 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0-rc1] - 2026-07-28
+
+### Added
+- **内存淘汰策略** `maxmemory_policy`，取值与 Redis 的 maxmemory-policy 一致：
+  `noeviction`（默认）、`allkeys-lru`、`volatile-lru`、`allkeys-random`、
+  `volatile-random`、`volatile-ttl`。可在创建租户时指定，也可通过
+  `PATCH /api/v1/tenants/:id` 修改，随 RDB 快照持久化。
+  **默认保持 `noeviction`，行为与本版之前完全一致。**
+- 租户统计新增 `maxmemory_policy` 与 `evicted_keys`。后者持续增长即说明配额
+  偏紧，是判断「该扩容还是该改策略」的直接依据。
+
+### Fixed
+- **阻塞命令存在丢唤醒**。上一版的注释声称「判空与注册在同一个临界区内」，
+  实际 `attempt()` 在返回前就释放了 tenant 锁，注册是第二次加锁完成的。
+  恰好落在这段缝隙里的 `RPUSH` 看不到等待者，客户端会一直等到超时——
+  数据已经到了却收不到。缝隙极窄，前几轮测试都没撞上；加入淘汰策略后
+  `-race` 下的时序变化把它暴露出来。现由 `attempt` 在同一次持锁内完成登记。
+
+### Changed
+- 各写命令的内存限额判断统一收敛为 `hasRoomUnsafe(delta)`。此前一度把淘汰
+  钩子挂在 dispatch 上，测试立刻暴露两个问题：事务与阻塞命令直接走
+  `routeCommand`，会整片绕过淘汰；且只把内存降到上限以内并不够——硬前置检查
+  要求腾出的是「够放下本次写入」的空间。现在 11 处判断走同一入口，
+  事务、阻塞命令、AOF 重放自动覆盖。
+
+### Known Limitations
+- 淘汰采用抽样近似（样本数 5），不保证淘汰绝对最冷的 key。精确 LRU 需要在
+  每次访问时移动链表节点，代价会压在读路径上；Redis 同样选择抽样。
+- LRU 访问时间的时钟精度为 0.1 秒。
+- 未实现 `allkeys-lfu` / `volatile-lfu`，传入会返回 400 而不是静默降级。
+- **内存计量仍按逻辑字节数统计，实际 RSS 约为其 3.6 倍。** 也就是说
+  `memory_limit_bytes` 目前不等于宿主机上的真实占用，按它规划容量会在
+  预期的四分之一处 OOM。这一项将单独修正。
+
 ## [1.5.0-rc1] - 2026-07-28
 
 补上阻塞命令，队列场景的最后一块拼图。

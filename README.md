@@ -65,7 +65,8 @@ curl -X POST http://127.0.0.1:16380/api/v1/tenants \
     "password": "mypassword",
     "memory_limit_bytes": 67108864,
     "qps_limit": 500,
-    "tps_limit": 100
+    "tps_limit": 100,
+    "maxmemory_policy": "allkeys-lru"
   }'
 ```
 
@@ -120,15 +121,17 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
 - 位图、HyperLogLog、GEO
 - 主从复制、Sentinel、Cluster
-- 内存淘汰策略（`maxmemory-policy`）：内存达限时写入直接报错，不做淘汰
+- 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
 
-内存计量按逻辑字节数统计，实际 RSS 约为其 3.6 倍；内存达限时写入报错，
-不做淘汰。按 `memory_limit_bytes` 规划容量时需要考虑这个放大系数。
+**内存计量按逻辑字节数统计，实际 RSS 约为其 3.6 倍**——`memory_limit_bytes`
+目前不等于宿主机上的真实占用，按它规划容量会在预期的四分之一处 OOM。
+这一项将单独修正。
 
 ## REST API
 
 ### POST /api/v1/tenants
-创建租户
+创建租户。可选 `maxmemory_policy`，取值 `noeviction`（默认）、`allkeys-lru`、
+`volatile-lru`、`allkeys-random`、`volatile-random`、`volatile-ttl`。
 
 ### DELETE /api/v1/tenants/:instance_id
 删除租户
@@ -170,6 +173,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.5.0-rc1
+当前版本：1.6.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)
