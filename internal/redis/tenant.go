@@ -35,6 +35,9 @@ type TenantStore struct {
 	// watch 维护 WATCH 的反向索引
 	watch watchRegistry
 
+	// blocking 维护 BLPOP 等阻塞命令的等待队列
+	blocking blockingRegistry
+
 	// aofMu 串行化本租户「执行命令 + 追加 AOF」，保证落盘顺序与内存变更顺序
 	// 一致。按租户而非全局加锁：重放按 instanceID 分派，租户之间的相对顺序
 	// 不影响任何一个租户的最终状态。
@@ -52,7 +55,7 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 	ts.qpsLimit.Store(int64(qpsLimit))
 	ts.tpsLimit.Store(int64(tpsLimit))
 	for i := 0; i < NumDBs; i++ {
-		ts.dbs[i] = newRedisDB(ts)
+		ts.dbs[i] = newRedisDB(ts, i)
 	}
 	return ts
 }
@@ -188,7 +191,7 @@ func (ts *TenantStore) Flush() {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	for i := 0; i < NumDBs; i++ {
-		ts.dbs[i] = newRedisDB(ts)
+		ts.dbs[i] = newRedisDB(ts, i)
 	}
 	ts.usedBytes = 0
 }

@@ -73,15 +73,20 @@ type Server struct {
 	// 必须由这里在停机时逐个关闭。
 	subsMu sync.Mutex
 	subs   map[*subscriber]struct{}
+
+	// shutdown 在停机时关闭，用于唤醒所有被阻塞的客户端
+	shutdown chan struct{}
+	stopOnce sync.Once
 }
 
 // NewServer 创建新的 Redis 服务器
 func NewServer(addr string, manager *TenantManager) *Server {
 	return &Server{
-		addr:    addr,
-		manager: manager,
-		pubSub:  NewPubSubManager(),
-		subs:    make(map[*subscriber]struct{}),
+		addr:     addr,
+		manager:  manager,
+		pubSub:   NewPubSubManager(),
+		subs:     make(map[*subscriber]struct{}),
+		shutdown: make(chan struct{}),
 	}
 }
 
@@ -188,6 +193,9 @@ func (s *Server) Start() error {
 
 // Stop 停止服务器
 func (s *Server) Stop() error {
+	// 先唤醒阻塞中的客户端，否则它们会一直等到各自的超时
+	s.stopOnce.Do(func() { close(s.shutdown) })
+
 	s.subsMu.Lock()
 	for sub := range s.subs {
 		sub.shutdown()
@@ -326,6 +334,22 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 			return
 		}
 		s.queueCommand(conn, tx, command, args)
+		return
+	}
+
+	// 阻塞命令自行管理锁：等待期间必须把事务屏障读锁放掉，
+	// 否则一个 BLPOP 就能把该租户的所有 EXEC 卡到超时。
+	// 它们的 AOF 记录也由自己改写成非阻塞形式后追加。
+	if isBlockingCommand(command) {
+		if err := tenant.CheckQPS(); err != nil {
+			conn.WriteError("ERR rate limit exceeded")
+			return
+		}
+		if err := tenant.CheckTPS(); err != nil {
+			conn.WriteError("ERR tps limit exceeded")
+			return
+		}
+		s.routeCommand(conn, tenant, tenant.GetDB(getSelectedDB(conn)), command, args)
 		return
 	}
 
@@ -475,6 +499,14 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdRPopLPush(conn, tenant, db, args)
 	case "LMOVE":
 		s.cmdLMove(conn, tenant, db, args)
+	case "BLPOP":
+		s.cmdBLPop(conn, tenant, db, args)
+	case "BRPOP":
+		s.cmdBRPop(conn, tenant, db, args)
+	case "BLMOVE":
+		s.cmdBLMove(conn, tenant, db, args)
+	case "BRPOPLPUSH":
+		s.cmdBRPopLPush(conn, tenant, db, args)
 
 	// 集合命令
 	case "SADD":

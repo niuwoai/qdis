@@ -94,6 +94,8 @@ func (s *Server) push(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args [
 	}
 	db.attachList(key, list)
 	tenant.usedBytes += delta
+	// 仍在写锁内唤醒：对等待者而言「元素入列」与「被唤醒」是原子的
+	db.signalListReady(key, len(values))
 	conn.WriteInt(list.Len())
 }
 
@@ -499,28 +501,30 @@ func (s *Server) cmdRPopLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 	s.moveBetweenLists(conn, tenant, db, args[0], args[1], false, true)
 }
 
+// parseListSide 解析 LEFT / RIGHT 方向参数，返回「是否为头部」。
+func parseListSide(arg string) (bool, bool) {
+	switch strings.ToUpper(arg) {
+	case "LEFT":
+		return true, true
+	case "RIGHT":
+		return false, true
+	}
+	return false, false
+}
+
 // cmdLMove 处理 LMOVE 命令
 func (s *Server) cmdLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 4 {
 		conn.WriteError("ERR wrong number of arguments for 'LMOVE' command")
 		return
 	}
-	var fromFront, toFront bool
-	switch strings.ToUpper(args[2]) {
-	case "LEFT":
-		fromFront = true
-	case "RIGHT":
-		fromFront = false
-	default:
+	fromFront, ok := parseListSide(args[2])
+	if !ok {
 		conn.WriteError(errMsgSyntax)
 		return
 	}
-	switch strings.ToUpper(args[3]) {
-	case "LEFT":
-		toFront = true
-	case "RIGHT":
-		toFront = false
-	default:
+	toFront, ok := parseListSide(args[3])
+	if !ok {
 		conn.WriteError(errMsgSyntax)
 		return
 	}
@@ -572,5 +576,6 @@ func (s *Server) moveBetweenLists(conn redcon.Conn, tenant *TenantStore, db *Red
 		// 源列表可能因这次弹出而清空
 		db.releaseListIfEmpty(srcKey, src)
 	}
+	db.signalListReady(dstKey, 1)
 	conn.WriteBulkString(value)
 }

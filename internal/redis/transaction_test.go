@@ -30,6 +30,11 @@ func (c *txConn) WriteInt64(n int64)          { c.items = append(c.items, strcon
 func (c *txConn) WriteNull()                  { c.nulls++; c.items = append(c.items, "(nil)") }
 func (c *txConn) WriteArray(n int)            { c.items = append(c.items, fmt.Sprintf("*%d", n)) }
 
+// WriteRaw 用于空数组（*-1）这类需要精确控制字节的响应
+func (c *txConn) WriteRaw(b []byte) {
+	c.items = append(c.items, strings.TrimRight(string(b), "\r\n"))
+}
+
 func (c *txConn) last() string {
 	if len(c.items) == 0 {
 		return ""

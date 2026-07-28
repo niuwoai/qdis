@@ -36,6 +36,14 @@ func everyOtherKey(args []string) []string {
 	return keys
 }
 
+// allButLastKey 用于 BLPOP / BRPOP：末位是超时参数，其余都是 key。
+func allButLastKey(args []string) []string {
+	if len(args) < 2 {
+		return nil
+	}
+	return args[:len(args)-1]
+}
+
 // firstTwoKeys 用于 RPOPLPUSH / LMOVE 这类涉及源与目的两个 key 的命令。
 func firstTwoKeys(args []string) []string {
 	if len(args) < 2 {
@@ -108,6 +116,12 @@ var commandTable = map[string]commandSpec{
 	"RPOPLPUSH": {minArgs: 2, maxArgs: 2, write: true, keys: firstTwoKeys},
 	"LMOVE":     {minArgs: 4, maxArgs: 4, write: true, keys: firstTwoKeys},
 
+	// 阻塞命令：最后一个参数是超时秒数
+	"BLPOP":      {minArgs: 2, maxArgs: -1, write: true, keys: allButLastKey},
+	"BRPOP":      {minArgs: 2, maxArgs: -1, write: true, keys: allButLastKey},
+	"BLMOVE":     {minArgs: 5, maxArgs: 5, write: true, keys: firstTwoKeys},
+	"BRPOPLPUSH": {minArgs: 3, maxArgs: 3, write: true, keys: firstTwoKeys},
+
 	// 集合
 	"SADD":      {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
 	"SREM":      {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
@@ -160,10 +174,13 @@ func isWriteCommand(cmd string) bool {
 	return ok && spec.write
 }
 
-// isPersistentWriteCommand 报告命令是否需要写入 AOF。
-// PUBLISH 会改变订阅者可见的状态但不落盘，因此排除在外。
+// isPersistentWriteCommand 报告命令是否走通用的 AOF 追加路径。
+//
+// 两类命令被排除：PUBLISH 会改变订阅者可见的状态但没有落盘的必要；
+// 阻塞命令必须改写成非阻塞形式再记录（原样记下 BLPOP 会让重放卡死），
+// 因此由它们自己负责追加。
 func isPersistentWriteCommand(cmd string) bool {
-	return isWriteCommand(cmd) && cmd != "PUBLISH"
+	return isWriteCommand(cmd) && cmd != "PUBLISH" && !isBlockingCommand(cmd)
 }
 
 // checkArity 校验参数个数，返回 false 表示个数不合法。

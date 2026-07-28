@@ -21,6 +21,7 @@ type Stream struct {
 // RedisDB 单个逻辑数据库（keyspace）
 type RedisDB struct {
 	tenant *TenantStore
+	index  int // 所属逻辑库编号 0-15
 
 	keys          map[string]string
 	stringKeys    map[string]string
@@ -39,9 +40,10 @@ type RedisDB struct {
 }
 
 // newRedisDB 创建新的逻辑数据库
-func newRedisDB(tenant *TenantStore) *RedisDB {
+func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 	return &RedisDB{
 		tenant:        tenant,
+		index:         index,
 		keys:          make(map[string]string),
 		stringKeys:    make(map[string]string),
 		hashKeys:      make(map[string]map[string]string),
