@@ -471,11 +471,22 @@ func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	members := make([]string, 0, len(set))
-	for m := range set {
-		members = append(members, m)
+	var picked []string
+	if !hasCount || count == 1 {
+		// 单个弹出走 O(1)：map 遍历起点随机，取首个即近似随机采样。
+		// 此前收集全量成员再选，大集合上单次 SPOP 退化为 O(n)，
+		// 实测吞吐只有真实 Redis 的一半。
+		for m := range set {
+			picked = []string{m}
+			break
+		}
+	} else {
+		members := make([]string, 0, len(set))
+		for m := range set {
+			members = append(members, m)
+		}
+		picked = pickRandom(members, count)
 	}
-	picked := pickRandom(members, count)
 	var freed int64
 	for _, m := range picked {
 		delete(set, m)
@@ -531,17 +542,17 @@ func (s *Server) cmdSRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if !db.keyExpiredNowUnsafe(args[0]) {
 		set, _ = db.setVal(args[0])
 	}
+	if !hasCount {
+		for m := range set {
+			conn.WriteBulkString(m)
+			return
+		}
+		conn.WriteNull()
+		return
+	}
 	members := make([]string, 0, len(set))
 	for m := range set {
 		members = append(members, m)
-	}
-	if !hasCount {
-		if len(members) == 0 {
-			conn.WriteNull()
-			return
-		}
-		conn.WriteBulkString(members[rand.Intn(len(members))])
-		return
 	}
 	picked := pickRandom(members, count)
 	conn.WriteArray(len(picked))

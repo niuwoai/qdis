@@ -52,6 +52,15 @@ type AOF struct {
 	epoch   int64
 	written int64
 	notify  chan struct{}
+
+	// 组提交缓冲：appendEntry 只把字节追加到 pending（无系统调用），
+	// 后台 flusher 微批落盘后才推进 written 并唤醒复制流。
+	// fsync=always 不走缓冲（每条直写+Sync，保持其持久化契约）。
+	pending []byte
+	flushCh chan struct{} // 容量 1 的落盘提示
+	// flushErr 是粘性的落盘错误：一旦置位，后续追加直接报错，
+	// 让写命令显式失败而不是无声丢数据。
+	flushErr error
 }
 
 type AOFEntry struct {
@@ -75,7 +84,7 @@ func NewAOF(path, fsync string, manager *redis.TenantManager) *AOF {
 	if fsync != AOFSyncAlways && fsync != AOFSyncEverySec && fsync != AOFSyncNo {
 		fsync = AOFSyncEverySec
 	}
-	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{}), notify: make(chan struct{})}
+	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{}), notify: make(chan struct{}), flushCh: make(chan struct{}, 1)}
 }
 
 func (a *AOF) Open() error {
@@ -99,6 +108,61 @@ func (a *AOF) Open() error {
 		a.ticker = time.NewTicker(time.Second)
 		go a.syncLoop(a.ticker)
 	}
+	if a.fsync != AOFSyncAlways {
+		go a.flushLoop()
+	}
+	return nil
+}
+
+// flushLoop 微批落盘：收到提示后短暂等待攒批，再一次性写文件。
+// 单次系统调用摊销到整批命令上；写入低谷时阻塞在 select，无空转。
+func (a *AOF) flushLoop() {
+	for {
+		select {
+		case <-a.flushCh:
+		case <-a.stopCh:
+			_ = a.flush()
+			return
+		}
+		// 攒批窗口：吞吐高时一批数百条；带来的最大额外延迟远小于
+		// everysec 的持久化窗口，也小于复制的网络往返
+		time.Sleep(200 * time.Microsecond)
+		if err := a.flush(); err != nil {
+			logger.Error("aof flush failed", "error", err, "path", a.path)
+		}
+	}
+}
+
+// flush 把 pending 落盘并推进复制位点。
+func (a *AOF) flush() error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return a.flushLocked()
+}
+
+// flushLocked 需已持有 writeMu。
+func (a *AOF) flushLocked() error {
+	if a.file == nil || len(a.pending) == 0 {
+		return a.flushErr
+	}
+	n, err := a.file.Write(a.pending)
+	if n > 0 {
+		a.written += int64(n)
+	}
+	if err != nil {
+		// 部分写入：丢弃未写部分并置粘性错误——继续硬塞只会让
+		// 文件里出现半条 JSON，重放与复制都会坏
+		a.pending = a.pending[:0]
+		a.flushErr = err
+		return err
+	}
+	if cap(a.pending) > 1<<20 {
+		a.pending = nil // 突发大批之后不长期占着缓冲
+	} else {
+		a.pending = a.pending[:0]
+	}
+	close(a.notify)
+	a.notify = make(chan struct{})
 	return nil
 }
 
@@ -108,6 +172,8 @@ func (a *AOF) Close() error {
 		a.ticker.Stop()
 		a.ticker = nil
 	}
+	// 先把缓冲落盘再摘掉 file，否则停机会丢掉最后一批未 flush 的条目
+	_ = a.flushLocked()
 	file := a.file
 	a.file = nil
 	a.writeMu.Unlock()
@@ -139,6 +205,9 @@ func (a *AOF) syncLoop(ticker *time.Ticker) {
 func (a *AOF) Sync() error {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
+	if err := a.flushLocked(); err != nil {
+		return err
+	}
 	return a.syncLocked()
 }
 
@@ -234,19 +303,36 @@ func (a *AOF) appendEntry(entry AOFEntry) error {
 	data = append(data, '\n')
 
 	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
 	if a.file == nil {
+		a.writeMu.Unlock()
 		return errors.New("aof is not open")
 	}
-	if _, err := a.file.Write(data); err != nil {
+	if a.flushErr != nil {
+		err := a.flushErr
+		a.writeMu.Unlock()
 		return err
 	}
-	a.written += int64(len(data))
-	// 唤醒所有等待新数据的复制流
-	close(a.notify)
-	a.notify = make(chan struct{})
+
 	if a.fsync == AOFSyncAlways {
-		return a.file.Sync()
+		// always：每条直写并 fsync，保持「返回即持久」的契约
+		if _, err := a.file.Write(data); err != nil {
+			a.writeMu.Unlock()
+			return err
+		}
+		a.written += int64(len(data))
+		close(a.notify)
+		a.notify = make(chan struct{})
+		err := a.file.Sync()
+		a.writeMu.Unlock()
+		return err
+	}
+
+	// everysec/no：只进内存缓冲，落盘交给 flusher 微批完成
+	a.pending = append(a.pending, data...)
+	a.writeMu.Unlock()
+	select {
+	case a.flushCh <- struct{}{}:
+	default: // 已有待处理提示
 	}
 	return nil
 }
@@ -271,6 +357,9 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	if err := rdb.Dump(); err != nil {
 		return err
 	}
+	// pending 里的条目效果已包含在刚落盘的快照中，直接丢弃；
+	// 若先落盘再截断，反而会在新纪元的文件里留下旧数据
+	a.pending = a.pending[:0]
 	if err := a.file.Truncate(0); err != nil {
 		return err
 	}
@@ -288,6 +377,7 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 func (a *AOF) Position() (epoch, offset int64) {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
+	_ = a.flushLocked()
 	return a.epoch, a.written
 }
 
