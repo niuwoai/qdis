@@ -83,7 +83,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(totalDelta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -221,7 +221,7 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	newSize := int64(len(field) + len(newVal))
 	delta := newSize - oldSize
 
-	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}

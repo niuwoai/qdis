@@ -20,11 +20,13 @@ type TenantStore struct {
 
 	// 配额与限流计数均为原子量：它们在每条命令的最前面被读写，
 	// 一旦挂到 ts.mu 上，只读命令也会退化成互斥执行。
-	memoryLimit atomic.Int64
-	qpsLimit    atomic.Int64
-	tpsLimit    atomic.Int64
-	qps         rateCounter
-	tps         rateCounter
+	memoryLimit    atomic.Int64
+	evictionPolicy atomic.Int32
+	evictedKeys    atomic.Int64
+	qpsLimit       atomic.Int64
+	tpsLimit       atomic.Int64
+	qps            rateCounter
+	tps            rateCounter
 
 	CreatedAt time.Time
 

@@ -44,7 +44,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(totalDelta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}

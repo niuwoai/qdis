@@ -82,7 +82,7 @@ func (s *Server) push(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args [
 	for _, v := range values {
 		delta += int64(len(v))
 	}
-	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -294,7 +294,7 @@ func (s *Server) cmdLSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 	delta := int64(len(value)) - int64(len(old))
-	if delta > 0 && tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+	if delta > 0 && !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -396,7 +396,7 @@ func (s *Server) cmdLInsert(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	}
 
 	delta := int64(len(value))
-	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}

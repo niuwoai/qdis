@@ -108,7 +108,7 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 			totalDelta += int64(len(m.Member)) + 8 // 成员名 + float64 分值
 		}
 	}
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(totalDelta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -422,7 +422,7 @@ func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 
 	current, has := zset.Score(member)
 	if !has {
-		if tenant.usedBytes+int64(len(member))+8 > tenant.memoryLimit.Load() {
+		if !tenant.hasRoomUnsafe(int64(len(member)) + 8) {
 			conn.WriteError(errMsgMemoryLimit)
 			return
 		}

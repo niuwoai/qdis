@@ -107,6 +107,7 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 			MemoryLimitBytes: tenant.MemoryLimitUnsafe(),
 			QPSLimit:         tenant.QPSLimitUnsafe(),
 			TPSLimit:         tenant.TPSLimitUnsafe(),
+			MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
 			Databases:        make(map[int]DBData),
 		},
 	}
@@ -240,6 +241,10 @@ func (r *RDB) Load() error {
 		password := tenantData.Password
 
 		tenant := redis.NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+		// 旧快照没有这个字段，解析失败时回落到 noeviction
+		if policy, ok := redis.ParseEvictionPolicy(tenantData.MaxmemoryPolicy); ok {
+			tenant.SetEvictionPolicy(policy)
+		}
 		tenant.Lock()
 
 		now := time.Now()

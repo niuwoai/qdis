@@ -15,6 +15,13 @@ import (
 	"qlite-redis/internal/redis"
 )
 
+// writeJSONError 输出统一格式的错误响应。
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
 // CreateTenantRequest 创建租户请求
 type CreateTenantRequest struct {
 	InstanceID       string `json:"instance_id"`
@@ -22,6 +29,8 @@ type CreateTenantRequest struct {
 	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
 	QPSLimit         int    `json:"qps_limit"`
 	TPSLimit         int    `json:"tps_limit"`
+	// MaxmemoryPolicy 留空表示 noeviction，取值同 Redis 的 maxmemory-policy
+	MaxmemoryPolicy string `json:"maxmemory_policy,omitempty"`
 }
 
 // UpdateTenantRequest 更新租户请求
@@ -30,6 +39,7 @@ type UpdateTenantRequest struct {
 	QPSLimit         *int    `json:"qps_limit,omitempty"`
 	TPSLimit         *int    `json:"tps_limit,omitempty"`
 	Password         *string `json:"password,omitempty"`
+	MaxmemoryPolicy  *string `json:"maxmemory_policy,omitempty"`
 }
 
 // TenantResponse 租户响应
@@ -38,6 +48,7 @@ type TenantResponse struct {
 	MemoryLimitBytes int64     `json:"memory_limit_bytes"`
 	QPSLimit         int       `json:"qps_limit"`
 	TPSLimit         int       `json:"tps_limit"`
+	MaxmemoryPolicy  string    `json:"maxmemory_policy"`
 	Status           string    `json:"status"`
 	CreatedAt        time.Time `json:"created_at"`
 }
@@ -50,6 +61,9 @@ type StatsResponse struct {
 	KeyCount         int    `json:"key_count"`
 	QPSLimit         int    `json:"qps_limit"`
 	TPSLimit         int    `json:"tps_limit"`
+	MaxmemoryPolicy  string `json:"maxmemory_policy"`
+	// EvictedKeys 累计因内存上限被淘汰的 key 数量，持续增长说明配额偏紧
+	EvictedKeys int64 `json:"evicted_keys"`
 }
 
 // HealthResponse 健康检查响应
@@ -152,6 +166,12 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 	if req.TPSLimit <= 0 {
 		req.TPSLimit = 100 // 默认 100 TPS（免费套餐）
 	}
+	policy, ok := redis.ParseEvictionPolicy(req.MaxmemoryPolicy)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid maxmemory_policy, must be one of: "+
+			strings.Join(redis.EvictionPolicyNames(), ", "))
+		return
+	}
 
 	if h.aof != nil {
 		h.aof.Lock()
@@ -178,11 +198,13 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tenant, _ := h.manager.GetTenant(req.InstanceID)
+	tenant.SetEvictionPolicy(policy)
 	resp := TenantResponse{
 		InstanceID:       req.InstanceID,
 		MemoryLimitBytes: req.MemoryLimitBytes,
 		QPSLimit:         req.QPSLimit,
 		TPSLimit:         req.TPSLimit,
+		MaxmemoryPolicy:  policy.String(),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
 	}
@@ -270,6 +292,7 @@ func (h *Handlers) GetTenant(w http.ResponseWriter, r *http.Request) {
 		MemoryLimitBytes: tenant.GetMemoryLimit(),
 		QPSLimit:         tenant.GetQPSLimit(),
 		TPSLimit:         tenant.GetTPSLimit(),
+		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
 	}
@@ -310,6 +333,8 @@ func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
 		KeyCount:         tenant.GetKeyCount(),
 		QPSLimit:         tenant.GetQPSLimit(),
 		TPSLimit:         tenant.GetTPSLimit(),
+		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
+		EvictedKeys:      tenant.EvictedKeys(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -402,6 +427,17 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		tenant.SetTPSLimit(*req.TPSLimit)
 	}
 
+	// 更新淘汰策略
+	if req.MaxmemoryPolicy != nil {
+		policy, ok := redis.ParseEvictionPolicy(*req.MaxmemoryPolicy)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "invalid maxmemory_policy, must be one of: "+
+				strings.Join(redis.EvictionPolicyNames(), ", "))
+			return
+		}
+		tenant.SetEvictionPolicy(policy)
+	}
+
 	// 更新密码
 	if req.Password != nil {
 		if *req.Password == "" {
@@ -424,6 +460,7 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		MemoryLimitBytes: tenant.GetMemoryLimit(),
 		QPSLimit:         tenant.GetQPSLimit(),
 		TPSLimit:         tenant.GetTPSLimit(),
+		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
 	}

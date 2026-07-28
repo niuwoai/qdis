@@ -217,6 +217,30 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 	s.dispatch(conn, cmd)
 }
 
+// touchAccessed 更新命令涉及的 key 的最近访问时间。
+//
+// 只有 LRU 类策略才需要这份数据，其余策略下这里止步于一次原子加载——
+// 默认的 noeviction 不会为此付出任何代价。
+// 切换到 LRU 策略后，此前未记录的访问时间会在第一轮淘汰后自行收敛。
+func (s *Server) touchAccessed(tenant *TenantStore, db *RedisDB, command string, args []string) {
+	if !tenant.maintainLRU() {
+		return
+	}
+	spec, ok := lookupCommand(command)
+	if !ok {
+		return
+	}
+	keys := spec.affectedKeys(args)
+	if len(keys) == 0 {
+		return
+	}
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+	for _, key := range keys {
+		db.touchLRUUnsafe(key)
+	}
+}
+
 // logAOFFailure 统一记录 AOF 追加失败。
 func logAOFFailure(instanceID, command string, err error) {
 	logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", command)
@@ -389,6 +413,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		s.routeCommand(tracked, tenant, db, command, args)
 		if !tracked.hadError {
 			s.invalidateWatchers(tenant, getSelectedDB(conn), command, args)
+			s.touchAccessed(tenant, db, command, args)
 			aofCmd, aofArgs := normalizeForAOF(command, args)
 			if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), aofCmd, aofArgs); err != nil {
 				logAOFFailure(instanceID, aofCmd, err)
@@ -399,6 +424,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	s.routeCommand(tracked, tenant, db, command, args)
 	if !tracked.hadError {
 		s.invalidateWatchers(tenant, getSelectedDB(conn), command, args)
+		s.touchAccessed(tenant, db, command, args)
 	}
 }
 

@@ -50,6 +50,7 @@ func (db *RedisDB) setKeyTypeUnsafe(key, typ string) {
 	if _, exists := db.keys[key]; !exists {
 		db.orderPos[key] = len(db.order)
 		db.order = append(db.order, key)
+		db.lruClock = append(db.lruClock, currentLRUClock())
 	}
 	db.keys[key] = typ
 }
@@ -67,9 +68,11 @@ func (db *RedisDB) unlinkKeyOrderUnsafe(key string) {
 		moved := db.order[last]
 		db.order[pos] = moved
 		db.orderPos[moved] = pos
+		db.lruClock[pos] = db.lruClock[last]
 	}
 	db.order[last] = ""
 	db.order = db.order[:last]
+	db.lruClock = db.lruClock[:last]
 	delete(db.orderPos, key)
 }
 
@@ -88,9 +91,12 @@ func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
 func (db *RedisDB) rebuildKeyOrderUnsafe() {
 	db.order = make([]string, 0, len(db.keys))
 	db.orderPos = make(map[string]int, len(db.keys))
+	db.lruClock = make([]uint32, 0, len(db.keys))
+	now := currentLRUClock()
 	for key := range db.keys {
 		db.orderPos[key] = len(db.order)
 		db.order = append(db.order, key)
+		db.lruClock = append(db.lruClock, now)
 	}
 }
 

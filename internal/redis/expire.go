@@ -50,6 +50,8 @@ func (c *expirationCollector) start() {
 		for {
 			select {
 			case <-ticker.C:
+				// LRU 时钟搭这趟车推进，省掉命令路径上的 time.Now()
+				advanceLRUClock()
 				c.runCycle()
 			case <-c.stopCh:
 				return

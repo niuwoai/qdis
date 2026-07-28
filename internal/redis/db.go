@@ -37,6 +37,11 @@ type RedisDB struct {
 	// unlinkKeyOrderUnsafe 统一维护，必须与 keys 保持同步。
 	order    []string
 	orderPos map[string]int
+
+	// lruClock 与 order 平行：下标相同即同一个 key 的最近访问时间。
+	// 用切片而非独立的 map，省掉每 key 一个 map 条目的开销，
+	// 抽样淘汰时还能按下标 O(1) 随机取样。
+	lruClock []uint32
 }
 
 // newRedisDB 创建新的逻辑数据库

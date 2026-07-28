@@ -109,7 +109,7 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	delta += 32 // ID 开销
 
-	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
+	if !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
