@@ -2,7 +2,10 @@ package redis
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/tidwall/redcon"
 
@@ -11,7 +14,8 @@ import (
 
 // 写命令（会修改数据，计入 TPS）
 var writeCommands = map[string]struct{}{
-	"SET": {}, "DEL": {}, "INCR": {}, "INCRBY": {}, "DECR": {}, "DECRBY": {}, "MSET": {},
+	"SET": {}, "SETNX": {}, "SETEX": {}, "PSETEX": {}, "GETSET": {},
+	"DEL": {}, "INCR": {}, "INCRBY": {}, "DECR": {}, "DECRBY": {}, "MSET": {},
 	"EXPIRE": {},
 	"HSET":   {}, "HDEL": {}, "HINCRBY": {},
 	"LPUSH": {}, "RPUSH": {}, "LPOP": {}, "RPOP": {},
@@ -30,6 +34,55 @@ func isPersistentWriteCommand(cmd string) bool {
 	return isWriteCommand(cmd) && cmd != "PUBLISH"
 }
 
+// normalizeForAOF 把带相对过期时间的写命令改写成绝对时间戳形式。
+//
+// AOF 重放发生在重启之后。若原样记录 `SET k v EX 30`，重放时 TTL 会以重启时刻
+// 重新起算，本该早已过期的 key 会复活并再活 30 秒。改写成 PXAT 后，重放结果
+// 与命令写入时的语义一致。
+//
+// 已知局限：过期本身不会写入 AOF 删除记录，因此「写入 → 过期 → 重启」的 key
+// 仍可能被重放成一个已过期的 key（读取时由惰性过期兜底删除）。彻底修复需要
+// 按副作用而非按命令记录 AOF，属于后续工作。
+func normalizeForAOF(command string, args []string) (string, []string) {
+	switch command {
+	case "SET":
+		if len(args) < 2 {
+			return command, args
+		}
+		opts, errMsg := parseSetOptions("SET", args[2:])
+		if errMsg != "" || !opts.hasExp {
+			return command, args
+		}
+		out := []string{args[0], args[1], "PXAT", strconv.FormatInt(opts.expireAt.UnixMilli(), 10)}
+		if opts.nx {
+			out = append(out, "NX")
+		}
+		if opts.xx {
+			out = append(out, "XX")
+		}
+		if opts.get {
+			out = append(out, "GET")
+		}
+		return command, out
+
+	case "SETEX", "PSETEX":
+		if len(args) != 3 {
+			return command, args
+		}
+		n, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil || n <= 0 {
+			return command, args
+		}
+		unit := time.Second
+		if command == "PSETEX" {
+			unit = time.Millisecond
+		}
+		expireAt := time.Now().Add(time.Duration(n) * unit).UnixMilli()
+		return "SET", []string{args[0], args[2], "PXAT", strconv.FormatInt(expireAt, 10)}
+	}
+	return command, args
+}
+
 // Server Redis 协议服务器
 type Server struct {
 	addr        string
@@ -37,6 +90,11 @@ type Server struct {
 	pubSub      *PubSubManager
 	redisServer *redcon.Server
 	aof         AOFLogger
+
+	// 已从 redcon 读循环接管的订阅连接。redcon.Server.Close() 管不到它们，
+	// 必须由这里在停机时逐个关闭。
+	subsMu sync.Mutex
+	subs   map[*subscriber]struct{}
 }
 
 // NewServer 创建新的 Redis 服务器
@@ -45,7 +103,72 @@ func NewServer(addr string, manager *TenantManager) *Server {
 		addr:    addr,
 		manager: manager,
 		pubSub:  NewPubSubManager(),
+		subs:    make(map[*subscriber]struct{}),
 	}
+}
+
+// detachForSubscribe 把连接从 redcon 的读循环里接管过来，交给订阅循环处理。
+// 返回 true 表示已接管，pending 这条命令将由订阅循环执行。
+func (s *Server) detachForSubscribe(conn redcon.Conn, pending redcon.Command) bool {
+	dc := conn.Detach()
+	if dc == nil {
+		return false
+	}
+	c := getConnCtx(conn)
+	sub := newSubscriber(dc, conn, c.instanceID)
+	c.sub = sub
+
+	s.subsMu.Lock()
+	s.subs[sub] = struct{}{}
+	s.subsMu.Unlock()
+
+	go sub.writeLoop()
+	go s.runSubscriberLoop(sub, pending)
+	return true
+}
+
+// runSubscriberLoop 是被接管连接的命令循环，取代 redcon 的读循环。
+//
+// 每条命令的响应先写进 bufferConn 攒成完整的一帧，再整帧投递到 outbox，
+// 由 writeLoop 串行落到 socket，因此命令回复与推送消息不会互相撕裂。
+func (s *Server) runSubscriberLoop(sub *subscriber, pending redcon.Command) {
+	defer s.releaseSubscriber(sub)
+
+	cmd := pending
+	for {
+		out := &bufferConn{base: sub.dc}
+		s.dispatch(out, cmd)
+
+		if frame := out.take(); len(frame) > 0 {
+			if !sub.enqueue(frame) {
+				return
+			}
+		}
+		if out.closed {
+			// QUIT：等回复真正写出去再断开
+			sub.drainAndClose()
+			return
+		}
+
+		var err error
+		cmd, err = sub.dc.ReadCommand()
+		if err != nil {
+			return
+		}
+	}
+}
+
+// releaseSubscriber 在订阅循环退出时清理订阅关系与连接上下文。
+func (s *Server) releaseSubscriber(sub *subscriber) {
+	s.pubSub.RemoveSubscriber(sub)
+
+	s.subsMu.Lock()
+	delete(s.subs, sub)
+	s.subsMu.Unlock()
+
+	// connCtxs 的 key 是原始连接对象，不能用 detached 后的包装对象
+	removeConnCtxEntry(sub.origConn)
+	sub.shutdown()
 }
 
 // SetAOF 设置 AOF 追加日志。
@@ -69,8 +192,11 @@ func (s *Server) Start() error {
 			return true
 		},
 		func(conn redcon.Conn, err error) {
-			c := getConnCtx(conn)
-			s.pubSub.RemoveConn(conn, c.instanceID)
+			// detach 也会触发这个回调。被订阅循环接管的连接还活着，
+			// 清理必须留给 releaseSubscriber，否则订阅刚建立就被摘掉。
+			if getConnCtx(conn).sub != nil {
+				return
+			}
 			removeConnCtx(conn) // 移除后 connCtxs 计数自动减少，无需手动减
 		},
 	)
@@ -81,18 +207,29 @@ func (s *Server) Start() error {
 
 // Stop 停止服务器
 func (s *Server) Stop() error {
+	s.subsMu.Lock()
+	for sub := range s.subs {
+		sub.shutdown()
+	}
+	s.subsMu.Unlock()
+
 	if s.redisServer != nil {
 		return s.redisServer.Close()
 	}
 	return nil
 }
 
-// handleCommand 处理命令
+// handleCommand 是 redcon 读循环的入口。
+// 被接管的订阅连接不走这里，而是由 runSubscriberLoop 直接调用 dispatch。
 func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 	c := getConnCtx(conn)
 	c.responseMu.Lock()
 	defer c.responseMu.Unlock()
+	s.dispatch(conn, cmd)
+}
 
+// dispatch 解析并执行一条命令
+func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	args := make([]string, len(cmd.Args))
 	for i, arg := range cmd.Args {
 		args[i] = string(arg)
@@ -106,36 +243,32 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 	command := strings.ToUpper(args[0])
 	args = args[1:]
 
-	// 允许未认证的命令（仅对 PING/AUTH/QUIT 限速，防洪水攻击）
+	// 认证前可用的命令。这里的限速只针对「尚未认证」的连接，用于抵挡暴力破解和
+	// 空连接洪水；已认证连接的 PING/SELECT 走租户自己的 QPS 配额，不再受
+	// 每 IP 阈值约束，否则连接池的心跳会因为多个实例共用出口 IP 而被误伤。
 	switch command {
 	case "AUTH":
+		// AUTH 永远参与限速：它是唯一能被用来猜密码的命令
 		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
 			conn.WriteError("ERR rate limit exceeded")
 			return
 		}
 		s.cmdAuth(conn, args)
 		return
-	case "PING":
-		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
+	case "PING", "QUIT", "SELECT":
+		if !isAuthenticated(conn) && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
 			conn.WriteError("ERR rate limit exceeded")
 			return
 		}
-		s.cmdPing(conn, args)
-		return
-	case "QUIT":
-		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
-			conn.WriteError("ERR rate limit exceeded")
-			return
+		switch command {
+		case "PING":
+			s.cmdPing(conn, args)
+		case "QUIT":
+			conn.WriteString("OK")
+			conn.Close()
+		case "SELECT":
+			s.cmdSelect(conn, args)
 		}
-		conn.WriteString("OK")
-		conn.Close()
-		return
-	case "SELECT":
-		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
-			conn.WriteError("ERR rate limit exceeded")
-			return
-		}
-		s.cmdSelect(conn, args)
 		return
 	}
 
@@ -164,6 +297,15 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
+	// 首次进入订阅模式：把连接从 redcon 的读循环里接管过来。
+	// redcon 只在连接自身的读循环里 Flush，不接管的话推送消息会一直
+	// 卡在写缓冲区里发不出去。这条 SUBSCRIBE 交由订阅循环重新执行。
+	if command == "SUBSCRIBE" || command == "PSUBSCRIBE" {
+		if getSubscriber(conn) == nil && s.detachForSubscribe(conn, cmd) {
+			return
+		}
+	}
+
 	// 检查 QPS（SUBSCRIBE 类命令跳过，避免阻塞订阅模式）
 	if command != "SUBSCRIBE" && command != "UNSUBSCRIBE" && command != "PSUBSCRIBE" && command != "PUNSUBSCRIBE" {
 		if err := tenant.CheckQPS(); err != nil {
@@ -188,18 +330,14 @@ func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		defer s.aof.Unlock()
 		s.routeCommand(tracked, tenant, db, command, args)
 		if !tracked.hadError {
-			if err := s.aof.AppendRedisLocked(instanceID, getSelectedDB(conn), command, args); err != nil {
-				logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", command)
+			aofCmd, aofArgs := normalizeForAOF(command, args)
+			if err := s.aof.AppendRedisLocked(instanceID, getSelectedDB(conn), aofCmd, aofArgs); err != nil {
+				logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", aofCmd)
 			}
 		}
 		return
 	}
 	s.routeCommand(tracked, tenant, db, command, args)
-	if s.aof != nil && isPersistentWriteCommand(command) && !tracked.hadError {
-		if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), command, args); err != nil {
-			logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", command)
-		}
-	}
 }
 
 // routeCommand 路由命令到具体实现
@@ -219,6 +357,14 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdGet(conn, tenant, db, args)
 	case "SET":
 		s.cmdSet(conn, tenant, db, args)
+	case "SETNX":
+		s.cmdSetNX(conn, tenant, db, args)
+	case "SETEX":
+		s.cmdSetEX(conn, tenant, db, args, time.Second, "SETEX")
+	case "PSETEX":
+		s.cmdSetEX(conn, tenant, db, args, time.Millisecond, "PSETEX")
+	case "GETSET":
+		s.cmdGetSet(conn, tenant, db, args)
 	case "DEL":
 		s.cmdDel(conn, db, args)
 	case "INCR":

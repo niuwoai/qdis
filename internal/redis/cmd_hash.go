@@ -20,6 +20,10 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+	if db.wrongTypeUnsafe(key, TypeHash) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 	hash, ok := db.hashKeys[key]
 	if !ok {
 		conn.WriteNull()
@@ -45,8 +49,9 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	pairs := args[1:]
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-	if typ, exists := db.keys[key]; exists && typ != "hash" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeHash) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 	hash, exists := db.hashKeys[key]
@@ -83,7 +88,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	if !exists {
 		db.hashKeys[key] = hash
-		db.keys[key] = "hash"
+		db.setKeyTypeUnsafe(key, TypeHash)
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -102,6 +107,10 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+	if db.wrongTypeUnsafe(key, TypeHash) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 	hash, ok := db.hashKeys[key]
 	if !ok {
 		conn.WriteArray(0)
@@ -129,6 +138,10 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
+	if db.wrongTypeUnsafe(key, TypeHash) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 	hash, ok := db.hashKeys[key]
 	if !ok {
 		conn.WriteInt(0)
@@ -147,7 +160,7 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	if len(hash) == 0 {
 		delete(db.hashKeys, key)
-		delete(db.keys, key)
+		db.dropEmptyCollectionUnsafe(key)
 	}
 	tenant.usedBytes -= freedBytes
 	if tenant.usedBytes < 0 {
@@ -172,13 +185,14 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	}
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-	if typ, exists := db.keys[key]; exists && typ != "hash" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeHash) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 	if _, ok := db.hashKeys[key]; !ok {
 		db.hashKeys[key] = make(map[string]string)
-		db.keys[key] = "hash"
+		db.setKeyTypeUnsafe(key, TypeHash)
 	}
 	hash := db.hashKeys[key]
 

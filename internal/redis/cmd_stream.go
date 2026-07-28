@@ -91,8 +91,9 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	if typ, exists := db.keys[key]; exists && typ != "stream" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeStream) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
@@ -134,7 +135,7 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	if !exists {
 		db.streamKeys[key] = stream
-		db.keys[key] = "stream"
+		db.setKeyTypeUnsafe(key, TypeStream)
 	}
 	tenant.usedBytes += delta
 	conn.WriteBulkString(id)
@@ -159,14 +160,14 @@ func (s *Server) cmdXRange(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
-	stream, ok := db.streamKeys[key]
-	if !ok {
-		conn.WriteArray(0)
+	if db.wrongTypeUnsafe(key, TypeStream) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
-	if typ, exists := db.keys[key]; exists && typ != "stream" {
-		conn.WriteError("ERR wrong type")
+	stream, ok := db.streamKeys[key]
+	if !ok {
+		conn.WriteArray(0)
 		return
 	}
 
@@ -223,14 +224,14 @@ func (s *Server) cmdXLen(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
-	stream, ok := db.streamKeys[key]
-	if !ok {
-		conn.WriteInt(0)
+	if db.wrongTypeUnsafe(key, TypeStream) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
-	if typ, exists := db.keys[key]; exists && typ != "stream" {
-		conn.WriteError("ERR wrong type")
+	stream, ok := db.streamKeys[key]
+	if !ok {
+		conn.WriteInt(0)
 		return
 	}
 
@@ -293,7 +294,7 @@ func (s *Server) cmdXRead(conn redcon.Conn, db *RedisDB, args []string) {
 		if !ok {
 			continue
 		}
-		if typ, exists := db.keys[key]; exists && typ != "stream" {
+		if db.wrongTypeUnsafe(key, TypeStream) {
 			continue
 		}
 

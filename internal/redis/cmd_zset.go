@@ -20,9 +20,9 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	// 检查 key 类型
-	if typ, exists := db.keys[key]; exists && typ != "zset" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeZSet) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
@@ -68,7 +68,7 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	if !exists {
 		db.sortedsetKeys[key] = zset
-		db.keys[key] = "zset"
+		db.setKeyTypeUnsafe(key, TypeZSet)
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -107,6 +107,11 @@ func (s *Server) cmdZRange(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	if db.wrongTypeUnsafe(key, TypeZSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	zset, ok := db.sortedsetKeys[key]
 	if !ok {
@@ -189,6 +194,11 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
+	if db.wrongTypeUnsafe(key, TypeZSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
+
 	zset, ok := db.sortedsetKeys[key]
 	if !ok {
 		conn.WriteInt(0)
@@ -207,7 +217,7 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	if len(zset) == 0 {
 		delete(db.sortedsetKeys, key)
-		delete(db.keys, key)
+		db.dropEmptyCollectionUnsafe(key)
 	}
 
 	tenant.usedBytes -= freedBytes
@@ -235,6 +245,11 @@ func (s *Server) cmdZCard(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	if db.wrongTypeUnsafe(key, TypeZSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	zset, ok := db.sortedsetKeys[key]
 	if !ok {

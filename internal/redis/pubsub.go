@@ -2,18 +2,16 @@ package redis
 
 import (
 	"sync"
-
-	"github.com/tidwall/redcon"
 )
 
 // PubSubHub 单个租户的 Pub/Sub 订阅空间
 type PubSubHub struct {
 	mu       sync.RWMutex
-	channels map[string]map[redcon.Conn]struct{} // channel -> subscribers
-	patterns map[string]map[redcon.Conn]struct{} // pattern -> subscribers (PSUBSCRIBE)
-	// conn -> channels/patterns 反向索引，用于连接关闭时快速清理
-	connChannels map[redcon.Conn]map[string]struct{}
-	connPatterns map[redcon.Conn]map[string]struct{}
+	channels map[string]map[*subscriber]struct{} // channel -> subscribers
+	patterns map[string]map[*subscriber]struct{} // pattern -> subscribers (PSUBSCRIBE)
+	// subscriber -> channels/patterns 反向索引，用于连接关闭时快速清理
+	subChannels map[*subscriber]map[string]struct{}
+	subPatterns map[*subscriber]map[string]struct{}
 }
 
 // PubSubManager 按租户管理 Pub/Sub
@@ -43,130 +41,130 @@ func (m *PubSubManager) getOrCreateHub(instanceID string) *PubSubHub {
 		return hub
 	}
 	hub = &PubSubHub{
-		channels:     make(map[string]map[redcon.Conn]struct{}),
-		patterns:     make(map[string]map[redcon.Conn]struct{}),
-		connChannels: make(map[redcon.Conn]map[string]struct{}),
-		connPatterns: make(map[redcon.Conn]map[string]struct{}),
+		channels:    make(map[string]map[*subscriber]struct{}),
+		patterns:    make(map[string]map[*subscriber]struct{}),
+		subChannels: make(map[*subscriber]map[string]struct{}),
+		subPatterns: make(map[*subscriber]map[string]struct{}),
 	}
 	m.hubs[instanceID] = hub
 	return hub
 }
 
 // Subscribe 订阅 channel
-func (m *PubSubManager) Subscribe(instanceID string, conn redcon.Conn, channel string) {
-	hub := m.getOrCreateHub(instanceID)
+func (m *PubSubManager) Subscribe(sub *subscriber, channel string) {
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 
 	if hub.channels[channel] == nil {
-		hub.channels[channel] = make(map[redcon.Conn]struct{})
+		hub.channels[channel] = make(map[*subscriber]struct{})
 	}
-	hub.channels[channel][conn] = struct{}{}
+	hub.channels[channel][sub] = struct{}{}
 
-	if hub.connChannels[conn] == nil {
-		hub.connChannels[conn] = make(map[string]struct{})
+	if hub.subChannels[sub] == nil {
+		hub.subChannels[sub] = make(map[string]struct{})
 	}
-	hub.connChannels[conn][channel] = struct{}{}
+	hub.subChannels[sub][channel] = struct{}{}
 }
 
 // Unsubscribe 取消订阅 channel
-func (m *PubSubManager) Unsubscribe(instanceID string, conn redcon.Conn, channel string) {
-	hub := m.getOrCreateHub(instanceID)
+func (m *PubSubManager) Unsubscribe(sub *subscriber, channel string) {
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 
 	if subs, ok := hub.channels[channel]; ok {
-		delete(subs, conn)
+		delete(subs, sub)
 		if len(subs) == 0 {
 			delete(hub.channels, channel)
 		}
 	}
-	if chs, ok := hub.connChannels[conn]; ok {
+	if chs, ok := hub.subChannels[sub]; ok {
 		delete(chs, channel)
 		if len(chs) == 0 {
-			delete(hub.connChannels, conn)
+			delete(hub.subChannels, sub)
 		}
 	}
 }
 
 // PSubscribe 按 pattern 订阅
-func (m *PubSubManager) PSubscribe(instanceID string, conn redcon.Conn, pattern string) {
-	hub := m.getOrCreateHub(instanceID)
+func (m *PubSubManager) PSubscribe(sub *subscriber, pattern string) {
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 
 	if hub.patterns[pattern] == nil {
-		hub.patterns[pattern] = make(map[redcon.Conn]struct{})
+		hub.patterns[pattern] = make(map[*subscriber]struct{})
 	}
-	hub.patterns[pattern][conn] = struct{}{}
+	hub.patterns[pattern][sub] = struct{}{}
 
-	if hub.connPatterns[conn] == nil {
-		hub.connPatterns[conn] = make(map[string]struct{})
+	if hub.subPatterns[sub] == nil {
+		hub.subPatterns[sub] = make(map[string]struct{})
 	}
-	hub.connPatterns[conn][pattern] = struct{}{}
+	hub.subPatterns[sub][pattern] = struct{}{}
 }
 
 // PUnsubscribe 取消 pattern 订阅
-func (m *PubSubManager) PUnsubscribe(instanceID string, conn redcon.Conn, pattern string) {
-	hub := m.getOrCreateHub(instanceID)
+func (m *PubSubManager) PUnsubscribe(sub *subscriber, pattern string) {
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 
 	if subs, ok := hub.patterns[pattern]; ok {
-		delete(subs, conn)
+		delete(subs, sub)
 		if len(subs) == 0 {
 			delete(hub.patterns, pattern)
 		}
 	}
-	if pats, ok := hub.connPatterns[conn]; ok {
+	if pats, ok := hub.subPatterns[sub]; ok {
 		delete(pats, pattern)
 		if len(pats) == 0 {
-			delete(hub.connPatterns, conn)
+			delete(hub.subPatterns, sub)
 		}
 	}
 }
 
-// Publish 向租户的 channel 发布消息，返回接收者数量
-func (m *PubSubManager) Publish(instanceID string, channel string, message string) int {
+// pubTarget 是一次投递的目标；pattern 为空表示按 channel 直接订阅。
+type pubTarget struct {
+	sub     *subscriber
+	pattern string
+}
+
+// Publish 向租户的 channel 发布消息，返回收到消息的订阅者数量。
+//
+// 投递分两步：先在锁内快照目标列表，再在锁外逐个入队。
+// 入队是非阻塞的（见 subscriber.enqueue），因此慢消费者既不会阻塞发布者，
+// 也不会连累 hub 上的其他订阅者。
+func (m *PubSubManager) Publish(instanceID, channel, message string) int {
 	hub := m.getOrCreateHub(instanceID)
-	hub.mu.RLock()
-	subs, ok := hub.channels[channel]
-	if !ok {
-		subs = make(map[redcon.Conn]struct{})
-	}
-	// 复制 conn 列表，避免持锁时写 conn
-	conns := make([]redcon.Conn, 0, len(subs))
-	for c := range subs {
-		conns = append(conns, c)
-	}
-	hub.mu.RUnlock()
 
-	count := 0
-	for _, conn := range conns {
-		conn.WriteArray(3)
-		conn.WriteBulkString("message")
-		conn.WriteBulkString(channel)
-		conn.WriteBulkString(message)
-		count++
-	}
-
-	// 同时通知 pattern 订阅者（channel 需匹配 pattern）
 	hub.mu.RLock()
+	targets := make([]pubTarget, 0, len(hub.channels[channel]))
+	for sub := range hub.channels[channel] {
+		targets = append(targets, pubTarget{sub: sub})
+	}
 	for pattern, patSubs := range hub.patterns {
-		if matchGlob(pattern, channel) {
-			for c := range patSubs {
-				conn := c
-				conn.WriteArray(4)
-				conn.WriteBulkString("pmessage")
-				conn.WriteBulkString(pattern)
-				conn.WriteBulkString(channel)
-				conn.WriteBulkString(message)
-				count++
-			}
+		if !matchGlobPattern(pattern, channel) {
+			continue
+		}
+		for sub := range patSubs {
+			targets = append(targets, pubTarget{sub: sub, pattern: pattern})
 		}
 	}
 	hub.mu.RUnlock()
 
+	count := 0
+	for _, t := range targets {
+		var delivered bool
+		if t.pattern == "" {
+			delivered = t.sub.pushMessage(channel, message)
+		} else {
+			delivered = t.sub.pushPMessage(t.pattern, channel, message)
+		}
+		if delivered {
+			count++
+		}
+	}
 	return count
 }
 
@@ -178,7 +176,7 @@ func (m *PubSubManager) Channels(instanceID string, pattern string) []string {
 
 	var result []string
 	for ch := range hub.channels {
-		if pattern == "" || matchGlob(pattern, ch) {
+		if pattern == "" || matchGlobPattern(pattern, ch) {
 			result = append(result, ch)
 		}
 	}
@@ -206,98 +204,68 @@ func (m *PubSubManager) NumPat(instanceID string) int {
 	return len(hub.patterns)
 }
 
-// GetConnChannels 返回连接订阅的 channels（用于 UNSUBSCRIBE 无参数）
-func (m *PubSubManager) GetConnChannels(instanceID string, conn redcon.Conn) []string {
-	hub := m.getOrCreateHub(instanceID)
+// SubChannels 返回该订阅者已订阅的 channels（用于 UNSUBSCRIBE 无参数）
+func (m *PubSubManager) SubChannels(sub *subscriber) []string {
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.RLock()
 	defer hub.mu.RUnlock()
-	chs, ok := hub.connChannels[conn]
-	if !ok {
-		return nil
-	}
-	result := make([]string, 0, len(chs))
-	for ch := range chs {
-		result = append(result, ch)
-	}
-	return result
+	return keysOf(hub.subChannels[sub])
 }
 
-// GetConnPatterns 返回连接订阅的 patterns
-func (m *PubSubManager) GetConnPatterns(instanceID string, conn redcon.Conn) []string {
-	hub := m.getOrCreateHub(instanceID)
+// SubPatterns 返回该订阅者已订阅的 patterns
+func (m *PubSubManager) SubPatterns(sub *subscriber) []string {
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.RLock()
 	defer hub.mu.RUnlock()
-	pats, ok := hub.connPatterns[conn]
-	if !ok {
-		return nil
-	}
-	result := make([]string, 0, len(pats))
-	for p := range pats {
-		result = append(result, p)
-	}
-	return result
+	return keysOf(hub.subPatterns[sub])
 }
 
-// RemoveConn 连接关闭时移除该连接的所有订阅
-func (m *PubSubManager) RemoveConn(conn redcon.Conn, instanceID string) {
-	if instanceID == "" {
-		// 未认证连接，无需清理
+// SubCount 返回该订阅者当前的订阅总数（channel + pattern），
+// 即 (P)SUBSCRIBE / (P)UNSUBSCRIBE 回复里的第三个字段。
+func (m *PubSubManager) SubCount(sub *subscriber) int {
+	hub := m.getOrCreateHub(sub.instanceID)
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	return len(hub.subChannels[sub]) + len(hub.subPatterns[sub])
+}
+
+func keysOf(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// RemoveSubscriber 连接关闭时移除该订阅者的所有订阅
+func (m *PubSubManager) RemoveSubscriber(sub *subscriber) {
+	if sub == nil || sub.instanceID == "" {
 		return
 	}
-	hub := m.getOrCreateHub(instanceID)
+	hub := m.getOrCreateHub(sub.instanceID)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 
-	for ch := range hub.connChannels[conn] {
+	for ch := range hub.subChannels[sub] {
 		if subs, ok := hub.channels[ch]; ok {
-			delete(subs, conn)
+			delete(subs, sub)
 			if len(subs) == 0 {
 				delete(hub.channels, ch)
 			}
 		}
 	}
-	delete(hub.connChannels, conn)
+	delete(hub.subChannels, sub)
 
-	for pat := range hub.connPatterns[conn] {
+	for pat := range hub.subPatterns[sub] {
 		if subs, ok := hub.patterns[pat]; ok {
-			delete(subs, conn)
+			delete(subs, sub)
 			if len(subs) == 0 {
 				delete(hub.patterns, pat)
 			}
 		}
 	}
-	delete(hub.connPatterns, conn)
-}
-
-// matchGlob Redis 风格 glob：* 匹配任意序列，? 匹配单字符
-func matchGlob(pattern, s string) bool {
-	return matchGlobAt(pattern, 0, s, 0)
-}
-
-func matchGlobAt(pattern string, pi int, s string, si int) bool {
-	for pi < len(pattern) {
-		if pattern[pi] == '*' {
-			pi++
-			if pi >= len(pattern) {
-				return true
-			}
-			for si <= len(s) {
-				if matchGlobAt(pattern, pi, s, si) {
-					return true
-				}
-				si++
-			}
-			return false
-		}
-		if si >= len(s) {
-			return false
-		}
-		if pattern[pi] == '?' || pattern[pi] == s[si] {
-			pi++
-			si++
-			continue
-		}
-		return false
-	}
-	return si == len(s)
+	delete(hub.subPatterns, sub)
 }

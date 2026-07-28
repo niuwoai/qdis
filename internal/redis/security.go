@@ -2,36 +2,74 @@ package redis
 
 import (
 	"net"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// 安全相关常量（可通过环境变量覆盖）
-var (
-	// MaxConnPerIP 单 IP 最大连接数，可通过 MAX_CONN_PER_IP 环境变量覆盖
-	MaxConnPerIP = getMaxConnPerIP()
+// 安全阈值默认值。
+//
+// 这些限制都是按「来源 IP」统计的。生产环境里客户端往往集中在少量应用服务器，
+// 或整体位于 NAT / 负载均衡之后，同一个 IP 承载成百上千条连接是常态，
+// 因此默认值必须足够宽松——否则一次连接池重连风暴就会把整片客户端拒之门外。
+// 直接暴露在公网的部署应通过环境变量调低。
+const (
+	// DefaultMaxConnPerIP 单 IP 最大连接数
+	DefaultMaxConnPerIP = 10000
+	// DefaultUnauthCmdPerSec 未认证命令每 IP 每秒上限
+	DefaultUnauthCmdPerSec = 1000
+	// DefaultAuthMaxFailures AUTH 连续失败多少次后锁定该 IP
+	DefaultAuthMaxFailures = 100
+	// DefaultAuthLockoutSeconds AUTH 锁定时长（秒）
+	DefaultAuthLockoutSeconds = 60
 )
 
-func getMaxConnPerIP() int {
-	if v := os.Getenv("MAX_CONN_PER_IP"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 50
+// SecurityLimits 是可在启动时下发的安全阈值。
+type SecurityLimits struct {
+	MaxConnPerIP       int
+	UnauthCmdPerSec    int
+	AuthMaxFailures    int
+	AuthLockoutSeconds int
 }
 
-const (
-	// AuthMaxFailures AUTH 失败多少次后锁定
-	AuthMaxFailures = 5
-	// AuthLockoutDuration 锁定时长
-	AuthLockoutDuration = 5 * time.Minute
-	// UnauthCmdPerSec 未认证命令（PING/AUTH）每 IP 每秒上限
-	UnauthCmdPerSec = 20
-)
+// DefaultSecurityLimits 返回默认阈值。
+func DefaultSecurityLimits() SecurityLimits {
+	return SecurityLimits{
+		MaxConnPerIP:       DefaultMaxConnPerIP,
+		UnauthCmdPerSec:    DefaultUnauthCmdPerSec,
+		AuthMaxFailures:    DefaultAuthMaxFailures,
+		AuthLockoutSeconds: DefaultAuthLockoutSeconds,
+	}
+}
+
+var currentLimits = func() atomic.Value {
+	var v atomic.Value
+	v.Store(DefaultSecurityLimits())
+	return v
+}()
+
+// ConfigureSecurity 覆盖安全阈值，非正数的字段保持默认值。由启动流程调用。
+func ConfigureSecurity(limits SecurityLimits) {
+	effective := DefaultSecurityLimits()
+	if limits.MaxConnPerIP > 0 {
+		effective.MaxConnPerIP = limits.MaxConnPerIP
+	}
+	if limits.UnauthCmdPerSec > 0 {
+		effective.UnauthCmdPerSec = limits.UnauthCmdPerSec
+	}
+	if limits.AuthMaxFailures > 0 {
+		effective.AuthMaxFailures = limits.AuthMaxFailures
+	}
+	if limits.AuthLockoutSeconds > 0 {
+		effective.AuthLockoutSeconds = limits.AuthLockoutSeconds
+	}
+	currentLimits.Store(effective)
+}
+
+func activeLimits() SecurityLimits {
+	return currentLimits.Load().(SecurityLimits)
+}
 
 // authFailTracker 记录 AUTH 失败次数与锁定状态
 type authFailTracker struct {
@@ -71,7 +109,7 @@ func extractIP(addr string) string {
 // 使用 connCtxs 实时计数，避免手动增减导致已断连接未及时摘除
 func (g *SecurityGuard) CanAcceptConnection(connAddr string) bool {
 	ip := extractIP(connAddr)
-	return countConnectionsByIP(ip) < MaxConnPerIP
+	return countConnectionsByIP(ip) < activeLimits().MaxConnPerIP
 }
 
 // IsAuthLocked 检查该 IP 是否因 AUTH 失败过多被锁定
@@ -115,8 +153,9 @@ func (g *SecurityGuard) RecordAuthFailure(connAddr string) bool {
 	}
 
 	t.failCount++
-	if t.failCount >= AuthMaxFailures {
-		t.lockUntil = now.Add(AuthLockoutDuration)
+	limits := activeLimits()
+	if t.failCount >= limits.AuthMaxFailures {
+		t.lockUntil = now.Add(time.Duration(limits.AuthLockoutSeconds) * time.Second)
 		return true
 	}
 	return false
@@ -146,7 +185,7 @@ func (g *SecurityGuard) CheckUnauthCmdRate(connAddr string) bool {
 	}
 
 	g.unauthCmdCounts[ip]++
-	if g.unauthCmdCounts[ip] > UnauthCmdPerSec {
+	if g.unauthCmdCounts[ip] > activeLimits().UnauthCmdPerSec {
 		return true
 	}
 	return false
@@ -159,7 +198,7 @@ func (g *SecurityGuard) cleanupExpiredLocked(now time.Time) {
 	g.lastCleanup = now
 
 	for ip, tracker := range g.authFails {
-		windowExpired := now.Sub(tracker.windowStart) > AuthLockoutDuration
+		windowExpired := now.Sub(tracker.windowStart) > time.Duration(activeLimits().AuthLockoutSeconds)*time.Second
 		lockExpired := tracker.lockUntil.IsZero() || now.After(tracker.lockUntil)
 		if windowExpired && lockExpired {
 			delete(g.authFails, ip)

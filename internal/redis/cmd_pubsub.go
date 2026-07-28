@@ -12,56 +12,16 @@ func (s *Server) cmdSubscribe(conn redcon.Conn, tenant *TenantStore, args []stri
 		conn.WriteError("ERR wrong number of arguments for 'SUBSCRIBE' command")
 		return
 	}
-	instanceID := getInstanceID(conn)
-	for i, channel := range args {
-		s.pubSub.Subscribe(instanceID, conn, channel)
-		conn.WriteArray(3)
-		conn.WriteBulkString("subscribe")
-		conn.WriteBulkString(channel)
-		conn.WriteInt(i + 1) // 当前订阅的 channel 数
-	}
-	setSubscribed(conn, true)
-}
-
-// cmdUnsubscribe 处理 UNSUBSCRIBE 命令
-func (s *Server) cmdUnsubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
-	instanceID := getInstanceID(conn)
-	if len(args) == 0 {
-		// UNSUBSCRIBE 无参数：取消所有 channel
-		channels := s.pubSub.GetConnChannels(instanceID, conn)
-		for i, ch := range channels {
-			s.pubSub.Unsubscribe(instanceID, conn, ch)
-			remaining := len(channels) - i - 1 + len(s.pubSub.GetConnPatterns(instanceID, conn))
-			conn.WriteArray(3)
-			conn.WriteBulkString("unsubscribe")
-			conn.WriteBulkString(ch)
-			conn.WriteInt(remaining)
-		}
-		// 同时取消所有 pattern
-		patterns := s.pubSub.GetConnPatterns(instanceID, conn)
-		for i, pat := range patterns {
-			s.pubSub.PUnsubscribe(instanceID, conn, pat)
-			remaining := len(patterns) - i - 1
-			conn.WriteArray(3)
-			conn.WriteBulkString("punsubscribe")
-			conn.WriteBulkString(pat)
-			conn.WriteInt(remaining)
-		}
-		setSubscribed(conn, false)
+	sub := getSubscriber(conn)
+	if sub == nil {
+		conn.WriteError("ERR subscribe is not available on this connection")
 		return
 	}
 	for _, channel := range args {
-		s.pubSub.Unsubscribe(instanceID, conn, channel)
-		remaining := len(s.pubSub.GetConnChannels(instanceID, conn)) + len(s.pubSub.GetConnPatterns(instanceID, conn))
-		conn.WriteArray(3)
-		conn.WriteBulkString("unsubscribe")
-		conn.WriteBulkString(channel)
-		conn.WriteInt(remaining)
+		s.pubSub.Subscribe(sub, channel)
+		writeSubConfirm(conn, "subscribe", channel, s.pubSub.SubCount(sub))
 	}
-	if len(s.pubSub.GetConnChannels(instanceID, conn)) == 0 &&
-		len(s.pubSub.GetConnPatterns(instanceID, conn)) == 0 {
-		setSubscribed(conn, false)
-	}
+	setSubscribed(conn, true)
 }
 
 // cmdPSubscribe 处理 PSUBSCRIBE 命令
@@ -70,47 +30,81 @@ func (s *Server) cmdPSubscribe(conn redcon.Conn, tenant *TenantStore, args []str
 		conn.WriteError("ERR wrong number of arguments for 'PSUBSCRIBE' command")
 		return
 	}
-	instanceID := getInstanceID(conn)
-	for i, pattern := range args {
-		s.pubSub.PSubscribe(instanceID, conn, pattern)
-		conn.WriteArray(3)
-		conn.WriteBulkString("psubscribe")
-		conn.WriteBulkString(pattern)
-		conn.WriteInt(i + 1) // 当前订阅的 pattern 数
+	sub := getSubscriber(conn)
+	if sub == nil {
+		conn.WriteError("ERR psubscribe is not available on this connection")
+		return
+	}
+	for _, pattern := range args {
+		s.pubSub.PSubscribe(sub, pattern)
+		writeSubConfirm(conn, "psubscribe", pattern, s.pubSub.SubCount(sub))
 	}
 	setSubscribed(conn, true)
 }
 
-// cmdPUnsubscribe 处理 PUNSUBSCRIBE 命令
-func (s *Server) cmdPUnsubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
-	instanceID := getInstanceID(conn)
-	if len(args) == 0 {
-		patterns := s.pubSub.GetConnPatterns(instanceID, conn)
-		for i, pat := range patterns {
-			s.pubSub.PUnsubscribe(instanceID, conn, pat)
-			remaining := len(patterns) - i - 1 + len(s.pubSub.GetConnChannels(instanceID, conn))
-			conn.WriteArray(3)
-			conn.WriteBulkString("punsubscribe")
-			conn.WriteBulkString(pat)
-			conn.WriteInt(remaining)
-		}
-		if len(s.pubSub.GetConnChannels(instanceID, conn)) == 0 {
-			setSubscribed(conn, false)
-		}
+// cmdUnsubscribe 处理 UNSUBSCRIBE 命令
+func (s *Server) cmdUnsubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
+	sub := getSubscriber(conn)
+	if sub == nil {
+		// 从未订阅过的连接：按 Redis 语义回一条计数为 0 的空确认
+		writeEmptyUnsubConfirm(conn, "unsubscribe")
 		return
 	}
-	for _, pattern := range args {
-		s.pubSub.PUnsubscribe(instanceID, conn, pattern)
-		remaining := len(s.pubSub.GetConnChannels(instanceID, conn)) + len(s.pubSub.GetConnPatterns(instanceID, conn))
-		conn.WriteArray(3)
-		conn.WriteBulkString("punsubscribe")
-		conn.WriteBulkString(pattern)
-		conn.WriteInt(remaining)
+
+	channels := args
+	if len(channels) == 0 {
+		channels = s.pubSub.SubChannels(sub)
+		if len(channels) == 0 {
+			writeEmptyUnsubConfirm(conn, "unsubscribe")
+			setSubscribed(conn, s.pubSub.SubCount(sub) > 0)
+			return
+		}
 	}
-	if len(s.pubSub.GetConnChannels(instanceID, conn)) == 0 &&
-		len(s.pubSub.GetConnPatterns(instanceID, conn)) == 0 {
-		setSubscribed(conn, false)
+	for _, channel := range channels {
+		s.pubSub.Unsubscribe(sub, channel)
+		writeSubConfirm(conn, "unsubscribe", channel, s.pubSub.SubCount(sub))
 	}
+	setSubscribed(conn, s.pubSub.SubCount(sub) > 0)
+}
+
+// cmdPUnsubscribe 处理 PUNSUBSCRIBE 命令
+func (s *Server) cmdPUnsubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
+	sub := getSubscriber(conn)
+	if sub == nil {
+		writeEmptyUnsubConfirm(conn, "punsubscribe")
+		return
+	}
+
+	patterns := args
+	if len(patterns) == 0 {
+		patterns = s.pubSub.SubPatterns(sub)
+		if len(patterns) == 0 {
+			writeEmptyUnsubConfirm(conn, "punsubscribe")
+			setSubscribed(conn, s.pubSub.SubCount(sub) > 0)
+			return
+		}
+	}
+	for _, pattern := range patterns {
+		s.pubSub.PUnsubscribe(sub, pattern)
+		writeSubConfirm(conn, "punsubscribe", pattern, s.pubSub.SubCount(sub))
+	}
+	setSubscribed(conn, s.pubSub.SubCount(sub) > 0)
+}
+
+// writeSubConfirm 输出 (P)SUBSCRIBE / (P)UNSUBSCRIBE 的三元组确认帧
+func writeSubConfirm(conn redcon.Conn, kind, name string, count int) {
+	conn.WriteArray(3)
+	conn.WriteBulkString(kind)
+	conn.WriteBulkString(name)
+	conn.WriteInt(count)
+}
+
+// writeEmptyUnsubConfirm 输出无订阅可取消时的确认帧（channel 位为 nil）
+func writeEmptyUnsubConfirm(conn redcon.Conn, kind string) {
+	conn.WriteArray(3)
+	conn.WriteBulkString(kind)
+	conn.WriteNull()
+	conn.WriteInt(0)
 }
 
 // cmdPublish 处理 PUBLISH 命令
@@ -119,11 +113,7 @@ func (s *Server) cmdPublish(conn redcon.Conn, tenant *TenantStore, args []string
 		conn.WriteError("ERR wrong number of arguments for 'PUBLISH' command")
 		return
 	}
-	channel := args[0]
-	message := args[1]
-	instanceID := getInstanceID(conn)
-	count := s.pubSub.Publish(instanceID, channel, message)
-	conn.WriteInt(count)
+	conn.WriteInt(s.pubSub.Publish(getInstanceID(conn), args[0], args[1]))
 }
 
 // cmdPubsub 处理 PUBSUB 子命令

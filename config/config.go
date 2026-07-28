@@ -18,6 +18,12 @@ type Config struct {
 	AOFEnabled          bool
 	AOFPath             string
 	AOFFsync            string
+
+	// 安全阈值，均按来源 IP 统计；0 表示使用内置默认值
+	MaxConnPerIP       int
+	UnauthCmdPerSec    int
+	AuthMaxFailures    int
+	AuthLockoutSeconds int
 }
 
 // Load 加载配置
@@ -31,6 +37,11 @@ func Load() *Config {
 		AOFEnabled:          getEnvBool("AOF_ENABLED", false),
 		AOFPath:             getEnv("AOF_PATH", "./appendonly.aof"),
 		AOFFsync:            getEnv("AOF_FSYNC", "everysec"),
+
+		MaxConnPerIP:       getEnvInt("MAX_CONN_PER_IP", 0),
+		UnauthCmdPerSec:    getEnvInt("UNAUTH_CMD_PER_SEC", 0),
+		AuthMaxFailures:    getEnvInt("AUTH_MAX_FAILURES", 0),
+		AuthLockoutSeconds: getEnvInt("AUTH_LOCKOUT_SECONDS", 0),
 	}
 }
 

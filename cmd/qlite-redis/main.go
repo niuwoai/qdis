@@ -17,6 +17,13 @@ func main() {
 	cfg := config.Load()
 	logger.Init()
 
+	redis.ConfigureSecurity(redis.SecurityLimits{
+		MaxConnPerIP:       cfg.MaxConnPerIP,
+		UnauthCmdPerSec:    cfg.UnauthCmdPerSec,
+		AuthMaxFailures:    cfg.AuthMaxFailures,
+		AuthLockoutSeconds: cfg.AuthLockoutSeconds,
+	})
+
 	manager := redis.NewTenantManager()
 
 	// 加载持久化数据

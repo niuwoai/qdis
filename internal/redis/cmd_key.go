@@ -129,7 +129,7 @@ func (s *Server) cmdKeys(conn redcon.Conn, db *RedisDB, args []string) {
 		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
-		if matchPattern(pattern, key) {
+		if matchGlobPattern(pattern, key) {
 			matches = append(matches, key)
 		}
 	}
@@ -139,50 +139,101 @@ func (s *Server) cmdKeys(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 }
 
-// matchPattern 简单的模式匹配（支持 * 和 ?）
-func matchPattern(pattern, key string) bool {
-	if pattern == "*" {
-		return true
-	}
-	if strings.Contains(pattern, "*") || strings.Contains(pattern, "?") {
-		if strings.HasSuffix(pattern, "*") {
-			prefix := strings.TrimSuffix(pattern, "*")
-			return strings.HasPrefix(key, prefix)
-		}
-		return pattern == key
-	}
-	return pattern == key
+// defaultScanCount 是 SCAN 未指定 COUNT 时单次检查的 key 数量，与 Redis 默认值一致。
+const defaultScanCount = 10
+
+// scanOptions 是 SCAN 的可选参数。
+type scanOptions struct {
+	pattern  string
+	count    int
+	typeName string
 }
 
-// cmdScan 处理 SCAN 命令（简化实现）
+// parseScanOptions 解析 SCAN 游标之后的 MATCH / COUNT / TYPE 参数。
+func parseScanOptions(args []string) (scanOptions, string) {
+	opts := scanOptions{pattern: "*", count: defaultScanCount}
+	for i := 0; i < len(args); i++ {
+		if i+1 >= len(args) {
+			return opts, errMsgSyntax
+		}
+		switch strings.ToUpper(args[i]) {
+		case "MATCH":
+			opts.pattern = args[i+1]
+		case "COUNT":
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil {
+				return opts, errMsgNotInteger
+			}
+			if n < 1 {
+				return opts, errMsgSyntax
+			}
+			opts.count = n
+		case "TYPE":
+			opts.typeName = strings.ToLower(args[i+1])
+		default:
+			return opts, errMsgSyntax
+		}
+		i++
+	}
+	return opts, ""
+}
+
+// cmdScan 处理 SCAN 命令。
+//
+// 游标是 db.order 的下标：每次调用只检查 COUNT 个 key 就返回，
+// 由客户端带着新游标继续，避免一次性把整个 keyspace 塞进一个响应里。
+// 与 Redis 一致，COUNT 约束的是「本次检查多少个 key」而非「返回多少个」，
+// 因此返回的数组可能为空但游标非 0，客户端必须循环到游标为 0 才算结束。
 func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
 		conn.WriteError("ERR wrong number of arguments for 'SCAN' command")
 		return
 	}
-	_, err := strconv.ParseInt(args[0], 10, 64)
+	cursor, err := strconv.ParseUint(args[0], 10, 64)
 	if err != nil {
 		conn.WriteError("ERR invalid cursor")
 		return
 	}
-	pattern := "*"
-	if len(args) >= 3 && strings.ToUpper(args[1]) == "MATCH" {
-		pattern = args[2]
+	opts, errMsg := parseScanOptions(args[1:])
+	if errMsg != "" {
+		conn.WriteError(errMsg)
+		return
 	}
+
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	var keys []string
+
+	total := len(db.order)
+	pos := total
+	// 游标越界（例如 keyspace 已缩小）时直接收尾，保证迭代一定能终止
+	if cursor <= uint64(total) {
+		pos = int(cursor)
+	}
+
 	now := time.Now()
-	for key := range db.keys {
+	keys := make([]string, 0, opts.count)
+	for examined := 0; pos < total && examined < opts.count; examined++ {
+		key := db.order[pos]
+		pos++
 		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
-		if matchPattern(pattern, key) {
-			keys = append(keys, key)
+		if opts.typeName != "" && db.keys[key] != opts.typeName {
+			continue
 		}
+		if !matchGlobPattern(opts.pattern, key) {
+			continue
+		}
+		keys = append(keys, key)
 	}
+
+	next := uint64(pos)
+	if pos >= total {
+		next = 0
+	}
+
 	conn.WriteArray(2)
-	conn.WriteBulkString("0")
+	conn.WriteBulkString(strconv.FormatUint(next, 10))
 	conn.WriteArray(len(keys))
 	for _, key := range keys {
 		conn.WriteBulkString(key)

@@ -12,11 +12,12 @@ import (
 type connCtx struct {
 	instanceID    string
 	authenticated bool
-	subscribed    bool       // 是否处于 Pub/Sub 订阅模式
-	remoteAddr    string     // 用于安全模块（连接关闭时减计数）
-	selectedDB    int        // 当前选中的数据库 0-15
-	responseMu    sync.Mutex // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
-	lastUsed      int64      // 最后使用时间（Unix 纳秒时间戳，用于观测）
+	subscribed    bool        // 是否处于 Pub/Sub 订阅模式
+	remoteAddr    string      // 用于安全模块（连接关闭时减计数）
+	selectedDB    int         // 当前选中的数据库 0-15
+	responseMu    sync.Mutex  // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
+	lastUsed      int64       // 最后使用时间（Unix 纳秒时间戳，用于观测）
+	sub           *subscriber // 非 nil 表示连接已被订阅循环接管
 }
 
 var (
@@ -80,11 +81,23 @@ func setConnCtx(conn redcon.Conn, c *connCtx) {
 	}
 }
 
-// removeConnCtx 移除连接上下文
+// removeConnCtx 移除连接上下文。
+// 只能由拥有该连接的 goroutine 调用（redcon 的读循环回调），因为它会写 conn 的 context 字段。
 func removeConnCtx(conn redcon.Conn) {
 	connMu.Lock()
 	defer connMu.Unlock()
 	conn.SetContext(nil)
+	delete(connCtxs, conn)
+}
+
+// removeConnCtxEntry 只摘除 connCtxs 里的登记，不动 conn 自身的 context 字段。
+//
+// 订阅连接被接管后，清理发生在订阅循环所在的 goroutine，而 redcon 的
+// closed 回调可能正在另一个 goroutine 上读 conn.Context()。这里不写 context，
+// 避免与那次读构成竞争；连接即将销毁，残留的 context 引用会随之被回收。
+func removeConnCtxEntry(conn redcon.Conn) {
+	connMu.Lock()
+	defer connMu.Unlock()
 	delete(connCtxs, conn)
 }
 
@@ -122,11 +135,14 @@ func getSelectedDB(conn redcon.Conn) int {
 	return c.selectedDB
 }
 
+// 以下 setter 直接改写 connCtx 指针指向的结构体即可生效。
+// 不要在这里回调 setConnCtx：连接建立时已经登记过一次，重复登记不仅是
+// 无谓的全局锁开销，在订阅循环里还会用临时的 bufferConn 做 key 往
+// connCtxs 里塞永远不会被回收的条目。
+
 // setSelectedDB 设置当前选中的数据库
 func setSelectedDB(conn redcon.Conn, db int) {
-	c := getConnCtx(conn)
-	c.selectedDB = db
-	setConnCtx(conn, c)
+	getConnCtx(conn).selectedDB = db
 }
 
 // authenticate 认证连接
@@ -134,14 +150,16 @@ func authenticate(conn redcon.Conn, instanceID string) {
 	c := getConnCtx(conn)
 	c.instanceID = instanceID
 	c.authenticated = true
-	setConnCtx(conn, c)
 }
 
 // setSubscribed 设置订阅模式
 func setSubscribed(conn redcon.Conn, v bool) {
-	c := getConnCtx(conn)
-	c.subscribed = v
-	setConnCtx(conn, c)
+	getConnCtx(conn).subscribed = v
+}
+
+// getSubscriber 返回接管该连接的订阅者，未接管则为 nil
+func getSubscriber(conn redcon.Conn) *subscriber {
+	return getConnCtx(conn).sub
 }
 
 // isSubscribed 是否处于订阅模式

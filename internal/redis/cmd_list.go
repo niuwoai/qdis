@@ -19,9 +19,9 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	// 检查 key 类型
-	if typ, exists := db.keys[key]; exists && typ != "list" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
@@ -45,7 +45,7 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	newList = append(newList, list...)
 	db.listKeys[key] = newList
 	if !exists {
-		db.keys[key] = "list"
+		db.setKeyTypeUnsafe(key, TypeList)
 	}
 	tenant.usedBytes += totalDelta
 
@@ -65,9 +65,9 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	// 检查 key 类型
-	if typ, exists := db.keys[key]; exists && typ != "list" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
@@ -88,7 +88,7 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	list = append(list, values...)
 	db.listKeys[key] = list
 	if !exists {
-		db.keys[key] = "list"
+		db.setKeyTypeUnsafe(key, TypeList)
 	}
 	tenant.usedBytes += totalDelta
 
@@ -113,6 +113,11 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
+
 	list, ok := db.listKeys[key]
 	if !ok || len(list) == 0 {
 		conn.WriteNull()
@@ -125,7 +130,7 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	if len(list) == 0 {
 		delete(db.listKeys, key)
-		delete(db.keys, key)
+		db.dropEmptyCollectionUnsafe(key)
 	}
 
 	tenant.usedBytes -= int64(len(val))
@@ -154,6 +159,11 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
+
 	list, ok := db.listKeys[key]
 	if !ok || len(list) == 0 {
 		conn.WriteNull()
@@ -166,7 +176,7 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	if len(list) == 0 {
 		delete(db.listKeys, key)
-		delete(db.keys, key)
+		db.dropEmptyCollectionUnsafe(key)
 	}
 
 	tenant.usedBytes -= int64(len(val))
@@ -205,6 +215,11 @@ func (s *Server) cmdLRange(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	list, ok := db.listKeys[key]
 	if !ok {
@@ -260,6 +275,11 @@ func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	if db.wrongTypeUnsafe(key, TypeList) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	list, ok := db.listKeys[key]
 	if !ok {

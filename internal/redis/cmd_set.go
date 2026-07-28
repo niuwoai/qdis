@@ -17,9 +17,9 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	// 检查 key 类型
-	if typ, exists := db.keys[key]; exists && typ != "set" {
-		conn.WriteError("ERR wrong type")
+	db.expireIfNeededUnsafe(key)
+	if db.wrongTypeUnsafe(key, TypeSet) {
+		conn.WriteError(ErrMsgWrongType)
 		return
 	}
 
@@ -52,7 +52,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	if !exists {
 		db.setKeys[key] = set
-		db.keys[key] = "set"
+		db.setKeyTypeUnsafe(key, TypeSet)
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -70,6 +70,11 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
+
+	if db.wrongTypeUnsafe(key, TypeSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	set, ok := db.setKeys[key]
 	if !ok {
@@ -89,7 +94,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	if len(set) == 0 {
 		delete(db.setKeys, key)
-		delete(db.keys, key)
+		db.dropEmptyCollectionUnsafe(key)
 	}
 
 	tenant.usedBytes -= freedBytes
@@ -117,6 +122,11 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	if db.wrongTypeUnsafe(key, TypeSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	set, ok := db.setKeys[key]
 	if !ok {
@@ -154,6 +164,11 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
+	if db.wrongTypeUnsafe(key, TypeSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
+
 	set, ok := db.setKeys[key]
 	if !ok {
 		conn.WriteInt(0)
@@ -183,6 +198,11 @@ func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	if db.wrongTypeUnsafe(key, TypeSet) {
+		conn.WriteError(ErrMsgWrongType)
+		return
+	}
 
 	set, ok := db.setKeys[key]
 	if !ok {

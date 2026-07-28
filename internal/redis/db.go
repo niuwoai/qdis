@@ -30,6 +30,12 @@ type RedisDB struct {
 	sortedsetKeys map[string]SortedSet
 	streamKeys    map[string]*Stream
 	ttl           map[string]time.Time
+
+	// SCAN 游标索引：order 保存 key 的迭代顺序，游标即其下标；
+	// orderPos 是反向索引，让删除保持 O(1)。二者由 setKeyTypeUnsafe /
+	// unlinkKeyOrderUnsafe 统一维护，必须与 keys 保持同步。
+	order    []string
+	orderPos map[string]int
 }
 
 // newRedisDB 创建新的逻辑数据库
@@ -44,6 +50,7 @@ func newRedisDB(tenant *TenantStore) *RedisDB {
 		sortedsetKeys: make(map[string]SortedSet),
 		streamKeys:    make(map[string]*Stream),
 		ttl:           make(map[string]time.Time),
+		orderPos:      make(map[string]int),
 	}
 }
 
@@ -106,27 +113,27 @@ func (db *RedisDB) estimateKeyMemoryUnsafe(key string) int64 {
 		return 0
 	}
 	switch typ {
-	case "string":
+	case TypeString:
 		if val, ok := db.stringKeys[key]; ok {
 			return db.tenant.EstimateMemory(key, val)
 		}
-	case "hash":
+	case TypeHash:
 		if hash, ok := db.hashKeys[key]; ok {
 			return db.tenant.EstimateMemory(key, hash)
 		}
-	case "list":
+	case TypeList:
 		if list, ok := db.listKeys[key]; ok {
 			return db.tenant.EstimateMemory(key, list)
 		}
-	case "set":
+	case TypeSet:
 		if set, ok := db.setKeys[key]; ok {
 			return db.tenant.EstimateMemory(key, set)
 		}
-	case "zset":
+	case TypeZSet:
 		if zset, ok := db.sortedsetKeys[key]; ok {
 			return db.tenant.EstimateMemory(key, zset)
 		}
-	case "stream":
+	case TypeStream:
 		if stream, ok := db.streamKeys[key]; ok {
 			var size int64
 			size += int64(len(key)) + 64
@@ -150,21 +157,22 @@ func (db *RedisDB) deleteKeyUnsafe(key string) bool {
 	}
 	freedBytes := db.estimateKeyMemoryUnsafe(key)
 	switch typ {
-	case "string":
+	case TypeString:
 		delete(db.stringKeys, key)
-	case "hash":
+	case TypeHash:
 		delete(db.hashKeys, key)
-	case "list":
+	case TypeList:
 		delete(db.listKeys, key)
-	case "set":
+	case TypeSet:
 		delete(db.setKeys, key)
-	case "zset":
+	case TypeZSet:
 		delete(db.sortedsetKeys, key)
-	case "stream":
+	case TypeStream:
 		delete(db.streamKeys, key)
 	}
 	delete(db.keys, key)
 	delete(db.ttl, key)
+	db.unlinkKeyOrderUnsafe(key)
 	db.tenant.usedBytes -= freedBytes
 	if db.tenant.usedBytes < 0 {
 		db.tenant.usedBytes = 0
@@ -201,7 +209,12 @@ func (db *RedisDB) GetSortedsetKeys() map[string]SortedSet     { return db.sorte
 func (db *RedisDB) GetStreamKeys() map[string]*Stream          { return db.streamKeys }
 func (db *RedisDB) GetTTL() map[string]time.Time               { return db.ttl }
 
-func (db *RedisDB) SetKeys(keys map[string]string)              { db.keys = keys }
+// SetKeys 覆盖整个 keyspace 并重建 SCAN 迭代索引（持久化恢复用）。
+func (db *RedisDB) SetKeys(keys map[string]string) {
+	db.keys = keys
+	db.rebuildKeyOrderUnsafe()
+}
+
 func (db *RedisDB) SetStringKeys(m map[string]string)           { db.stringKeys = m }
 func (db *RedisDB) SetHashKeys(m map[string]map[string]string)  { db.hashKeys = m }
 func (db *RedisDB) SetListKeys(m map[string][]string)           { db.listKeys = m }
