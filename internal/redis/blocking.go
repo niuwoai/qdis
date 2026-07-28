@@ -38,7 +38,9 @@ func newListWaiter(dbIndex int, keys []string) *listWaiter {
 }
 
 // register 把等待者按 FIFO 追加到它关心的每个 key 的队尾。
-// 调用方必须已持有 tenant 写锁。
+//
+// 调用方必须已持有 tenant 写锁，且必须与「列表为空」的判定处在**同一次持锁**内。
+// 分两次加锁会留下缝隙，恰好落在缝隙里的 push 不会唤醒任何人。
 func (r *blockingRegistry) register(w *listWaiter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -130,8 +132,8 @@ func (s *Server) blockingPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 		return
 	}
 
-	attempt := func() (*blockingPopResult, bool, string) {
-		return s.tryPopFromAny(tenant, db, keys, front)
+	attempt := func(waiter *listWaiter) (*blockingPopResult, bool, string) {
+		return s.tryPopFromAny(tenant, db, keys, front, waiter)
 	}
 	result, errMsg := s.waitForList(conn, tenant, db, keys, timeout, attempt)
 	if errMsg != "" {
@@ -183,8 +185,8 @@ func (s *Server) blockingMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		return
 	}
 
-	attempt := func() (*blockingPopResult, bool, string) {
-		return s.tryMoveBetweenLists(tenant, db, srcKey, dstKey, fromFront, toFront)
+	attempt := func(waiter *listWaiter) (*blockingPopResult, bool, string) {
+		return s.tryMoveBetweenLists(tenant, db, srcKey, dstKey, fromFront, toFront, waiter)
 	}
 	result, errMsg := s.waitForList(conn, tenant, db, []string{srcKey}, timeout, attempt)
 	if errMsg != "" {
@@ -211,7 +213,7 @@ func (s *Server) waitForList(
 	db *RedisDB,
 	keys []string,
 	timeout time.Duration,
-	attempt func() (*blockingPopResult, bool, string),
+	attempt func(waiter *listWaiter) (*blockingPopResult, bool, string),
 ) (*blockingPopResult, string) {
 	// MULTI 内不阻塞：Redis 语义是立刻按非阻塞版本返回，
 	// 否则整个事务会连同租户屏障一起卡住。
@@ -219,7 +221,7 @@ func (s *Server) waitForList(
 	// 这里直接调 attempt 而不走 attemptWithLocks：EXEC 已经持有事务屏障的
 	// 写锁与 AOF 顺序锁，再取一次读锁会自锁（Go 的 RWMutex 不可重入）。
 	if tx := getConnCtx(conn).tx; tx != nil && tx.inMulti {
-		result, ok, errMsg := attempt()
+		result, ok, errMsg := attempt(nil)
 		if errMsg != "" {
 			return nil, errMsg
 		}
@@ -268,7 +270,7 @@ func (s *Server) waitForList(
 func (s *Server) attemptWithLocks(
 	tenant *TenantStore,
 	db *RedisDB,
-	attempt func() (*blockingPopResult, bool, string),
+	attempt func(waiter *listWaiter) (*blockingPopResult, bool, string),
 	waiter *listWaiter,
 ) (*blockingPopResult, bool, string) {
 	tenant.txMu.RLock()
@@ -281,18 +283,13 @@ func (s *Server) attemptWithLocks(
 		defer tenant.aofMu.Unlock()
 	}
 
-	result, ok, errMsg := attempt()
+	// waiter 交给 attempt：注册必须与「判空」在同一次持锁内完成，
+	// 在这里补一次 Lock 会留下缝隙，落在缝隙里的 push 不会唤醒任何人。
+	result, ok, errMsg := attempt(waiter)
 	if errMsg != "" {
 		return nil, false, errMsg
 	}
 	if !ok {
-		if waiter != nil {
-			// 仍在 tenant 写锁语义下注册：attempt 内部已完成判空，
-			// 这里紧接着注册，中间不会有别的 goroutine 改动列表
-			tenant.mu.Lock()
-			tenant.blocking.register(waiter)
-			tenant.mu.Unlock()
-		}
 		return nil, false, ""
 	}
 	return result, true, ""
@@ -300,7 +297,7 @@ func (s *Server) attemptWithLocks(
 
 // tryPopFromAny 按参数顺序尝试从第一个非空列表弹出一个元素。
 // 调用方需已按锁序持有 AOF 相关锁。
-func (s *Server) tryPopFromAny(tenant *TenantStore, db *RedisDB, keys []string, front bool) (*blockingPopResult, bool, string) {
+func (s *Server) tryPopFromAny(tenant *TenantStore, db *RedisDB, keys []string, front bool, waiter *listWaiter) (*blockingPopResult, bool, string) {
 	tenant.mu.Lock()
 
 	for _, key := range keys {
@@ -332,12 +329,16 @@ func (s *Server) tryPopFromAny(tenant *TenantStore, db *RedisDB, keys []string, 
 		return &blockingPopResult{key: key, value: value}, true, ""
 	}
 
+	// 全部为空：在同一次持锁内登记等待，之后到来的 push 必然能看到它
+	if waiter != nil {
+		tenant.blocking.register(waiter)
+	}
 	tenant.mu.Unlock()
 	return nil, false, ""
 }
 
 // tryMoveBetweenLists 尝试执行一次 LMOVE，源为空时返回未命中。
-func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, dstKey string, fromFront, toFront bool) (*blockingPopResult, bool, string) {
+func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, dstKey string, fromFront, toFront bool, waiter *listWaiter) (*blockingPopResult, bool, string) {
 	tenant.mu.Lock()
 
 	db.expireIfNeededUnsafe(srcKey)
@@ -349,6 +350,9 @@ func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, d
 
 	src, exists := db.listKeys[srcKey]
 	if !exists || src.Len() == 0 {
+		if waiter != nil {
+			tenant.blocking.register(waiter)
+		}
 		tenant.mu.Unlock()
 		return nil, false, ""
 	}
