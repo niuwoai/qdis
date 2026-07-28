@@ -410,8 +410,8 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 
 	// 事务屏障读锁：与 EXEC 的写锁互斥，保证事务内的命令之间不会插入其他连接
 	// 的命令。无竞争时开销实测低于测量噪声（< 5%）。
-	tenant.txMu.RLock()
-	defer tenant.txMu.RUnlock()
+	txShard := tenant.txMu.RLock(cctx.id)
+	defer tenant.txMu.RUnlock(txShard)
 
 	// 检查 QPS（SUBSCRIBE 类命令跳过，避免阻塞订阅模式）
 	if command != "SUBSCRIBE" && command != "UNSUBSCRIBE" && command != "PSUBSCRIBE" && command != "PUNSUBSCRIBE" {

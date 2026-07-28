@@ -273,8 +273,10 @@ func (s *Server) attemptWithLocks(
 	attempt func(waiter *listWaiter) (*blockingPopResult, bool, string),
 	waiter *listWaiter,
 ) (*blockingPopResult, bool, string) {
-	tenant.txMu.RLock()
-	defer tenant.txMu.RUnlock()
+	// 阻塞命令频率低，固定用 0 号片即可：读者持任意一片都与 EXEC 正确互斥，
+	// 分片只是性能手段，不影响互斥语义
+	txShard := tenant.txMu.RLock(0)
+	defer tenant.txMu.RUnlock(txShard)
 
 	if s.aof != nil {
 		s.aof.RLock()

@@ -38,9 +38,9 @@ type TenantStore struct {
 
 	CreatedAt time.Time
 
-	// txMu 是事务屏障：普通命令持读锁，EXEC 持写锁，
+	// txMu 是事务屏障：普通命令持读锁，EXEC 持写锁（锁全部分片），
 	// 从而保证事务内的命令之间不会插入其他连接的命令。
-	txMu sync.RWMutex
+	txMu txBarrier
 
 	// watch 维护 WATCH 的反向索引
 	watch watchRegistry
