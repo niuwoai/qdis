@@ -79,5 +79,6 @@ func main() {
 	logger.Info("shutting down...")
 	redisSrv.Stop()
 	apiSrv.Stop()
-	rdb.Stop() // 显式调用，不依赖 defer；确保快照在进程退出前保存
+	rdb.Stop()      // 显式调用，不依赖 defer；确保快照在进程退出前保存
+	manager.Close() // 停止后台过期回收
 }

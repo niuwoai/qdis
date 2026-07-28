@@ -2,6 +2,7 @@ package redis
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -14,12 +15,15 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	key := args[0]
 	field := args[1]
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteNull()
 		return
 	}
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 	if db.wrongTypeUnsafe(key, TypeHash) {
 		conn.WriteError(ErrMsgWrongType)
 		return
@@ -79,7 +83,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
+	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -101,12 +105,15 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 	key := args[0]
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteArray(0)
 		return
 	}
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 	if db.wrongTypeUnsafe(key, TypeHash) {
 		conn.WriteError(ErrMsgWrongType)
 		return
@@ -132,12 +139,10 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	key := args[0]
 	fields := args[1:]
-	if db.CheckAndDeleteExpired(key) {
-		conn.WriteInt(0)
-		return
-	}
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
+
+	db.expireIfNeededUnsafe(key)
 	if db.wrongTypeUnsafe(key, TypeHash) {
 		conn.WriteError(ErrMsgWrongType)
 		return
@@ -216,7 +221,7 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	newSize := int64(len(field) + len(newVal))
 	delta := newSize - oldSize
 
-	if tenant.usedBytes+delta > tenant.memoryLimit {
+	if tenant.usedBytes+delta > tenant.memoryLimit.Load() {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}

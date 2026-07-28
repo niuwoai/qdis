@@ -247,12 +247,15 @@ func (s *Server) cmdType(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 	key := args[0]
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteString("none")
 		return
 	}
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 	typ, exists := db.keys[key]
 	if !exists {
 		conn.WriteString("none")

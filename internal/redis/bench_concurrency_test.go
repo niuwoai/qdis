@@ -1,0 +1,150 @@
+package redis
+
+import (
+	"strconv"
+	"testing"
+)
+
+// 并发基准：衡量单个租户在多核下的命令吞吐。
+//
+// 这组基准是 P1 并发改造的验收依据，长期保留用于发现性能回归。
+// 关注点不是绝对数值（受机器影响大），而是 **-cpu 1 与 -cpu 8 的比值**：
+// 理想情况下读命令应随核数接近线性提升，若 8 核反而更慢，说明存在锁护航。
+//
+// 运行：
+//
+//	go test ./internal/redis -run XXX -bench Concurrent -cpu 1,2,4,8 -benchtime 300ms
+
+// benchServer 构造一个不受配额干扰的租户（限额调到足够大）
+func benchServer(b *testing.B) (*Server, *TenantStore, *RedisDB) {
+	b.Helper()
+	m := NewTenantManager()
+	if err := m.CreateTenant("bench", "p", 1<<40, 1<<30, 1<<30); err != nil {
+		b.Fatalf("创建租户失败: %v", err)
+	}
+	tenant, err := m.GetTenant("bench")
+	if err != nil {
+		b.Fatalf("获取租户失败: %v", err)
+	}
+	b.Cleanup(func() { _ = m.DeleteTenant("bench") })
+	return NewServer(":0", m), tenant, tenant.GetDB(0)
+}
+
+// execFull 走与线上一致的完整路径：先限流计数，再执行命令。
+// 只调 routeCommand 会漏掉 CheckQPS/CheckTPS 的锁开销，而那正是热点之一。
+func execFull(s *Server, tenant *TenantStore, db *RedisDB, conn *benchDiscardConn, write bool, cmd string, args ...string) {
+	if tenant.CheckQPS() != nil {
+		return
+	}
+	if write && tenant.CheckTPS() != nil {
+		return
+	}
+	s.routeCommand(conn, tenant, db, cmd, args)
+}
+
+// benchDiscardConn 丢弃所有响应，避免把编码开销算进基准
+type benchDiscardConn struct{ replayConn }
+
+func BenchmarkConcurrentGET(b *testing.B) {
+	s, tenant, db := benchServer(b)
+	seed := &benchDiscardConn{}
+	for i := 0; i < 100; i++ {
+		s.routeCommand(seed, tenant, db, "SET", []string{"key:" + strconv.Itoa(i), "value"})
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		conn := &benchDiscardConn{}
+		i := 0
+		for pb.Next() {
+			execFull(s, tenant, db, conn, false, "GET", "key:"+strconv.Itoa(i%100))
+			i++
+		}
+	})
+}
+
+func BenchmarkConcurrentSET(b *testing.B) {
+	s, tenant, db := benchServer(b)
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		conn := &benchDiscardConn{}
+		i := 0
+		for pb.Next() {
+			execFull(s, tenant, db, conn, true, "SET", "key:"+strconv.Itoa(i%1000), "value")
+			i++
+		}
+	})
+}
+
+// BenchmarkConcurrentMixed 模拟更接近真实的 9 读 1 写
+func BenchmarkConcurrentMixed(b *testing.B) {
+	s, tenant, db := benchServer(b)
+	seed := &benchDiscardConn{}
+	for i := 0; i < 1000; i++ {
+		s.routeCommand(seed, tenant, db, "SET", []string{"key:" + strconv.Itoa(i), "value"})
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		conn := &benchDiscardConn{}
+		i := 0
+		for pb.Next() {
+			key := "key:" + strconv.Itoa(i%1000)
+			if i%10 == 0 {
+				execFull(s, tenant, db, conn, true, "SET", key, "value")
+			} else {
+				execFull(s, tenant, db, conn, false, "GET", key)
+			}
+			i++
+		}
+	})
+}
+
+// BenchmarkConcurrentGETWithTTL 覆盖带 TTL 的读：过期判定曾经强制走独占写锁
+func BenchmarkConcurrentGETWithTTL(b *testing.B) {
+	s, tenant, db := benchServer(b)
+	seed := &benchDiscardConn{}
+	for i := 0; i < 100; i++ {
+		s.routeCommand(seed, tenant, db, "SET",
+			[]string{"key:" + strconv.Itoa(i), "value", "EX", "3600"})
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		conn := &benchDiscardConn{}
+		i := 0
+		for pb.Next() {
+			execFull(s, tenant, db, conn, false, "GET", "key:"+strconv.Itoa(i%100))
+			i++
+		}
+	})
+}
+
+// BenchmarkManyTenantsIdle 衡量大量空闲租户的常驻开销。
+// 每个租户一个过期清理 goroutine 时，这个基准会随租户数明显劣化。
+func BenchmarkManyTenantsIdle(b *testing.B) {
+	const tenants = 500
+	m := NewTenantManager()
+	for i := 0; i < tenants; i++ {
+		if err := m.CreateTenant("t"+strconv.Itoa(i), "p", 1<<30, 1<<30, 1<<30); err != nil {
+			b.Fatalf("创建租户失败: %v", err)
+		}
+	}
+	b.Cleanup(func() {
+		for i := 0; i < tenants; i++ {
+			_ = m.DeleteTenant("t" + strconv.Itoa(i))
+		}
+	})
+
+	s := NewServer(":0", m)
+	tenant, _ := m.GetTenant("t0")
+	db := tenant.GetDB(0)
+	conn := &benchDiscardConn{}
+	s.routeCommand(conn, tenant, db, "SET", []string{"k", "v"})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		execFull(s, tenant, db, conn, false, "GET", "k")
+	}
+}

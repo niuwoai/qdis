@@ -326,12 +326,18 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	db := tenant.GetDB(getSelectedDB(conn))
 	tracked := &trackingConn{Conn: conn}
 	if s.aof != nil && isPersistentWriteCommand(command) {
-		s.aof.Lock()
-		defer s.aof.Unlock()
+		// 顺序屏障读锁只挡控制面变更，不同租户的写命令可以并行通过；
+		// 本租户的顺序由 aofMu 保证。此前这里用的是全局互斥锁，
+		// 开启 AOF 后所有租户的写命令会被排成一队。
+		s.aof.RLock()
+		defer s.aof.RUnlock()
+		tenant.aofMu.Lock()
+		defer tenant.aofMu.Unlock()
+
 		s.routeCommand(tracked, tenant, db, command, args)
 		if !tracked.hadError {
 			aofCmd, aofArgs := normalizeForAOF(command, args)
-			if err := s.aof.AppendRedisLocked(instanceID, getSelectedDB(conn), aofCmd, aofArgs); err != nil {
+			if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), aofCmd, aofArgs); err != nil {
 				logger.Error("failed to append AOF", "error", err, "instance_id", instanceID, "command", aofCmd)
 			}
 		}

@@ -10,12 +10,15 @@ import (
 	"github.com/tidwall/redcon"
 )
 
-// AOFLogger 记录成功写命令与租户控制变更。
+// AOFLogger 记录成功的写命令。
+//
+// RLock/RUnlock 是顺序屏障的读锁：它只与控制面变更（建/删/改租户、rewrite）
+// 互斥，不同租户的数据命令可以同时持有。单个租户内部的顺序由
+// TenantStore.aofMu 保证，不依赖这里。
 type AOFLogger interface {
-	Lock()
-	Unlock()
+	RLock()
+	RUnlock()
 	AppendRedis(instanceID string, db int, command string, args []string) error
-	AppendRedisLocked(instanceID string, db int, command string, args []string) error
 }
 
 // ReplayCommand 回放一条 Redis 写命令。

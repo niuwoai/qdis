@@ -1,6 +1,8 @@
 package redis
 
 import (
+	"time"
+
 	"github.com/tidwall/redcon"
 )
 
@@ -42,7 +44,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
+	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -114,14 +116,15 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 
 	key := args[0]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteArray(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeSet) {
 		conn.WriteError(ErrMsgWrongType)
@@ -155,14 +158,15 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 	key := args[0]
 	member := args[1]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteInt(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeSet) {
 		conn.WriteError(ErrMsgWrongType)
@@ -191,13 +195,15 @@ func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 
 	key := args[0]
 
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteInt(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeSet) {
 		conn.WriteError(ErrMsgWrongType)

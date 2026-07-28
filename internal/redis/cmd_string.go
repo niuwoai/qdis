@@ -123,7 +123,7 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 
 	oldSize := db.estimateKeyMemoryUnsafe(key)
 	newSize := tenant.EstimateMemory(key, value)
-	if tenant.usedBytes+newSize-oldSize > tenant.memoryLimit {
+	if tenant.usedBytes+newSize-oldSize > tenant.memoryLimit.Load() {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -196,7 +196,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	}
 
 	newSize := tenant.EstimateMemory(key, value)
-	if tenant.usedBytes+newSize > tenant.memoryLimit {
+	if tenant.usedBytes+newSize > tenant.memoryLimit.Load() {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -245,13 +245,16 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 	}
 
 	key := args[0]
-	if db.CheckAndDeleteExpired(key) {
-		conn.WriteNull()
-		return
-	}
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
+		conn.WriteNull()
+		return
+	}
 
 	if db.wrongTypeUnsafe(key, TypeString) {
 		conn.WriteError(ErrMsgWrongType)
@@ -317,7 +320,7 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 
 	newVal := strconv.FormatInt(val, 10)
 	newSize := tenant.EstimateMemory(key, newVal)
-	if tenant.usedBytes+newSize-oldSize > tenant.memoryLimit {
+	if tenant.usedBytes+newSize-oldSize > tenant.memoryLimit.Load() {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -421,7 +424,7 @@ func (s *Server) cmdMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	for key, value := range updates {
 		totalDelta += tenant.EstimateMemory(key, value) - db.estimateKeyMemoryUnsafe(key)
 	}
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
+	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}

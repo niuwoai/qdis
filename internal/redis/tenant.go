@@ -3,6 +3,7 @@ package redis
 import (
 	"crypto/subtle"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,37 +17,36 @@ type TenantStore struct {
 	dbs [NumDBs]*RedisDB // 16 个逻辑数据库
 
 	// 多租户扩展
-	InstanceID     string
-	Password       string
-	usedBytes      int64
-	memoryLimit    int64
-	qpsLimit       int
-	qpsCounter     int
-	qpsWindow      time.Time
-	tpsLimit       int
-	tpsCounter     int
-	tpsWindow      time.Time
-	CreatedAt      time.Time
-	stopCh         chan struct{}
-	stopOnce       sync.Once  // 确保 stopCh 只关闭一次
-	cleanerStarted bool       // 标记清理 goroutine 是否已启动
-	cleanerMu      sync.Mutex // 保护 cleanerStarted
+	InstanceID string
+	Password   string
+	usedBytes  int64 // 由 ts.mu 写锁保护，读取走 GetUsedBytes
+
+	// 配额与限流计数均为原子量：它们在每条命令的最前面被读写，
+	// 一旦挂到 ts.mu 上，只读命令也会退化成互斥执行。
+	memoryLimit atomic.Int64
+	qpsLimit    atomic.Int64
+	tpsLimit    atomic.Int64
+	qps         rateCounter
+	tps         rateCounter
+
+	CreatedAt time.Time
+
+	// aofMu 串行化本租户「执行命令 + 追加 AOF」，保证落盘顺序与内存变更顺序
+	// 一致。按租户而非全局加锁：重放按 instanceID 分派，租户之间的相对顺序
+	// 不影响任何一个租户的最终状态。
+	aofMu sync.Mutex
 }
 
 // NewTenantStore 创建新的租户存储
 func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) *TenantStore {
-	now := time.Now()
 	ts := &TenantStore{
-		InstanceID:  instanceID,
-		Password:    password,
-		memoryLimit: memoryLimit,
-		qpsLimit:    qpsLimit,
-		qpsWindow:   now,
-		tpsLimit:    tpsLimit,
-		tpsWindow:   now,
-		CreatedAt:   now,
-		stopCh:      make(chan struct{}),
+		InstanceID: instanceID,
+		Password:   password,
+		CreatedAt:  time.Now(),
 	}
+	ts.memoryLimit.Store(memoryLimit)
+	ts.qpsLimit.Store(int64(qpsLimit))
+	ts.tpsLimit.Store(int64(tpsLimit))
 	for i := 0; i < NumDBs; i++ {
 		ts.dbs[i] = newRedisDB(ts)
 	}
@@ -69,46 +69,6 @@ func (ts *TenantStore) CheckPassword(pwd string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(ts.Password), []byte(pwd)) == 1
-}
-
-// cleanExpiredKeys 清理所有 16 个数据库的过期键
-func (ts *TenantStore) cleanExpiredKeys() {
-	for i := 0; i < NumDBs; i++ {
-		ts.dbs[i].cleanExpiredKeysUnsafe()
-	}
-}
-
-// StartExpirationCleaner 启动后台清理 goroutine
-func (ts *TenantStore) StartExpirationCleaner() {
-	ts.cleanerMu.Lock()
-	defer ts.cleanerMu.Unlock()
-
-	// 防止重复启动 goroutine
-	if ts.cleanerStarted {
-		return
-	}
-
-	ts.cleanerStarted = true
-	go func() {
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				ts.cleanExpiredKeys()
-			case <-ts.stopCh:
-				return
-			}
-		}
-	}()
-}
-
-// StopExpirationCleaner 停止后台清理 goroutine
-func (ts *TenantStore) StopExpirationCleaner() {
-	ts.stopOnce.Do(func() {
-		close(ts.stopCh)
-	})
 }
 
 // EstimateMemory 估算内存使用（key + value + 固定开销）
@@ -171,62 +131,35 @@ func (ts *TenantStore) GetUsedBytes() int64 {
 	return ts.usedBytes
 }
 
+// 配额是原子量，读写都不需要持有 tenant 锁。
+// Unsafe 后缀的变体保留下来是为了兼容既有调用方（持久化路径在锁内调用）。
+
 // GetMemoryLimit 获取内存限制
-func (ts *TenantStore) GetMemoryLimit() int64 {
-	ts.mu.RLock()
-	defer ts.mu.RUnlock()
-	return ts.MemoryLimitUnsafe()
-}
+func (ts *TenantStore) GetMemoryLimit() int64 { return ts.memoryLimit.Load() }
 
 // GetQPSLimit 获取 QPS 限制
-func (ts *TenantStore) GetQPSLimit() int {
-	ts.mu.RLock()
-	defer ts.mu.RUnlock()
-	return ts.QPSLimitUnsafe()
-}
+func (ts *TenantStore) GetQPSLimit() int { return int(ts.qpsLimit.Load()) }
 
 // GetTPSLimit 获取 TPS 限制
-func (ts *TenantStore) GetTPSLimit() int {
-	ts.mu.RLock()
-	defer ts.mu.RUnlock()
-	return ts.TPSLimitUnsafe()
-}
+func (ts *TenantStore) GetTPSLimit() int { return int(ts.tpsLimit.Load()) }
 
-// MemoryLimitUnsafe 返回内存限制，调用方必须已持有 tenant 锁。
-func (ts *TenantStore) MemoryLimitUnsafe() int64 {
-	return ts.memoryLimit
-}
+// MemoryLimitUnsafe 返回内存限制。
+func (ts *TenantStore) MemoryLimitUnsafe() int64 { return ts.memoryLimit.Load() }
 
-// QPSLimitUnsafe 返回 QPS 限制，调用方必须已持有 tenant 锁。
-func (ts *TenantStore) QPSLimitUnsafe() int {
-	return ts.qpsLimit
-}
+// QPSLimitUnsafe 返回 QPS 限制。
+func (ts *TenantStore) QPSLimitUnsafe() int { return int(ts.qpsLimit.Load()) }
 
-// TPSLimitUnsafe 返回 TPS 限制，调用方必须已持有 tenant 锁。
-func (ts *TenantStore) TPSLimitUnsafe() int {
-	return ts.tpsLimit
-}
+// TPSLimitUnsafe 返回 TPS 限制。
+func (ts *TenantStore) TPSLimitUnsafe() int { return int(ts.tpsLimit.Load()) }
 
 // SetMemoryLimit 设置内存限制
-func (ts *TenantStore) SetMemoryLimit(limit int64) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.memoryLimit = limit
-}
+func (ts *TenantStore) SetMemoryLimit(limit int64) { ts.memoryLimit.Store(limit) }
 
 // SetQPSLimit 设置 QPS 限制
-func (ts *TenantStore) SetQPSLimit(limit int) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.qpsLimit = limit
-}
+func (ts *TenantStore) SetQPSLimit(limit int) { ts.qpsLimit.Store(int64(limit)) }
 
 // SetTPSLimit 设置 TPS 限制
-func (ts *TenantStore) SetTPSLimit(limit int) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.tpsLimit = limit
-}
+func (ts *TenantStore) SetTPSLimit(limit int) { ts.tpsLimit.Store(int64(limit)) }
 
 // SetPassword 设置密码
 func (ts *TenantStore) SetPassword(pwd string) {
@@ -260,12 +193,25 @@ func (ts *TenantStore) Flush() {
 type TenantManager struct {
 	mu      sync.RWMutex
 	tenants map[string]*TenantStore
+
+	collector *expirationCollector
 }
 
-// NewTenantManager 创建租户管理器
+// NewTenantManager 创建租户管理器并启动全局过期回收器。
+// 调用方应在退出前调用 Close 停止回收 goroutine。
 func NewTenantManager() *TenantManager {
-	return &TenantManager{
+	tm := &TenantManager{
 		tenants: make(map[string]*TenantStore),
+	}
+	tm.collector = newExpirationCollector(tm)
+	tm.collector.start()
+	return tm
+}
+
+// Close 停止后台过期回收，供进程退出时调用。
+func (tm *TenantManager) Close() {
+	if tm.collector != nil {
+		tm.collector.stop()
 	}
 }
 
@@ -278,9 +224,7 @@ func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit i
 		return ErrTenantExists
 	}
 
-	tenant := NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
-	tenant.StartExpirationCleaner()
-	tm.tenants[instanceID] = tenant
+	tm.tenants[instanceID] = NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
 	return nil
 }
 
@@ -301,13 +245,9 @@ func (tm *TenantManager) DeleteTenant(instanceID string) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	tenant, exists := tm.tenants[instanceID]
-	if !exists {
+	if _, exists := tm.tenants[instanceID]; !exists {
 		return ErrTenantNotFound
 	}
-
-	// 停止后台清理 goroutine，避免泄漏
-	tenant.StopExpirationCleaner()
 	delete(tm.tenants, instanceID)
 	return nil
 }
@@ -357,7 +297,6 @@ func (tm *TenantManager) GetTotalQPS() int {
 func (tm *TenantManager) SetTenant(tenant *TenantStore) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	tenant.StartExpirationCleaner()
 	tm.tenants[tenant.InstanceID] = tenant
 }
 

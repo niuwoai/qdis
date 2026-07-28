@@ -3,6 +3,7 @@ package redis
 import (
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -58,7 +59,7 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
+	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -99,14 +100,15 @@ func (s *Server) cmdZRange(conn redcon.Conn, db *RedisDB, args []string) {
 		withScores = true
 	}
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteArray(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeZSet) {
 		conn.WriteError(ErrMsgWrongType)
@@ -185,14 +187,10 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	key := args[0]
 	members := args[1:]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
-		conn.WriteInt(0)
-		return
-	}
-
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
+
+	db.expireIfNeededUnsafe(key)
 
 	if db.wrongTypeUnsafe(key, TypeZSet) {
 		conn.WriteError(ErrMsgWrongType)
@@ -237,14 +235,15 @@ func (s *Server) cmdZCard(conn redcon.Conn, db *RedisDB, args []string) {
 
 	key := args[0]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteInt(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeZSet) {
 		conn.WriteError(ErrMsgWrongType)

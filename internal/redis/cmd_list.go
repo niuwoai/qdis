@@ -2,6 +2,7 @@ package redis
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -33,7 +34,7 @@ func (s *Server) cmdLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		totalDelta += int64(len(val))
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
+	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -79,7 +80,7 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		totalDelta += int64(len(val))
 	}
 
-	if tenant.usedBytes+totalDelta > tenant.memoryLimit {
+	if tenant.usedBytes+totalDelta > tenant.memoryLimit.Load() {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -104,14 +105,10 @@ func (s *Server) cmdLPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	key := args[0]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
-		conn.WriteNull()
-		return
-	}
-
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
+
+	db.expireIfNeededUnsafe(key)
 
 	if db.wrongTypeUnsafe(key, TypeList) {
 		conn.WriteError(ErrMsgWrongType)
@@ -150,14 +147,10 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	key := args[0]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
-		conn.WriteNull()
-		return
-	}
-
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
+
+	db.expireIfNeededUnsafe(key)
 
 	if db.wrongTypeUnsafe(key, TypeList) {
 		conn.WriteError(ErrMsgWrongType)
@@ -207,14 +200,15 @@ func (s *Server) cmdLRange(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteArray(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeList) {
 		conn.WriteError(ErrMsgWrongType)
@@ -267,14 +261,15 @@ func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 
 	key := args[0]
 
-	// 检查是否过期
-	if db.CheckAndDeleteExpired(key) {
+	db.tenant.mu.RLock()
+	defer db.tenant.mu.RUnlock()
+
+	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
+	// 读命令不再为此抢独占锁
+	if db.isKeyExpiredUnsafe(key, time.Now()) {
 		conn.WriteInt(0)
 		return
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
 
 	if db.wrongTypeUnsafe(key, TypeList) {
 		conn.WriteError(ErrMsgWrongType)
