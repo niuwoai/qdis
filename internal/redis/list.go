@@ -333,6 +333,16 @@ func (l *List) Positions(value string, rank, count, maxlen int) []int {
 }
 
 // ToSlice 导出成切片副本，供持久化与内存估算使用。
+// Each 按序遍历全部元素，返回 false 可提前终止。
+// 相比 ToSlice 不产生额外分配，适合内存计量这类热路径上的求和。
+func (l *List) Each(fn func(value string) bool) {
+	for i := 0; i < l.size; i++ {
+		if !fn(l.buf[(l.head+i)%len(l.buf)]) {
+			return
+		}
+	}
+}
+
 func (l *List) ToSlice() []string {
 	if l == nil {
 		return nil

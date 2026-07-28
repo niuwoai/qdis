@@ -80,9 +80,9 @@ func (s *Server) push(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args [
 
 	var delta int64
 	for _, v := range values {
-		delta += int64(len(v))
+		delta += listElementSize(v)
 	}
-	if !tenant.hasRoomUnsafe(delta) {
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -154,7 +154,7 @@ func (s *Server) pop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []
 			break
 		}
 		popped = append(popped, v)
-		freed += int64(len(v))
+		freed += listElementSize(v)
 	}
 
 	s.releaseList(tenant, db, key, list, freed)
@@ -293,7 +293,7 @@ func (s *Server) cmdLSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError("ERR index out of range")
 		return
 	}
-	delta := int64(len(value)) - int64(len(old))
+	delta := listElementSize(value) - listElementSize(old)
 	if delta > 0 && !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
@@ -331,13 +331,15 @@ func (s *Server) cmdLTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 
 	// 裁掉的元素可能在头部也可能在尾部，按前后总量差值计算
 	var freed int64
-	for _, v := range list.ToSlice() {
-		freed += int64(len(v))
-	}
+	list.Each(func(v string) bool {
+		freed += listElementSize(v)
+		return true
+	})
 	list.Trim(start, stop)
-	for _, v := range list.ToSlice() {
-		freed -= int64(len(v))
-	}
+	list.Each(func(v string) bool {
+		freed -= listElementSize(v)
+		return true
+	})
 
 	s.releaseList(tenant, db, key, list, freed)
 	conn.WriteString("OK")
@@ -365,7 +367,7 @@ func (s *Server) cmdLRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	removed := list.Remove(count, value)
-	s.releaseList(tenant, db, key, list, int64(removed)*int64(len(value)))
+	s.releaseList(tenant, db, key, list, int64(removed)*listElementSize(value))
 	conn.WriteInt(removed)
 }
 
@@ -395,8 +397,8 @@ func (s *Server) cmdLInsert(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		return
 	}
 
-	delta := int64(len(value))
-	if !tenant.hasRoomUnsafe(delta) {
+	delta := listElementSize(value)
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}

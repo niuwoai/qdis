@@ -73,9 +73,9 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	for field, value := range updates {
 		oldSize := int64(0)
 		if oldVal, exists := hash[field]; exists {
-			oldSize = int64(len(field) + len(oldVal))
+			oldSize = hashFieldSize(field, oldVal)
 		}
-		newSize := int64(len(field) + len(value))
+		newSize := hashFieldSize(field, value)
 		totalDelta += newSize - oldSize
 
 		if _, exists := hash[field]; !exists {
@@ -83,7 +83,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 
-	if !tenant.hasRoomUnsafe(totalDelta) {
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + totalDelta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -157,7 +157,7 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	var freedBytes int64
 	for _, field := range fields {
 		if val, exists := hash[field]; exists {
-			freedBytes += int64(len(field) + len(val))
+			freedBytes += hashFieldSize(field, val)
 			delete(hash, field)
 			deleted++
 		}
@@ -216,12 +216,12 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	// 计算内存变化
 	oldSize := int64(0)
 	if oldVal, exists := hash[field]; exists {
-		oldSize = int64(len(field) + len(oldVal))
+		oldSize = hashFieldSize(field, oldVal)
 	}
-	newSize := int64(len(field) + len(newVal))
+	newSize := hashFieldSize(field, newVal)
 	delta := newSize - oldSize
 
-	if !tenant.hasRoomUnsafe(delta) {
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}

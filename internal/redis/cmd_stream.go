@@ -102,20 +102,16 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		stream = &Stream{Entries: make([]StreamEntry, 0)}
 	}
 
-	// 估算内存增量
-	var delta int64
-	for k, v := range fields {
-		delta += int64(len(k) + len(v))
-	}
-	delta += 32 // ID 开销
+	// ID 要先生成才能算准条目开销
+	id := generateStreamID(stream)
+	entry := StreamEntry{ID: id, Fields: fields}
+	delta := streamEntrySize(id, fields)
 
-	if !tenant.hasRoomUnsafe(delta) {
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
 
-	id := generateStreamID(stream)
-	entry := StreamEntry{ID: id, Fields: fields}
 	stream.Entries = append(stream.Entries, entry)
 
 	// MAXLEN 裁剪（从头部删除）
@@ -124,10 +120,7 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		var freed int64
 		for i := 0; i < toRemove; i++ {
 			e := stream.Entries[i]
-			freed += int64(len(e.ID))
-			for k, v := range e.Fields {
-				freed += int64(len(k) + len(v))
-			}
+			freed += streamEntrySize(e.ID, e.Fields)
 		}
 		stream.Entries = stream.Entries[toRemove:]
 		delta -= freed

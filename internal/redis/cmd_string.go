@@ -145,13 +145,14 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 	}
 	db.setKeyTypeUnsafe(key, TypeString)
 	db.stringKeys[key] = value
-	db.tenant.usedBytes += newSize
+	// key 的固定成本已由 setKeyTypeUnsafe 计入，这里只加值本身
+	db.tenant.usedBytes += stringValueSize(value)
 
 	switch {
 	case opts.hasExp:
-		db.ttl[key] = opts.expireAt
+		db.setTTLUnsafe(key, opts.expireAt)
 	case hasKeptTTL:
-		db.ttl[key] = keptTTL
+		db.setTTLUnsafe(key, keptTTL)
 	}
 
 	if opts.get {
@@ -203,7 +204,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 
 	db.setKeyTypeUnsafe(key, TypeString)
 	db.stringKeys[key] = value
-	db.tenant.usedBytes += newSize
+	db.tenant.usedBytes += stringValueSize(value)
 	conn.WriteInt(1)
 }
 
@@ -308,7 +309,7 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 			return
 		}
 		val = parsed
-		oldSize = tenant.EstimateMemory(key, strVal)
+		oldSize = stringValueSize(strVal)
 	}
 
 	// 溢出检测：Redis 对越界递增返回错误而不是回绕
@@ -319,8 +320,8 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 	val += delta
 
 	newVal := strconv.FormatInt(val, 10)
-	newSize := tenant.EstimateMemory(key, newVal)
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
+	newSize := stringValueSize(newVal)
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + newSize - oldSize) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -435,7 +436,7 @@ func (s *Server) cmdMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 		db.setKeyTypeUnsafe(key, TypeString)
 		db.stringKeys[key] = value
-		tenant.usedBytes += tenant.EstimateMemory(key, value)
+		tenant.usedBytes += stringValueSize(value)
 	}
 	conn.WriteString("OK")
 }

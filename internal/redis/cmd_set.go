@@ -39,12 +39,12 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	var totalDelta int64
 	for member := range uniqueMembers {
 		if _, exists := set[member]; !exists {
-			totalDelta += int64(len(member))
+			totalDelta += setMemberSize(member)
 			added++
 		}
 	}
 
-	if !tenant.hasRoomUnsafe(totalDelta) {
+	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + totalDelta) {
 		conn.WriteError("ERR memory limit exceeded")
 		return
 	}
@@ -88,7 +88,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	var freedBytes int64
 	for _, member := range members {
 		if _, exists := set[member]; exists {
-			freedBytes += int64(len(member))
+			freedBytes += setMemberSize(member)
 			delete(set, member)
 			removed++
 		}

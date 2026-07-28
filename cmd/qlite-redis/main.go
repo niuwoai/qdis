@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"qlite-redis/config"
@@ -16,6 +17,19 @@ import (
 func main() {
 	cfg := config.Load()
 	logger.Init()
+
+	// 给 Go 运行时设软内存上限。
+	//
+	// 租户配额统计的是「存活堆字节数」，而进程 RSS 通常是它的约 2 倍：
+	// Go 默认 GOGC=100 会让堆增长到存活量的两倍才回收，且不会立刻把空闲页
+	// 还给操作系统。设了 GOMEMLIMIT 后，运行时会在接近上限时加大回收力度，
+	// 把内存压力变成 CPU 开销，而不是等着被 OOM killer 杀掉。
+	//
+	// 容量规划建议：所有租户配额之和不超过 GOMEMLIMIT 的一半。
+	if cfg.GoMemoryLimitBytes > 0 {
+		debug.SetMemoryLimit(cfg.GoMemoryLimitBytes)
+		logger.Info("Go memory limit applied", "bytes", cfg.GoMemoryLimitBytes)
+	}
 
 	redis.ConfigureSecurity(redis.SecurityLimits{
 		MaxConnPerIP:       cfg.MaxConnPerIP,

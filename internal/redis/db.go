@@ -113,47 +113,42 @@ func (db *RedisDB) isKeyExpiredUnsafe(key string, now time.Time) bool {
 	return ok && now.After(expireTime)
 }
 
-// estimateKeyMemoryUnsafe 估算一个已存在 key 的内存占用，调用方必须已持有 tenant 锁。
+// estimateKeyMemoryUnsafe 估算一个已存在 key 的完整内存占用，
+// 包含 key 自身的固定成本、值的成本，以及 TTL 记录的成本。
+// 它是删除时的退款依据，必须与各命令的增量计量同口径，否则账面会漂移。
+// 调用方必须已持有 tenant 锁。
 func (db *RedisDB) estimateKeyMemoryUnsafe(key string) int64 {
 	typ, exists := db.keys[key]
 	if !exists {
 		return 0
 	}
+
+	size := keyBaseSize(key)
+	if _, hasTTL := db.ttl[key]; hasTTL {
+		size += ttlOverheadBytes
+	}
+
 	switch typ {
 	case TypeString:
-		if val, ok := db.stringKeys[key]; ok {
-			return db.tenant.EstimateMemory(key, val)
-		}
+		size += stringValueSize(db.stringKeys[key])
 	case TypeHash:
-		if hash, ok := db.hashKeys[key]; ok {
-			return db.tenant.EstimateMemory(key, hash)
-		}
+		size += hashTotalSize(db.hashKeys[key])
 	case TypeList:
 		if list, ok := db.listKeys[key]; ok {
-			return db.tenant.EstimateMemory(key, list)
+			size += listTotalSize(list)
 		}
 	case TypeSet:
-		if set, ok := db.setKeys[key]; ok {
-			return db.tenant.EstimateMemory(key, set)
-		}
+		size += setTotalSize(db.setKeys[key])
 	case TypeZSet:
 		if zset, ok := db.sortedsetKeys[key]; ok {
-			return db.tenant.EstimateMemory(key, zset)
+			size += zsetTotalSize(zset)
 		}
 	case TypeStream:
 		if stream, ok := db.streamKeys[key]; ok {
-			var size int64
-			size += int64(len(key)) + 64
-			for _, e := range stream.Entries {
-				size += int64(len(e.ID))
-				for k, v := range e.Fields {
-					size += int64(len(k) + len(v))
-				}
-			}
-			return size
+			size += streamTotalSize(stream)
 		}
 	}
-	return int64(len(key)) + 64
+	return size
 }
 
 // deleteKeyUnsafe 删除 key，调用方必须已持有 tenant 写锁

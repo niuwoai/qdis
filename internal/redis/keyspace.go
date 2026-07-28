@@ -51,8 +51,38 @@ func (db *RedisDB) setKeyTypeUnsafe(key, typ string) {
 		db.orderPos[key] = len(db.order)
 		db.order = append(db.order, key)
 		db.lruClock = append(db.lruClock, currentLRUClock())
+		// key 的固定成本在这里一次性计入，命令实现只负责值的增量。
+		// 收费点集中，才不会出现「建 key 时漏记、删 key 时照退」的漂移。
+		db.tenant.usedBytes += keyBaseSize(key)
 	}
 	db.keys[key] = typ
+}
+
+// newKeyBaseCharge 返回创建该 key 还需额外计入的固定成本；已存在则为 0。
+// 命令做配额预检时要带上它，否则新建 key 的开销会绕过上限检查。
+func (db *RedisDB) newKeyBaseCharge(key string) int64 {
+	if _, exists := db.keys[key]; exists {
+		return 0
+	}
+	return keyBaseSize(key)
+}
+
+// setTTLUnsafe 设置过期时间并计入其开销。
+// 调用方必须已持有 tenant 写锁，且 key 必须已存在。
+func (db *RedisDB) setTTLUnsafe(key string, at time.Time) {
+	if _, had := db.ttl[key]; !had {
+		db.tenant.usedBytes += ttlOverheadBytes
+	}
+	db.ttl[key] = at
+}
+
+// clearTTLUnsafe 清除过期时间并退还其开销。
+// 调用方必须已持有 tenant 写锁。
+func (db *RedisDB) clearTTLUnsafe(key string) {
+	if _, had := db.ttl[key]; had {
+		delete(db.ttl, key)
+		db.tenant.usedBytes -= ttlOverheadBytes
+	}
 }
 
 // unlinkKeyOrderUnsafe 把 key 从迭代顺序索引中摘除。
@@ -81,9 +111,17 @@ func (db *RedisDB) unlinkKeyOrderUnsafe(key string) {
 // 必须走这里而不是裸 delete(db.keys, key)：否则 TTL 记录和迭代索引会残留，
 // 前者是内存泄漏，后者会让 SCAN 返回已不存在的 key。
 func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
+	if _, exists := db.keys[key]; !exists {
+		return
+	}
+	// 元素的开销已由调用方退还，这里退的是 key 自身的固定成本与 TTL 记录
+	db.tenant.usedBytes -= keyBaseSize(key)
+	db.clearTTLUnsafe(key)
 	delete(db.keys, key)
-	delete(db.ttl, key)
 	db.unlinkKeyOrderUnsafe(key)
+	if db.tenant.usedBytes < 0 {
+		db.tenant.usedBytes = 0
+	}
 }
 
 // rebuildKeyOrderUnsafe 依据 db.keys 重建迭代顺序索引，用于持久化恢复。

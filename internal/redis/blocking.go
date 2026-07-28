@@ -317,7 +317,7 @@ func (s *Server) tryPopFromAny(tenant *TenantStore, db *RedisDB, keys []string, 
 		} else {
 			value, _ = list.PopBack()
 		}
-		tenant.usedBytes -= int64(len(value))
+		tenant.usedBytes -= listElementSize(value)
 		if tenant.usedBytes < 0 {
 			tenant.usedBytes = 0
 		}

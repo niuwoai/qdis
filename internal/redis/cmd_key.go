@@ -48,7 +48,7 @@ func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 	if seconds > 0 {
-		db.ttl[key] = time.Now().Add(time.Duration(seconds) * time.Second)
+		db.setTTLUnsafe(key, time.Now().Add(time.Duration(seconds)*time.Second))
 		conn.WriteInt(1)
 	} else {
 		db.deleteKeyUnsafe(key)

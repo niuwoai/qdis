@@ -19,6 +19,10 @@ type Config struct {
 	AOFPath             string
 	AOFFsync            string
 
+	// GoMemoryLimitBytes 是交给 Go 运行时的软内存上限（GOMEMLIMIT）；
+	// 0 表示不设置，沿用 Go 的默认行为
+	GoMemoryLimitBytes int64
+
 	// 安全阈值，均按来源 IP 统计；0 表示使用内置默认值
 	MaxConnPerIP       int
 	UnauthCmdPerSec    int
@@ -37,6 +41,8 @@ func Load() *Config {
 		AOFEnabled:          getEnvBool("AOF_ENABLED", false),
 		AOFPath:             getEnv("AOF_PATH", "./appendonly.aof"),
 		AOFFsync:            getEnv("AOF_FSYNC", "everysec"),
+
+		GoMemoryLimitBytes: getEnvInt64("GO_MEMORY_LIMIT_BYTES", 0),
 
 		MaxConnPerIP:       getEnvInt("MAX_CONN_PER_IP", 0),
 		UnauthCmdPerSec:    getEnvInt("UNAUTH_CMD_PER_SEC", 0),
@@ -65,6 +71,15 @@ func getEnvInt(key string, defaultValue int) int {
 	if value := os.Getenv(key); value != "" {
 		if intValue, err := strconv.Atoi(value); err == nil {
 			return intValue
+		}
+	}
+	return defaultValue
+}
+
+func getEnvInt64(key string, defaultValue int64) int64 {
+	if value := os.Getenv(key); value != "" {
+		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+			return parsed
 		}
 	}
 	return defaultValue

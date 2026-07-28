@@ -80,34 +80,26 @@ func (ts *TenantStore) CheckPassword(pwd string) bool {
 	return subtle.ConstantTimeCompare([]byte(ts.Password), []byte(pwd)) == 1
 }
 
-// EstimateMemory 估算内存使用（key + value + 固定开销）
+// EstimateMemory 估算「key + 值」的完整内存占用，口径见 memsize.go。
+//
+// 保留 interface{} 签名是为了兼容既有调用点；新代码优先直接用
+// keyBaseSize 与对应类型的 xxxTotalSize，类型明确、也不用走反射式的类型断言。
 func (ts *TenantStore) EstimateMemory(key string, value interface{}) int64 {
-	var size int64
-	size += int64(len(key))
-	size += 64 // 固定开销
-
+	size := keyBaseSize(key)
 	switch v := value.(type) {
 	case string:
-		size += int64(len(v))
+		size += stringValueSize(v)
 	case map[string]string:
-		for k, val := range v {
-			size += int64(len(k) + len(val))
-		}
+		size += hashTotalSize(v)
 	case *List:
-		for _, s := range v.ToSlice() {
-			size += int64(len(s))
-		}
+		size += listTotalSize(v)
 	case map[string]struct{}:
-		for k := range v {
-			size += int64(len(k))
-		}
+		size += setTotalSize(v)
 	case *SortedSet:
-		v.Each(func(member string, _ float64) bool {
-			size += int64(len(member)) + 8 // 成员名 + float64 分值
-			return true
-		})
+		size += zsetTotalSize(v)
+	case *Stream:
+		size += streamTotalSize(v)
 	}
-
 	return size
 }
 
