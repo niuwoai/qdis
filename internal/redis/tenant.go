@@ -16,7 +16,15 @@ type TenantStore struct {
 	// 多租户扩展
 	InstanceID string
 	Password   string
-	usedBytes  int64 // 由 ts.mu 写锁保护，读取走 GetUsedBytes
+	// usedBytes 由 ts.mu 写锁保护，读取走 GetUsedBytes。
+	//
+	// 约定：不要再为它添加「内部自行加锁」的辅助方法（历史上有过
+	// AddMemory / SubMemory / CheckMemory 三个，均已删除）。
+	// 所有命令处理器都是在已持有 ts.mu 写锁的情况下直接读写这个字段，
+	// 而 Go 的 RWMutex 不可重入——这类方法一旦按其注释暗示的方式
+	// （「写操作前调用」）在处理器内使用，就是立刻自死锁。
+	// 需要在持锁上下文里判断配额时用 hasRoomUnsafe，它同时会触发淘汰。
+	usedBytes int64
 
 	// 配额与限流计数均为原子量：它们在每条命令的最前面被读写，
 	// 一旦挂到 ts.mu 上，只读命令也会退化成互斥执行。
@@ -103,26 +111,9 @@ func (ts *TenantStore) EstimateMemory(key string, value interface{}) int64 {
 	return size
 }
 
-// AddMemory 增加内存使用
-func (ts *TenantStore) AddMemory(bytes int64) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.usedBytes += bytes
-}
-
 // SetUsedBytesUnsafe 设置已使用内存，调用方必须已持有写锁（用于持久化恢复）
 func (ts *TenantStore) SetUsedBytesUnsafe(bytes int64) {
 	ts.usedBytes = bytes
-}
-
-// SubMemory 减少内存使用
-func (ts *TenantStore) SubMemory(bytes int64) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.usedBytes -= bytes
-	if ts.usedBytes < 0 {
-		ts.usedBytes = 0
-	}
 }
 
 // GetUsedBytes 获取已使用内存

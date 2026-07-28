@@ -61,16 +61,6 @@ func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 	}
 }
 
-// GetKeyType 获取 key 的类型
-func (db *RedisDB) GetKeyType(key string) string {
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-	if typ, ok := db.keys[key]; ok {
-		return typ
-	}
-	return ""
-}
-
 // KeyExists 检查 key 是否存在
 func (db *RedisDB) KeyExists(key string) bool {
 	db.tenant.mu.RLock()
@@ -84,16 +74,6 @@ func (db *RedisDB) DeleteKey(key string) bool {
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
 	return db.deleteKeyUnsafe(key)
-}
-
-// IsKeyExpired 检查键是否过期
-func (db *RedisDB) IsKeyExpired(key string) bool {
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-	if expireTime, ok := db.ttl[key]; ok {
-		return time.Now().After(expireTime)
-	}
-	return false
 }
 
 // CheckAndDeleteExpired 检查并删除过期键（调用方需未持锁，内部会加锁）

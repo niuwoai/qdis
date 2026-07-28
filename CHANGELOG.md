@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.0-rc2] - 2026-07-28
+
+### Removed
+- 删除 5 个零调用点且会自死锁的导出方法：`TenantStore.CheckMemory`、
+  `AddMemory`、`SubMemory`、`RedisDB.GetKeyType`、`IsKeyExpired`。
+
+  这几个方法内部自行获取 tenant 锁，而所有命令处理器都是在**已持有该锁**的
+  情况下工作。Go 的 RWMutex 不可重入，因此一旦按注释暗示的方式使用
+  （`CheckMemory` 的注释写的是「写操作前调用」），就会立刻自死锁。
+  它们不只是死代码，是留在代码里的陷阱。
+
+  `CheckMemory` 还有第二层问题：真正的配额闸门是 `hasRoomUnsafe`，它在持锁
+  上下文内工作并会触发淘汰。误用 `CheckMemory` 只判上限不淘汰，在
+  `allkeys-lru` 策略下会返回本不该出现的 OOM 错误。
+
+- 删除 3 个零使用的哨兵错误：`ErrAuthRequired`、`ErrInvalidPassword`
+  （认证失败直接回 RESP 错误文案）、`ErrMemoryLimit`（随 `CheckMemory` 一同移除）。
+
+### Changed
+- 在 `usedBytes` 字段旁写明加锁约定，说明为何不应再为它添加「内部自行加锁」
+  的辅助方法，避免同类陷阱被重新引入。
+
 ## [1.7.0-rc1] - 2026-07-28
 
 ### Changed

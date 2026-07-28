@@ -87,11 +87,3 @@ func (ts *TenantStore) CheckTPS() error {
 func (ts *TenantStore) GetCurrentQPS() int {
 	return ts.qps.current(nowSecond())
 }
-
-// CheckMemory 检查内存限制（写操作前调用）
-func (ts *TenantStore) CheckMemory(delta int64) error {
-	if ts.GetUsedBytes()+delta > ts.memoryLimit.Load() {
-		return ErrMemoryLimit
-	}
-	return nil
-}

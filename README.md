@@ -196,6 +196,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.7.0-rc1
+当前版本：1.7.0-rc2
 
 详见 [CHANGELOG.md](CHANGELOG.md)
