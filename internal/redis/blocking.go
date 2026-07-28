@@ -308,7 +308,7 @@ func (s *Server) tryPopFromAny(tenant *TenantStore, db *RedisDB, keys []string, 
 			tenant.mu.Unlock()
 			return nil, false, ErrMsgWrongType
 		}
-		list, exists := db.listKeys[key]
+		list, exists := db.listVal(key)
 		if !exists || list.Len() == 0 {
 			continue
 		}
@@ -350,7 +350,7 @@ func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, d
 		return nil, false, ErrMsgWrongType
 	}
 
-	src, exists := db.listKeys[srcKey]
+	src, exists := db.listVal(srcKey)
 	if !exists || src.Len() == 0 {
 		if waiter != nil {
 			tenant.blocking.register(waiter)
@@ -368,7 +368,7 @@ func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, d
 
 	dst := src
 	if dstKey != srcKey {
-		if existing, found := db.listKeys[dstKey]; found {
+		if existing, found := db.listVal(dstKey); found {
 			dst = existing
 		} else {
 			dst = NewList()

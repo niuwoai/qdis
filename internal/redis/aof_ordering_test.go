@@ -119,7 +119,7 @@ func TestAOFPreservesPerTenantOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		tenant.mu.RLock()
-		want[name] = tenant.GetDB(0).listKeys["queue"].ToSlice()
+		want[name] = mustList(tenant.GetDB(0), "queue").ToSlice()
 		tenant.mu.RUnlock()
 
 		if got := len(want[name]); got != goroutines*opsPerWorker {
@@ -147,7 +147,7 @@ func TestAOFPreservesPerTenantOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		tenant.mu.RLock()
-		got := tenant.GetDB(0).listKeys["queue"].ToSlice()
+		got := mustList(tenant.GetDB(0), "queue").ToSlice()
 		tenant.mu.RUnlock()
 
 		if len(got) != len(want[name]) {

@@ -29,8 +29,8 @@ const (
 // wrongTypeUnsafe 报告 key 是否已存在且类型与 want 不符。
 // key 不存在时返回 false（可以创建）。调用方必须已持有 tenant 读锁或写锁。
 func (db *RedisDB) wrongTypeUnsafe(key, want string) bool {
-	typ, ok := db.keys[key]
-	return ok && typ != want
+	e, ok := db.entries[key]
+	return ok && e.typ != want
 }
 
 // expireIfNeededUnsafe 惰性过期：key 已过期则删除并返回 true。
@@ -46,22 +46,25 @@ func (db *RedisDB) expireIfNeededUnsafe(key string) bool {
 // setKeyTypeUnsafe 登记 key 及其类型，并维护 SCAN 游标所需的迭代顺序索引。
 // 所有新增 key 都必须经由此函数写入 db.keys，否则 SCAN 会漏掉该 key。
 // 调用方必须已持有 tenant 写锁。
-func (db *RedisDB) setKeyTypeUnsafe(key, typ string) {
-	if _, exists := db.keys[key]; !exists {
-		db.orderPos[key] = len(db.order)
+// 返回条目指针，值的写入由调用方直接在条目上完成。
+func (db *RedisDB) setKeyTypeUnsafe(key, typ string) *entry {
+	e, exists := db.entries[key]
+	if !exists {
+		e = &entry{pos: int32(len(db.order)), lru: currentLRUClock()}
 		db.order = append(db.order, key)
-		db.lruClock = append(db.lruClock, currentLRUClock())
+		db.entries[key] = e
 		// key 的固定成本在这里一次性计入，命令实现只负责值的增量。
 		// 收费点集中，才不会出现「建 key 时漏记、删 key 时照退」的漂移。
 		db.tenant.usedBytes += keyBaseSize(key)
 	}
-	db.keys[key] = typ
+	e.typ = typ
+	return e
 }
 
 // newKeyBaseCharge 返回创建该 key 还需额外计入的固定成本；已存在则为 0。
 // 命令做配额预检时要带上它，否则新建 key 的开销会绕过上限检查。
 func (db *RedisDB) newKeyBaseCharge(key string) int64 {
-	if _, exists := db.keys[key]; exists {
+	if _, exists := db.entries[key]; exists {
 		return 0
 	}
 	return keyBaseSize(key)
@@ -70,17 +73,23 @@ func (db *RedisDB) newKeyBaseCharge(key string) int64 {
 // setTTLUnsafe 设置过期时间并计入其开销。
 // 调用方必须已持有 tenant 写锁，且 key 必须已存在。
 func (db *RedisDB) setTTLUnsafe(key string, at time.Time) {
-	if _, had := db.ttl[key]; !had {
-		db.tenant.usedBytes += ttlOverheadBytes
+	e, ok := db.entries[key]
+	if !ok {
+		return
 	}
-	db.ttl[key] = at
+	if e.expireAt == 0 {
+		db.tenant.usedBytes += ttlOverheadBytes
+		db.ttlKeys[key] = struct{}{}
+	}
+	e.expireAt = at.UnixNano()
 }
 
 // clearTTLUnsafe 清除过期时间并退还其开销。
 // 调用方必须已持有 tenant 写锁。
 func (db *RedisDB) clearTTLUnsafe(key string) {
-	if _, had := db.ttl[key]; had {
-		delete(db.ttl, key)
+	if e, ok := db.entries[key]; ok && e.expireAt != 0 {
+		e.expireAt = 0
+		delete(db.ttlKeys, key)
 		db.tenant.usedBytes -= ttlOverheadBytes
 	}
 }
@@ -88,22 +97,22 @@ func (db *RedisDB) clearTTLUnsafe(key string) {
 // unlinkKeyOrderUnsafe 把 key 从迭代顺序索引中摘除。
 // 采用「尾元素填洞」而非整体前移，保证删除是 O(1)。
 // 调用方必须已持有 tenant 写锁。
-func (db *RedisDB) unlinkKeyOrderUnsafe(key string) {
-	pos, ok := db.orderPos[key]
-	if !ok {
+// 下标直接取自条目自身；被移动的尾部 key 需要一次 map 查找来改写其 pos。
+func (db *RedisDB) unlinkKeyOrderUnsafe(e *entry) {
+	pos := int(e.pos)
+	last := len(db.order) - 1
+	if pos < 0 || pos > last {
 		return
 	}
-	last := len(db.order) - 1
 	if pos != last {
 		moved := db.order[last]
 		db.order[pos] = moved
-		db.orderPos[moved] = pos
-		db.lruClock[pos] = db.lruClock[last]
+		if me, ok := db.entries[moved]; ok {
+			me.pos = int32(pos)
+		}
 	}
 	db.order[last] = ""
 	db.order = db.order[:last]
-	db.lruClock = db.lruClock[:last]
-	delete(db.orderPos, key)
 }
 
 // dropEmptyCollectionUnsafe 在 hash/list/set/zset 被删空后清理 key 的元数据。
@@ -111,31 +120,45 @@ func (db *RedisDB) unlinkKeyOrderUnsafe(key string) {
 // 必须走这里而不是裸 delete(db.keys, key)：否则 TTL 记录和迭代索引会残留，
 // 前者是内存泄漏，后者会让 SCAN 返回已不存在的 key。
 func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
-	if _, exists := db.keys[key]; !exists {
+	e, exists := db.entries[key]
+	if !exists {
 		return
 	}
 	// 元素的开销已由调用方退还，这里退的是 key 自身的固定成本与 TTL 记录
 	db.tenant.usedBytes -= keyBaseSize(key)
-	db.clearTTLUnsafe(key)
-	delete(db.keys, key)
-	db.unlinkKeyOrderUnsafe(key)
+	if e.expireAt != 0 {
+		delete(db.ttlKeys, key)
+		db.tenant.usedBytes -= ttlOverheadBytes
+	}
+	delete(db.entries, key)
+	db.unlinkKeyOrderUnsafe(e)
 	if db.tenant.usedBytes < 0 {
 		db.tenant.usedBytes = 0
 	}
 }
 
-// rebuildKeyOrderUnsafe 依据 db.keys 重建迭代顺序索引，用于持久化恢复。
-// 调用方必须已持有 tenant 写锁。
-func (db *RedisDB) rebuildKeyOrderUnsafe() {
-	db.order = make([]string, 0, len(db.keys))
-	db.orderPos = make(map[string]int, len(db.keys))
-	db.lruClock = make([]uint32, 0, len(db.keys))
-	now := currentLRUClock()
-	for key := range db.keys {
-		db.orderPos[key] = len(db.order)
-		db.order = append(db.order, key)
-		db.lruClock = append(db.lruClock, now)
+// setStringEntryUnsafe 把 key 写成 string 值，已存在时原地覆盖。
+//
+// 原地覆盖不重建条目、不动迭代索引——这是单表模型相对「删旧建新」省下的
+// 主要开销：一次堆分配、若干 map 写、order 摘除与重挂。账务与删旧建新
+// 严格等价：退旧值与 TTL 开销，charge 新值，key 底价原样保留。
+// 与 Redis 语义一致，覆盖会清掉原有 TTL（KEEPTTL/EX 由调用方随后重设）。
+// 调用方必须已持有 tenant 写锁，且已完成配额检查。
+func (db *RedisDB) setStringEntryUnsafe(key, value string) {
+	if e, ok := db.entries[key]; ok {
+		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e) - keyBaseSize(key)
+		if e.expireAt != 0 {
+			delete(db.ttlKeys, key)
+			e.expireAt = 0
+		}
+		e.typ = TypeString
+		e.obj = nil
+		e.str = value
+		e.lru = currentLRUClock()
+	} else {
+		db.setKeyTypeUnsafe(key, TypeString).str = value
 	}
+	db.tenant.usedBytes += stringValueSize(value)
 }
 
 // matchGlobPattern 按 Redis glob 语义匹配：* 任意序列、? 单字符、[...] 字符类、\ 转义。

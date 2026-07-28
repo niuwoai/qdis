@@ -97,7 +97,7 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	stream, exists := db.streamKeys[key]
+	stream, exists := db.streamVal(key)
 	if !exists {
 		stream = &Stream{Entries: make([]StreamEntry, 0)}
 	}
@@ -127,8 +127,7 @@ func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if !exists {
-		db.streamKeys[key] = stream
-		db.setKeyTypeUnsafe(key, TypeStream)
+		db.setKeyTypeUnsafe(key, TypeStream).obj = stream
 	}
 	tenant.usedBytes += delta
 	conn.WriteBulkString(id)
@@ -158,7 +157,7 @@ func (s *Server) cmdXRange(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	stream, ok := db.streamKeys[key]
+	stream, ok := db.streamVal(key)
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -222,7 +221,7 @@ func (s *Server) cmdXLen(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	stream, ok := db.streamKeys[key]
+	stream, ok := db.streamVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -283,7 +282,7 @@ func (s *Server) cmdXRead(conn redcon.Conn, db *RedisDB, args []string) {
 	var result [][]interface{}
 	for ki, key := range keys {
 		startID := ids[ki]
-		stream, ok := db.streamKeys[key]
+		stream, ok := db.streamVal(key)
 		if !ok {
 			continue
 		}

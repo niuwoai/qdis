@@ -230,15 +230,15 @@ func TestEvictionKeepsIndexesConsistent(t *testing.T) {
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
-	if len(db.order) != len(db.keys) || len(db.orderPos) != len(db.keys) || len(db.lruClock) != len(db.keys) {
-		t.Fatalf("索引长度不一致：keys=%d order=%d orderPos=%d lruClock=%d",
-			len(db.keys), len(db.order), len(db.orderPos), len(db.lruClock))
+	if len(db.order) != len(db.entries) {
+		t.Fatalf("索引长度不一致：entries=%d order=%d", len(db.entries), len(db.order))
 	}
 	for pos, key := range db.order {
-		if db.orderPos[key] != pos {
-			t.Fatalf("key %s 的反向索引错位：order 下标 %d，orderPos %d", key, pos, db.orderPos[key])
+		e, ok := db.entries[key]
+		if ok && int(e.pos) != pos {
+			t.Fatalf("key %s 的反向索引错位：order 下标 %d，entry.pos %d", key, pos, e.pos)
 		}
-		if _, ok := db.keys[key]; !ok {
+		if !ok {
 			t.Fatalf("索引里残留已淘汰的 key: %s", key)
 		}
 	}

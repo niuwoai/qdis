@@ -6,7 +6,7 @@ import (
 )
 
 // Version 当前版本号
-var Version = "1.8.0-rc4"
+var Version = "1.8.0-rc5"
 
 // Config 配置
 type Config struct {

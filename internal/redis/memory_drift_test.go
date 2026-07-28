@@ -25,7 +25,7 @@ func sumEstimatedKeys(tenant *TenantStore) int64 {
 	var total int64
 	for i := 0; i < NumDBs; i++ {
 		db := tenant.dbs[i]
-		for key := range db.keys {
+		for key := range db.entries {
 			total += db.estimateKeyMemoryUnsafe(key)
 		}
 	}
@@ -238,8 +238,8 @@ func deleteEverything(t *testing.T, srv *Server, tenant *TenantStore) {
 	for i := 0; i < NumDBs; i++ {
 		db := tenant.GetDB(i)
 		tenant.mu.RLock()
-		keys := make([]string, 0, len(db.keys))
-		for key := range db.keys {
+		keys := make([]string, 0, len(db.entries))
+		for key := range db.entries {
 			keys = append(keys, key)
 		}
 		tenant.mu.RUnlock()

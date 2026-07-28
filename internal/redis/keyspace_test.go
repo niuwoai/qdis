@@ -226,9 +226,9 @@ func TestEmptyCollectionReleasesTTLAndIndex(t *testing.T) {
 	run(s, tenant, db, "LPOP", "q")
 
 	tenant.mu.RLock()
-	ttlLeft := len(db.ttl)
+	ttlLeft := len(db.ttlKeys)
 	orderLeft := len(db.order)
-	posLeft := len(db.orderPos)
+	posLeft := len(db.entries)
 	tenant.mu.RUnlock()
 
 	if ttlLeft != 0 {
@@ -260,15 +260,16 @@ func TestKeyOrderIndexStaysConsistent(t *testing.T) {
 	tenant.mu.RLock()
 	defer tenant.mu.RUnlock()
 
-	if len(db.order) != len(db.keys) || len(db.orderPos) != len(db.keys) {
+	if len(db.order) != len(db.entries) {
 		t.Fatalf("索引与 keyspace 不同步: keys=%d order=%d orderPos=%d",
-			len(db.keys), len(db.order), len(db.orderPos))
+			len(db.entries), len(db.order), len(db.entries))
 	}
 	for pos, key := range db.order {
-		if db.orderPos[key] != pos {
-			t.Fatalf("key %s 的反向索引错位：order 下标 %d，orderPos %d", key, pos, db.orderPos[key])
+		e, ok := db.entries[key]
+		if ok && int(e.pos) != pos {
+			t.Fatalf("key %s 的反向索引错位：order 下标 %d，entry.pos %d", key, pos, e.pos)
 		}
-		if _, ok := db.keys[key]; !ok {
+		if !ok {
 			t.Fatalf("索引里存在 keyspace 中已不存在的 key: %s", key)
 		}
 	}

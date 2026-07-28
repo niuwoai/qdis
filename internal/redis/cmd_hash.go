@@ -27,7 +27,7 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashKeys[key]
+	hash, ok := db.hashVal(key)
 	if !ok {
 		conn.WriteNull()
 		return
@@ -57,7 +57,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, exists := db.hashKeys[key]
+	hash, exists := db.hashVal(key)
 	if !exists {
 		hash = make(map[string]string)
 	}
@@ -90,8 +90,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		hash[field] = value
 	}
 	if !exists {
-		db.hashKeys[key] = hash
-		db.setKeyTypeUnsafe(key, TypeHash)
+		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -117,7 +116,7 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashKeys[key]
+	hash, ok := db.hashVal(key)
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -146,7 +145,7 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashKeys[key]
+	hash, ok := db.hashVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -163,7 +162,6 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if len(hash) == 0 {
-		delete(db.hashKeys, key)
 		db.dropEmptyCollectionUnsafe(key)
 	}
 	tenant.usedBytes -= freedBytes
@@ -194,11 +192,11 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	if _, ok := db.hashKeys[key]; !ok {
-		db.hashKeys[key] = make(map[string]string)
-		db.setKeyTypeUnsafe(key, TypeHash)
+	hash, ok := db.hashVal(key)
+	if !ok {
+		hash = make(map[string]string)
+		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
 	}
-	hash := db.hashKeys[key]
 
 	var val int64
 	if strVal, exists := hash[field]; exists {

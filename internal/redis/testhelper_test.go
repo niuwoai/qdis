@@ -57,3 +57,12 @@ func run(s *Server, tenant *TenantStore, db *RedisDB, cmd string, args ...string
 	s.routeCommand(c, tenant, db, cmd, args)
 	return c.reply, c.isNull
 }
+
+// mustList 直接取列表容器供断言使用；不存在时返回空列表。
+// 调用方需自行保证此刻没有并发写（各用例均在写入完成后读取）。
+func mustList(db *RedisDB, key string) *List {
+	if l, ok := db.listVal(key); ok {
+		return l
+	}
+	return NewList()
+}

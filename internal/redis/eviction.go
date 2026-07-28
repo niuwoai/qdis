@@ -93,12 +93,9 @@ func currentLRUClock() uint32 {
 }
 
 // touchLRUUnsafe 记录 key 的最近访问时间。调用方必须已持有 tenant 锁。
-//
-// lruClock 与 order 平行：下标由 orderPos 给出，因此这里只是一次 map 查找
-// 加一次切片写入，不需要额外的 map 存访问时间。
 func (db *RedisDB) touchLRUUnsafe(key string) {
-	if pos, ok := db.orderPos[key]; ok && pos < len(db.lruClock) {
-		db.lruClock[pos] = currentLRUClock()
+	if e, ok := db.entries[key]; ok {
+		e.lru = currentLRUClock()
 	}
 }
 
@@ -183,9 +180,11 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 	for i := 0; i < evictionSampleSize; i++ {
 		pos := rand.Intn(total)
 		key := db.order[pos]
-
-		expireAt, hasTTL := db.ttl[key]
-		if policy.volatileOnly() && !hasTTL {
+		e, ok := db.entries[key]
+		if !ok {
+			continue
+		}
+		if policy.volatileOnly() && e.expireAt == 0 {
 			continue
 		}
 
@@ -193,12 +192,10 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 		switch policy {
 		case EvictAllKeysLRU, EvictVolatileLRU:
 			// 越久未访问越该淘汰，因此直接用时钟值作为分数
-			if pos < len(db.lruClock) {
-				score = int64(db.lruClock[pos])
-			}
+			score = int64(e.lru)
 		case EvictVolatileTTL:
 			// 越早过期越该淘汰
-			score = expireAt.UnixNano()
+			score = e.expireAt
 		default: // random 系列
 			score = int64(rand.Int31())
 		}

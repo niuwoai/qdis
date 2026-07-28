@@ -18,7 +18,7 @@ func (s *Server) listForRead(conn redcon.Conn, db *RedisDB, key string, empty fu
 		conn.WriteError(ErrMsgWrongType)
 		return nil
 	}
-	list, ok := db.listKeys[key]
+	list, ok := db.listVal(key)
 	if !ok {
 		empty()
 		return nil
@@ -34,7 +34,7 @@ func (s *Server) listForWrite(conn redcon.Conn, db *RedisDB, key string, create 
 		conn.WriteError(ErrMsgWrongType)
 		return nil
 	}
-	list, ok := db.listKeys[key]
+	list, ok := db.listVal(key)
 	if ok {
 		return list
 	}
@@ -47,16 +47,14 @@ func (s *Server) listForWrite(conn redcon.Conn, db *RedisDB, key string, create 
 
 // attachList 把新建的列表挂进 keyspace；已存在则只维护类型登记。
 func (db *RedisDB) attachList(key string, list *List) {
-	if _, ok := db.listKeys[key]; !ok {
-		db.listKeys[key] = list
-		db.setKeyTypeUnsafe(key, TypeList)
+	if _, ok := db.listVal(key); !ok {
+		db.setKeyTypeUnsafe(key, TypeList).obj = list
 	}
 }
 
 // releaseListIfEmpty 列表被清空后删除整个 key，与 Redis 一致。
 func (db *RedisDB) releaseListIfEmpty(key string, list *List) {
 	if list.Len() == 0 {
-		delete(db.listKeys, key)
 		db.dropEmptyCollectionUnsafe(key)
 	}
 }
@@ -545,7 +543,7 @@ func (s *Server) moveBetweenLists(conn redcon.Conn, tenant *TenantStore, db *Red
 		return
 	}
 
-	src, ok := db.listKeys[srcKey]
+	src, ok := db.listVal(srcKey)
 	if !ok || src.Len() == 0 {
 		conn.WriteNull()
 		return
@@ -560,7 +558,7 @@ func (s *Server) moveBetweenLists(conn redcon.Conn, tenant *TenantStore, db *Red
 
 	dst := src
 	if dstKey != srcKey {
-		if existing, found := db.listKeys[dstKey]; found {
+		if existing, found := db.listVal(dstKey); found {
 			dst = existing
 		} else {
 			dst = NewList()

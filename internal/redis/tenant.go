@@ -166,7 +166,7 @@ func (ts *TenantStore) GetKeyCount() int {
 	defer ts.mu.RUnlock()
 	n := 0
 	for i := 0; i < NumDBs; i++ {
-		n += len(ts.dbs[i].keys)
+		n += len(ts.dbs[i].entries)
 	}
 	return n
 }

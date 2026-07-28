@@ -23,7 +23,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	set, exists := db.setKeys[key]
+	set, exists := db.setVal(key)
 	if !exists {
 		set = make(map[string]struct{})
 	}
@@ -51,8 +51,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		set[member] = struct{}{}
 	}
 	if !exists {
-		db.setKeys[key] = set
-		db.setKeyTypeUnsafe(key, TypeSet)
+		db.setKeyTypeUnsafe(key, TypeSet).obj = set
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -76,7 +75,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -93,7 +92,6 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if len(set) == 0 {
-		delete(db.setKeys, key)
 		db.dropEmptyCollectionUnsafe(key)
 	}
 
@@ -129,7 +127,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteArray(0)
 		return
@@ -171,7 +169,7 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -208,7 +206,7 @@ func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return

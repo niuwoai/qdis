@@ -105,7 +105,11 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 	// 先做惰性过期，否则 NX 会把「已过期但未回收」的 key 误判为仍然存在
 	db.expireIfNeededUnsafe(key)
 
-	oldType, exists := db.keys[key]
+	oldEntry, exists := db.entries[key]
+	oldType := ""
+	if exists {
+		oldType = oldEntry.typ
+	}
 
 	// GET 选项要求回写旧值，旧值非 string 时按 Redis 语义报 WRONGTYPE
 	if opts.get && exists && oldType != TypeString {
@@ -131,23 +135,17 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 
 	oldValue, hadOldValue := "", false
 	if opts.get && exists {
-		oldValue, hadOldValue = db.stringKeys[key]
+		oldValue, hadOldValue = db.stringVal(key)
 	}
 
 	// KEEPTTL 需要在删除旧 key 之前把过期时间取出来
 	var keptTTL time.Time
 	var hasKeptTTL bool
-	if opts.keepTTL {
-		keptTTL, hasKeptTTL = db.ttl[key]
+	if opts.keepTTL && exists && oldEntry.expireAt != 0 {
+		keptTTL, hasKeptTTL = time.Unix(0, oldEntry.expireAt), true
 	}
 
-	if exists {
-		db.deleteKeyUnsafe(key)
-	}
-	db.setKeyTypeUnsafe(key, TypeString)
-	db.stringKeys[key] = value
-	// key 的固定成本已由 setKeyTypeUnsafe 计入，这里只加值本身
-	db.tenant.usedBytes += stringValueSize(value)
+	db.setStringEntryUnsafe(key, value)
 
 	switch {
 	case opts.hasExp:
@@ -173,7 +171,7 @@ func (s *Server) writeOldString(conn redcon.Conn, db *RedisDB, key string, isStr
 		conn.WriteNull()
 		return
 	}
-	if val, ok := db.stringKeys[key]; ok {
+	if val, ok := db.stringVal(key); ok {
 		conn.WriteBulkString(val)
 		return
 	}
@@ -192,7 +190,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 
 	key, value := args[0], args[1]
 	db.expireIfNeededUnsafe(key)
-	if _, exists := db.keys[key]; exists {
+	if _, exists := db.entries[key]; exists {
 		conn.WriteInt(0)
 		return
 	}
@@ -203,8 +201,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	db.setKeyTypeUnsafe(key, TypeString)
-	db.stringKeys[key] = value
+	db.setKeyTypeUnsafe(key, TypeString).str = value
 	db.tenant.usedBytes += stringValueSize(value)
 	conn.WriteInt(1)
 }
@@ -263,7 +260,7 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 		return
 	}
 
-	val, ok := db.stringKeys[key]
+	val, ok := db.stringVal(key)
 	if !ok {
 		conn.WriteNull()
 		return
@@ -303,7 +300,7 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 
 	var val int64
 	oldSize := int64(0)
-	if strVal, ok := db.stringKeys[key]; ok {
+	if strVal, ok := db.stringVal(key); ok {
 		parsed, err := strconv.ParseInt(strVal, 10, 64)
 		if err != nil {
 			conn.WriteError(errMsgNotInteger)
@@ -327,8 +324,7 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 		return
 	}
 
-	db.setKeyTypeUnsafe(key, TypeString)
-	db.stringKeys[key] = newVal
+	db.setKeyTypeUnsafe(key, TypeString).str = newVal
 	tenant.usedBytes += newSize - oldSize
 	conn.WriteInt64(val)
 }
@@ -392,7 +388,7 @@ func (s *Server) cmdMGet(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	now := time.Now()
+	now := time.Now().UnixNano()
 	conn.WriteArray(len(args))
 	for _, key := range args {
 		// MGET 对类型不符的 key 返回 nil 而非报错，与 Redis 一致
@@ -400,7 +396,7 @@ func (s *Server) cmdMGet(conn redcon.Conn, db *RedisDB, args []string) {
 			conn.WriteNull()
 			continue
 		}
-		if val, ok := db.stringKeys[key]; ok {
+		if val, ok := db.stringVal(key); ok {
 			conn.WriteBulkString(val)
 		} else {
 			conn.WriteNull()
@@ -432,12 +428,7 @@ func (s *Server) cmdMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	for key, value := range updates {
-		if _, exists := db.keys[key]; exists {
-			db.deleteKeyUnsafe(key)
-		}
-		db.setKeyTypeUnsafe(key, TypeString)
-		db.stringKeys[key] = value
-		tenant.usedBytes += stringValueSize(value)
+		db.setStringEntryUnsafe(key, value)
 	}
 	conn.WriteString("OK")
 }

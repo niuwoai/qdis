@@ -344,7 +344,7 @@ func TestTransactionIsAtomicUnderConcurrentWrites(t *testing.T) {
 
 	tenant, _ := m.GetTenant("t")
 	tenant.mu.RLock()
-	items := tenant.GetDB(0).listKeys["log"].ToSlice()
+	items := mustList(tenant.GetDB(0), "log").ToSlice()
 	tenant.mu.RUnlock()
 
 	positions := make(map[string]int, len(items))

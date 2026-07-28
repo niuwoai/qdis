@@ -114,16 +114,16 @@ func (db *RedisDB) collectExpiredRound() (sampled, expired int) {
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
 
-	if len(db.ttl) == 0 {
+	if len(db.ttlKeys) == 0 {
 		return 0, 0
 	}
 
-	now := time.Now()
+	nowNano := time.Now().UnixNano()
 	// Go 的 map 遍历起点是随机的，直接截断前 N 个即可视作随机抽样
 	victims := make([]string, 0, expireSampleSize)
-	for key, expireAt := range db.ttl {
+	for key := range db.ttlKeys {
 		sampled++
-		if now.After(expireAt) {
+		if e, ok := db.entries[key]; ok && e.expireAt != 0 && nowNano > e.expireAt {
 			victims = append(victims, key)
 		}
 		if sampled >= expireSampleSize {
