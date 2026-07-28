@@ -19,7 +19,11 @@
 | 命令 | 签名 | 说明 |
 |------|------|------|
 | GET | (conn, tenant, db, args) | 从 db 读 stringKeys |
-| SET | (conn, tenant, db, args) | 写 db，tenant 用于内存统计 |
+| SET | (conn, tenant, db, args) | 写 db，tenant 用于内存统计；支持 EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET |
+| SETNX | (conn, tenant, db, args) | 仅 key 不存在时写入，返回 1/0 |
+| SETEX | (conn, tenant, db, args) | 秒级过期写入，复用 applySet |
+| PSETEX | (conn, tenant, db, args) | 毫秒级过期写入，复用 applySet |
+| GETSET | (conn, tenant, db, args) | 返回旧值并写入新值，清除 TTL |
 | DEL | (conn, db, args) | db.DeleteKey |
 | INCR | (conn, tenant, db, args) | db.stringKeys + tenant.usedBytes |
 | INCRBY | (conn, tenant, db, args) | 同上 |
@@ -37,7 +41,7 @@
 | TTL | (conn, db, args) | db.ttl |
 | PTTL | (conn, db, args) | db.ttl |
 | KEYS | (conn, db, args) | db.keys |
-| SCAN | (conn, db, args) | db.keys |
+| SCAN | (conn, db, args) | db.order 游标分批 + db.keys 取类型 |
 | TYPE | (conn, db, args) | db.keys |
 
 ### 4. 哈希命令（已重定）

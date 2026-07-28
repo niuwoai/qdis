@@ -43,6 +43,14 @@ export PERSISTENCE_INTERVAL=5
 | PERSISTENCE_INTERVAL | 5 | 快照间隔（分钟） |
 | LOG_LEVEL | info | 日志级别（debug/info/warn/error） |
 | LOG_FORMAT | json | 日志格式（json 生产推荐，text 开发可读） |
+| MAX_CONN_PER_IP | 10000 | 单 IP 最大连接数 |
+| UNAUTH_CMD_PER_SEC | 1000 | 未认证命令每 IP 每秒上限 |
+| AUTH_MAX_FAILURES | 100 | AUTH 连续失败多少次后锁定该 IP |
+| AUTH_LOCKOUT_SECONDS | 60 | AUTH 锁定时长（秒） |
+
+安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
+NAT/负载均衡之后」的常见部署，直接暴露公网时应调低。详见
+[docs/SECURITY.md](docs/SECURITY.md)。
 
 ## 使用示例
 
@@ -82,9 +90,12 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 
 ## 支持的命令
 
-- **连接**：PING, AUTH, QUIT
-- **字符串**：GET, SET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET
+- **连接**：PING, AUTH, QUIT, SELECT
+- **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET
+  - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
 - **键**：EXISTS, EXPIRE, TTL, PTTL, KEYS, SCAN, TYPE
+  - `KEYS` / `SCAN` 支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、`[a-z]` 与反斜杠转义
+  - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，按游标分批返回，需循环到游标为 `0`
 - **哈希**：HGET, HSET, HGETALL, HDEL, HINCRBY
 - **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN
 - **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
@@ -92,6 +103,19 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **Stream**：XADD, XRANGE, XLEN, XREAD
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **服务器**：INFO, DBSIZE
+
+## 尚未支持
+
+以下 Redis 能力当前未实现，使用前请确认业务不依赖：
+
+- 事务：`MULTI` / `EXEC` / `DISCARD` / `WATCH`
+- 脚本：`EVAL` / `EVALSHA` / `SCRIPT`
+- 阻塞命令：`BLPOP` / `BRPOP` / `BLMOVE` / `BZPOPMIN`
+- RESP3 与 `HELLO`、`CLIENT`、`CONFIG`、`COMMAND`
+- Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
+- 位图、HyperLogLog、GEO
+- 主从复制、Sentinel、Cluster
+- 内存淘汰策略（`maxmemory-policy`）：内存达限时写入直接报错，不做淘汰
 
 ## REST API
 
@@ -120,10 +144,20 @@ ruby test/run_tests.rb
 
 # 持久化测试：多租户、多数据、多读写、重启验证
 ruby test/persistence_test.rb
+
+# P0 缺陷回归：锁语义、类型校验、Pub/Sub 投递、SCAN 游标、连接限速
+# 报告输出到 reports/p0_regression.{json,md}
+ruby test/p0_regression_test.rb
+```
+
+Go 单元测试：
+
+```bash
+go test -race ./...
 ```
 
 ## 版本
 
-当前版本：1.1.2-rc6
+当前版本：1.2.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)

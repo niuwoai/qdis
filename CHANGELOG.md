@@ -2,6 +2,67 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0-rc1] - 2026-07-28
+
+修复五类阻断级缺陷。它们的共同特征是**静默返回错误结果**：服务不报错、
+指标正常，但数据已经错了。升级前请阅读「行为变更」一节。
+
+### Added
+- `SET` 支持完整的过期与条件选项：`EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` /
+  `NX` / `XX`（Redis 6.0）与 `GET`（Redis 6.2）。
+- 新增 `SETNX`、`SETEX`、`PSETEX`、`GETSET` 四个命令。
+- `SCAN` 支持 `MATCH` / `COUNT` / `TYPE` 三个可选参数。
+- 安全阈值支持环境变量配置：`MAX_CONN_PER_IP`、`UNAUTH_CMD_PER_SEC`、
+  `AUTH_MAX_FAILURES`、`AUTH_LOCKOUT_SECONDS`。
+- 新增 P0 缺陷端到端回归套件 `test/p0_regression_test.rb`，输出 JSON +
+  Markdown 双格式报告。
+
+### Fixed
+- **`SET` 的选项被静默丢弃**。`SET key val NX EX 30` 此前永远返回 OK 并覆盖
+  已有值，分布式锁的互斥性完全不成立；所有带 TTL 的写入退化成永久 key，
+  缓存永不过期。
+- **类型混淆不报错**。`INCR` 对 list/hash 执行会把整个值覆盖成计数器字符串，
+  数据无声丢失；`GET` 读到非 string 返回 nil，客户端会当作缓存未命中而回源。
+  现统一返回标准 `WRONGTYPE Operation against a key holding the wrong kind of value`。
+- **Pub/Sub 消息完全无法投递**。redcon 只在连接自身的读循环里 flush 写缓冲，
+  订阅端只要不主动发命令就永远收不到消息，而 `PUBLISH` 仍如实返回接收者数量。
+  现将订阅连接从读循环接管，出站帧经有界队列由专用 goroutine 顺序写出。
+- **`SCAN` 无视游标与 COUNT**，一次性返回整个 keyspace（实测 3005 个 key 的
+  租户单次调用即返回全部）。现按游标分批返回。
+- **`KEYS` / `SCAN` 的模式匹配只支持前缀星号**，`sk:*1`、`sk:?`、`sk:[1-3]`
+  全部退化成字面量比较。现支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、
+  `[a-z]` 与反斜杠转义。
+- **每 IP 限速默认值过严**，单 IP 50 连接、未认证命令 20 次/秒，连接池重连
+  风暴或 NAT 后多实例共用出口 IP 会被整片拒绝（实测 `redis-benchmark -c 40`
+  无法建连）。默认值放宽并支持配置。
+- 已认证连接的 `PING` / `SELECT` 不再计入「未认证命令」限速，避免误伤心跳。
+- AOF 追加前把相对过期时间改写成绝对 `PXAT`：此前重放以重启时刻重新计时，
+  已过期的 key 会复活并重新获得完整 TTL。
+- 集合被删空时同步回收 TTL 记录，此前 `db.ttl` 中的条目会永久残留（内存泄漏）。
+- `INCR` 系列补上 Redis 的整数溢出检测，不再静默回绕。
+- 移除 `handleCommand` 中一段不可达的 AOF 追加分支。
+- 修复两处由 race detector 定位的并发缺陷：订阅连接关闭与写循环竞争同一个
+  写缓冲；订阅循环清理连接上下文与 redcon 回调竞争 context 字段。
+
+### Changed
+- **行为变更**：`SET` 遇到无法识别的选项现在返回 `ERR syntax error`，
+  而不是静默忽略。依赖旧有「多余参数被忽略」行为的调用方需要调整。
+- **行为变更**：`SET` 不带过期选项时会清除该 key 原有的 TTL（Redis 语义）。
+  此前 TTL 从未被写入，所以实际影响仅限于新写入的带 TTL 数据。
+- **行为变更**：`SCAN` 不再一次返回全部 key，调用方必须循环到游标为 `0`。
+  使用客户端库 `scan_iter` / `Iterator` 的代码无需改动。
+- **行为变更**：类型不匹配的操作从静默返回空值改为返回 `WRONGTYPE` 错误。
+  此前依赖「读 list 得到 nil」的代码会开始收到错误。
+- 每个逻辑数据库新增一份 key 迭代索引供 SCAN 游标使用，每个 key 约增加
+  24 字节元数据开销。
+
+### Known Limitations
+- `SCAN` 迭代过程中若发生删除，索引采用尾元素填洞，被移动的 key 可能在本轮
+  迭代中被跳过。静态 keyspace 上保证不重不漏。
+- 过期本身不写入 AOF 删除记录，「写入 → 过期 → 重启」的 key 仍可能被重放成
+  一个已过期的 key，由读取时的惰性过期兜底。
+- `MULTI` / `EVAL` / 阻塞命令 / RESP3 仍未实现。
+
 ## [1.1.2-rc6] - 2026-05-19
 
 ### Added
