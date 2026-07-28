@@ -252,7 +252,7 @@ func (s *Server) cmdType(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		conn.WriteString("none")
 		return
 	}

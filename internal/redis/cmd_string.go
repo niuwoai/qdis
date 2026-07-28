@@ -22,7 +22,6 @@ type setOptions struct {
 // 支持 Redis 6.0 的 EX/PX/EXAT/PXAT/KEEPTTL/NX/XX，以及 6.2 引入的 GET。
 func parseSetOptions(cmdName string, args []string) (setOptions, string) {
 	var opts setOptions
-	now := time.Now()
 
 	for i := 0; i < len(args); i++ {
 		switch strings.ToUpper(args[i]) {
@@ -61,10 +60,12 @@ func parseSetOptions(cmdName string, args []string) (setOptions, string) {
 				return opts, "ERR invalid expire time in '" + strings.ToLower(cmdName) + "' command"
 			}
 			switch unit {
+			// time.Now 只在真的携带过期选项时才取：绝大多数 SET 不带，
+			// 而这里位于每条 SET 的必经之路
 			case "EX":
-				opts.expireAt = now.Add(time.Duration(n) * time.Second)
+				opts.expireAt = time.Now().Add(time.Duration(n) * time.Second)
 			case "PX":
-				opts.expireAt = now.Add(time.Duration(n) * time.Millisecond)
+				opts.expireAt = time.Now().Add(time.Duration(n) * time.Millisecond)
 			case "EXAT":
 				opts.expireAt = time.Unix(n, 0)
 			case "PXAT":
@@ -252,7 +253,7 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		conn.WriteNull()
 		return
 	}

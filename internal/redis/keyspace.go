@@ -36,7 +36,7 @@ func (db *RedisDB) wrongTypeUnsafe(key, want string) bool {
 // expireIfNeededUnsafe 惰性过期：key 已过期则删除并返回 true。
 // 调用方必须已持有 tenant 写锁。
 func (db *RedisDB) expireIfNeededUnsafe(key string) bool {
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		db.deleteKeyUnsafe(key)
 		return true
 	}

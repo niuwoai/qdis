@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.0-rc2] - 2026-07-29
+
+按 pprof 采样做的第一轮定向性能优化。热点不是猜的：先给完整 dispatch
+路径建基准并采样，`time.Now` 合计占 34.2% 的样本，命令表与连接上下文的
+重复查找占 7%。四处修改全部对着采样数据：
+
+### Changed
+- **删除连接上下文里只写不读的 lastUsed 打点。** getConnCtx 每次调用都取一次
+  time.Now 打观测时间戳，而 dispatch 一条命令要经过它 4~6 次——这个字段却
+  从未被任何逻辑消费。这是 time.Now 占比的最大来源。
+- **过期检查改为惰性取时。** 先查 TTL 表，有记录才调 time.Now；绝大多数 key
+  没有 TTL，单 key 路径（GET/SET/HGET 等 10 处）从此免掉一次取时。
+  批量遍历（KEYS/SCAN/MGET）保持共享一次取时不变。
+- **dispatch 只查一次命令表、只取一次连接上下文。** 此前 isWriteCommand /
+  touchAccessed / invalidateWatchers 各查一遍 commandTable，getSelectedDB
+  在写路径被调三遍；现在查找结果沿路传递，副作用处理合并进 afterWrite。
+- **WATCH 注册表加零监视快路径。** 每条成功的写命令都要通知注册表让相关
+  事务作废，此前无人 WATCH 时也要拿一次互斥锁；现在先读一个原子计数，
+  没人监视就直接返回。
+- SET 不带过期选项时不再取当前时间（parseSetOptions 惰性化）。
+
+### 效果（同机对比；机器负载 25+，绝对值仅供参考，采样占比与负载无关）
+- time.Now 采样占比：34.2% → 11.8%
+- dispatch GET：约 2070 → 约 850 ns/op（本机高负载下的中位）
+- 语义零变化：全部 Go 测试（-race）与 Ruby 三套件通过
+
+### 后续候选（本轮未动）
+- 单 key 多张 map（keys/typed/ttl/orderPos）合并为单表：mapaccess 仍占 12%，
+  但属于存储层重构，收益与风险都大，单独立项
+- GET 路径的 []byte→string 转换（4 allocs/op 的主体）
+
 ## [1.8.0-rc1] - 2026-07-28
 
 补齐客户端与运维工具在握手、探测阶段依赖的内省类命令。

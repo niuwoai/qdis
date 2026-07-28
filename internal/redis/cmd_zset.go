@@ -3,7 +3,6 @@ package redis
 import (
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -51,7 +50,7 @@ func writeZMembers(conn redcon.Conn, members []ZMember, withScores bool) {
 // zsetForRead 在读锁下取出有序集合，并处理过期与类型校验。
 // 返回 nil 表示响应已写出，调用方应直接返回。
 func (s *Server) zsetForRead(conn redcon.Conn, db *RedisDB, key string, empty func()) *SortedSet {
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		empty()
 		return nil
 	}

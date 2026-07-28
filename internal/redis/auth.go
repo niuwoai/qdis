@@ -16,7 +16,6 @@ type connCtx struct {
 	remoteAddr    string      // 用于安全模块（连接关闭时减计数）
 	selectedDB    int         // 当前选中的数据库 0-15
 	responseMu    sync.Mutex  // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
-	lastUsed      int64       // 最后使用时间（Unix 纳秒时间戳，用于观测）
 	sub           *subscriber // 非 nil 表示连接已被订阅循环接管
 	tx            *txState    // 事务状态，首次用到 MULTI/WATCH 时创建
 	id            int         // 连接序号，供 CLIENT ID / HELLO 返回
@@ -63,26 +62,26 @@ func touchConnStats() {
 	_ = len(connCtxs)
 }
 
-// getConnCtx 获取连接上下文
+// getConnCtx 获取连接上下文。
+//
+// 这里刻意不做任何计时打点：dispatch 一条命令会经过本函数多次，曾经的
+// lastUsed 打点让每条命令多付 3~4 次 time.Now（pprof 实测占总采样 34%），
+// 而那个字段从未被任何逻辑消费——观测需求出现时应改用采样而非全量打点。
 func getConnCtx(conn redcon.Conn) *connCtx {
 	if c, ok := conn.Context().(*connCtx); ok && c != nil {
-		atomic.StoreInt64(&c.lastUsed, time.Now().UnixNano())
 		return c
 	}
 
 	connMu.RLock()
 	defer connMu.RUnlock()
 	if c, ok := connCtxs[conn]; ok {
-		// 更新最后使用时间
-		atomic.StoreInt64(&c.lastUsed, time.Now().UnixNano())
 		return c
 	}
-	return &connCtx{lastUsed: time.Now().UnixNano()}
+	return &connCtx{}
 }
 
 // setConnCtx 设置连接上下文
 func setConnCtx(conn redcon.Conn, c *connCtx) {
-	c.lastUsed = time.Now().UnixNano()
 	conn.SetContext(c)
 	connMu.Lock()
 	defer connMu.Unlock()

@@ -348,6 +348,16 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		}
 	}
 
+	// 连接上下文与命令元信息各取一次，后面全部走局部变量。
+	// 此前 isWriteCommand / touchAccessed / invalidateWatchers 各自查一遍
+	// 命令表，getSelectedDB 被调三遍——pprof 里 mapaccess 占 7%。
+	cctx := getConnCtx(conn)
+	spec, hasSpec := lookupCommand(command)
+	dbIndex := cctx.selectedDB
+	if dbIndex < 0 || dbIndex >= NumDBs {
+		dbIndex = 0
+	}
+
 	// 事务控制指令自成一路：它们不进队列，也不受事务屏障约束
 	if isTransactionCommand(command) {
 		if err := tenant.CheckQPS(); err != nil {
@@ -359,7 +369,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// MULTI 期间：命令只入队，不执行
-	if tx := getConnCtx(conn).tx; tx != nil && tx.inMulti {
+	if tx := cctx.tx; tx != nil && tx.inMulti {
 		if err := tenant.CheckQPS(); err != nil {
 			conn.WriteError("ERR rate limit exceeded")
 			return
@@ -380,7 +390,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 			conn.WriteError("ERR tps limit exceeded")
 			return
 		}
-		s.routeCommand(conn, tenant, tenant.GetDB(getSelectedDB(conn)), command, args)
+		s.routeCommand(conn, tenant, tenant.GetDB(dbIndex), command, args)
 		return
 	}
 
@@ -398,7 +408,8 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 写命令需检查 TPS
-	if isWriteCommand(command) {
+	isWrite := hasSpec && spec.write
+	if isWrite {
 		if err := tenant.CheckTPS(); err != nil {
 			conn.WriteError("ERR tps limit exceeded")
 			return
@@ -406,9 +417,9 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 路由到具体命令
-	db := tenant.GetDB(getSelectedDB(conn))
+	db := tenant.GetDB(dbIndex)
 	tracked := &trackingConn{Conn: conn}
-	if s.aof != nil && isPersistentWriteCommand(command) {
+	if s.aof != nil && isWrite && command != "PUBLISH" {
 		// 顺序屏障读锁只挡控制面变更，不同租户的写命令可以并行通过；
 		// 本租户的顺序由 aofMu 保证。此前这里用的是全局互斥锁，
 		// 开启 AOF 后所有租户的写命令会被排成一队。
@@ -419,19 +430,36 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 
 		s.routeCommand(tracked, tenant, db, command, args)
 		if !tracked.hadError {
-			s.invalidateWatchers(tenant, getSelectedDB(conn), command, args)
-			s.touchAccessed(tenant, db, command, args)
+			s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
 			aofCmd, aofArgs := normalizeForAOF(command, args)
-			if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), aofCmd, aofArgs); err != nil {
+			if err := s.aof.AppendRedis(instanceID, dbIndex, aofCmd, aofArgs); err != nil {
 				logAOFFailure(instanceID, aofCmd, err)
 			}
 		}
 		return
 	}
 	s.routeCommand(tracked, tenant, db, command, args)
-	if !tracked.hadError {
-		s.invalidateWatchers(tenant, getSelectedDB(conn), command, args)
-		s.touchAccessed(tenant, db, command, args)
+	if !tracked.hadError && hasSpec {
+		s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
+	}
+}
+
+// afterWrite 处理命令成功后的两类副作用：WATCH 失效与 LRU 访问打点。
+// spec 由 dispatch 查好传入，避免这里再查一遍命令表。
+func (s *Server) afterWrite(tenant *TenantStore, db *RedisDB, dbIndex int, spec commandSpec, isWrite bool, args []string) {
+	if isWrite {
+		tenant.watch.touch(dbIndex, spec.affectedKeys(args))
+	}
+	if tenant.maintainLRU() {
+		keys := spec.affectedKeys(args)
+		if len(keys) == 0 {
+			return
+		}
+		tenant.mu.Lock()
+		for _, key := range keys {
+			db.touchLRUUnsafe(key)
+		}
+		tenant.mu.Unlock()
 	}
 }
 

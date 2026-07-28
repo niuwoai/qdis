@@ -3,7 +3,6 @@ package redis
 import (
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -11,7 +10,7 @@ import (
 // listForRead 在读锁下取出列表，并处理过期与类型校验。
 // 返回 nil 表示响应已写出，调用方应直接返回。
 func (s *Server) listForRead(conn redcon.Conn, db *RedisDB, key string, empty func()) *List {
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		empty()
 		return nil
 	}

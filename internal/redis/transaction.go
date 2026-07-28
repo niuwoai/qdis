@@ -45,6 +45,11 @@ type txState struct {
 type watchRegistry struct {
 	mu       sync.Mutex
 	watchers map[watchKey]map[*txState]struct{}
+
+	// active 是当前登记的监视条目总数。写命令每次成功都要通知本表，
+	// 而绝大多数时刻根本没人 WATCH——先读一个原子量再决定是否拿锁，
+	// 让无监视时的代价降为一次原子加载。
+	active atomic.Int32
 }
 
 // watch 登记监视关系。
@@ -61,6 +66,7 @@ func (r *watchRegistry) watch(state *txState, db int, keys []string) {
 		}
 		r.watchers[wk][state] = struct{}{}
 		state.watching = append(state.watching, wk)
+		r.active.Add(1)
 	}
 }
 
@@ -71,6 +77,7 @@ func (r *watchRegistry) unwatchAll(state *txState) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.active.Add(-int32(len(state.watching)))
 	for _, wk := range state.watching {
 		if set, ok := r.watchers[wk]; ok {
 			delete(set, state)
@@ -84,7 +91,7 @@ func (r *watchRegistry) unwatchAll(state *txState) {
 
 // touch 标记这些 key 已被改动，让所有监视它们的事务作废。
 func (r *watchRegistry) touch(db int, keys []string) {
-	if len(keys) == 0 {
+	if len(keys) == 0 || r.active.Load() == 0 {
 		return
 	}
 	r.mu.Lock()
