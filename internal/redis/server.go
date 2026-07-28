@@ -269,18 +269,35 @@ func (s *Server) handleTransaction(conn redcon.Conn, tenant *TenantStore, comman
 
 // dispatch 解析并执行一条命令
 func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
-	args := make([]string, len(cmd.Args))
-	for i, arg := range cmd.Args {
-		args[i] = string(arg)
-	}
-
-	if len(args) == 0 {
+	if len(cmd.Args) == 0 {
 		conn.WriteError("ERR empty command")
 		return
 	}
 
-	command := strings.ToUpper(args[0])
-	args = args[1:]
+	cctx := getConnCtx(conn)
+
+	// 命令名零分配解析：已知命令映射到表内共享常量，未知命令才走分配路径
+	//（反正马上要报 unknown command）。
+	command, known := canonicalCommand(cmd.Args[0])
+	if !known {
+		command = strings.ToUpper(string(cmd.Args[0]))
+	}
+
+	// 参数切片按连接复用。先清掉上一条命令的残留引用——否则 scratch 会把
+	// 早已无用的字符串一直钉在内存里。redcon 的 Args 指向会被复用的读缓冲，
+	// 值本身必须逐个拷成 string，这部分分配不可省（要进存储）。
+	buf := cctx.argsBuf
+	if cap(buf) > 256 {
+		buf = nil // 偶发的超大 MSET 不该让这条连接永久占着大缓冲
+	}
+	for i := range buf {
+		buf[i] = ""
+	}
+	args := buf[:0]
+	for _, a := range cmd.Args[1:] {
+		args = append(args, string(a))
+	}
+	cctx.argsBuf = args
 
 	// 认证前可用的命令。这里的限速只针对「尚未认证」的连接，用于抵挡暴力破解和
 	// 空连接洪水；已认证连接的 PING/SELECT 走租户自己的 QPS 配额，不再受
@@ -295,7 +312,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		s.cmdAuth(conn, args)
 		return
 	case "PING", "QUIT", "SELECT", "HELLO":
-		if !isAuthenticated(conn) && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
+		if !cctx.authenticated && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
 			conn.WriteError("ERR rate limit exceeded")
 			return
 		}
@@ -315,7 +332,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 订阅模式下仅允许 Pub/Sub 相关命令
-	if isSubscribed(conn) {
+	if cctx.subscribed {
 		switch command {
 		case "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "PING", "QUIT":
 			// 允许
@@ -326,13 +343,13 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 其他命令需要认证
-	if !isAuthenticated(conn) {
+	if !cctx.authenticated {
 		conn.WriteError("NOAUTH Authentication required.")
 		return
 	}
 
 	// 获取租户
-	instanceID := getInstanceID(conn)
+	instanceID := cctx.instanceID
 	tenant, err := s.manager.GetTenant(instanceID)
 	if err != nil {
 		conn.WriteError("ERR tenant not found")
@@ -343,15 +360,12 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	// redcon 只在连接自身的读循环里 Flush，不接管的话推送消息会一直
 	// 卡在写缓冲区里发不出去。这条 SUBSCRIBE 交由订阅循环重新执行。
 	if command == "SUBSCRIBE" || command == "PSUBSCRIBE" {
-		if getSubscriber(conn) == nil && s.detachForSubscribe(conn, cmd) {
+		if cctx.sub == nil && s.detachForSubscribe(conn, cmd) {
 			return
 		}
 	}
 
-	// 连接上下文与命令元信息各取一次，后面全部走局部变量。
-	// 此前 isWriteCommand / touchAccessed / invalidateWatchers 各自查一遍
-	// 命令表，getSelectedDB 被调三遍——pprof 里 mapaccess 占 7%。
-	cctx := getConnCtx(conn)
+	// 命令元信息只查一次，后面全部走局部变量。
 	spec, hasSpec := lookupCommand(command)
 	dbIndex := cctx.selectedDB
 	if dbIndex < 0 || dbIndex >= NumDBs {
@@ -418,7 +432,11 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 
 	// 路由到具体命令
 	db := tenant.GetDB(dbIndex)
-	tracked := &trackingConn{Conn: conn}
+	// trackingConn 从连接上下文复用：dispatch 串行于单条连接，
+	// 每条命令重置字段即可，省一次堆分配
+	tracked := &cctx.tracked
+	tracked.Conn = conn
+	tracked.hadError = false
 	if s.aof != nil && isWrite && command != "PUBLISH" {
 		// 顺序屏障读锁只挡控制面变更，不同租户的写命令可以并行通过；
 		// 本租户的顺序由 aofMu 保证。此前这里用的是全局互斥锁，

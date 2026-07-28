@@ -22,6 +22,12 @@ type connCtx struct {
 	name          string      // CLIENT SETNAME 设置的名字
 	libName       string      // CLIENT SETINFO 上报的客户端库名
 	libVer        string      // CLIENT SETINFO 上报的客户端库版本
+
+	// 以下两个是 dispatch 的连接级 scratch。复用安全的前提：同一连接的
+	// dispatch 串行执行（redcon 读循环与订阅循环都满足），且没有任何
+	// 消费方保存 args 切片本身——AOF 与事务入队均克隆（见对应实现）。
+	argsBuf []string     // 参数切片缓冲，每条命令开头清残留后复用
+	tracked trackingConn // 错误跟踪包装，避免每条命令一次堆分配
 }
 
 // connSeq 为每条连接分配递增的序号，供 CLIENT ID 与 HELLO 使用。

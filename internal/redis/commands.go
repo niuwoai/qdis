@@ -169,6 +169,37 @@ var commandTable = map[string]commandSpec{
 	"DBSIZE": {minArgs: 0, maxArgs: 0},
 }
 
+// commandNames 把命令名映射到表内共享的规范大写常量，供零分配解析使用。
+var commandNames = func() map[string]string {
+	m := make(map[string]string, len(commandTable))
+	for name := range commandTable {
+		m[name] = name
+	}
+	return m
+}()
+
+// canonicalCommand 把原始命令名解析成规范大写形式。
+//
+// 命中已知命令时全程零堆分配：大写化在栈上的定长缓冲里完成，map 查找用
+// string(buf) 形式（编译器对该模式不分配），返回的是表内共享的常量字符串
+// ——因此它可以被 AOF、事务队列等任何地方长期持有。
+// 返回 ok=false 表示不是已知命令，调用方自行走分配路径拿大写名用于报错。
+func canonicalCommand(raw []byte) (string, bool) {
+	// 最长的已知命令是 PUNSUBSCRIBE（12 字节），24 足够并留出余量
+	if len(raw) == 0 || len(raw) > 24 {
+		return "", false
+	}
+	var buf [24]byte
+	for i, b := range raw {
+		if 'a' <= b && b <= 'z' {
+			b -= 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	name, ok := commandNames[string(buf[:len(raw)])]
+	return name, ok
+}
+
 // lookupCommand 返回命令元信息。
 func lookupCommand(name string) (commandSpec, bool) {
 	spec, ok := commandTable[name]
