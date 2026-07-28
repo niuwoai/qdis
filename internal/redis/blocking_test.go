@@ -17,7 +17,7 @@ func blockSession(t *testing.T, m *TenantManager, srv *Server) *txSession {
 		t.Fatal(err)
 	}
 	c := &txConn{}
-	c.ctx = &connCtx{instanceID: "t", authenticated: true, remoteAddr: "127.0.0.1:0"}
+	c.ctx = &connCtx{instanceID: "t", authenticated: true, remoteAddr: "127.0.0.1:0", id: int(connSeq.Add(1))}
 	return &txSession{s: srv, tenant: tenant, conn: c}
 }
 

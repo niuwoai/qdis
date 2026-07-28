@@ -171,7 +171,11 @@ func (s *Server) Start() error {
 				return false
 			}
 			// 连接建立时初始化上下文
-			setConnCtx(conn, &connCtx{authenticated: false, remoteAddr: conn.RemoteAddr()})
+			setConnCtx(conn, &connCtx{
+				authenticated: false,
+				remoteAddr:    conn.RemoteAddr(),
+				id:            int(connSeq.Add(1)),
+			})
 			// 不发送欢迎语，否则会破坏 RESP 协议（客户端会将欢迎语误认为第一条命令的响应）
 			return true
 		},
@@ -290,7 +294,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		}
 		s.cmdAuth(conn, args)
 		return
-	case "PING", "QUIT", "SELECT":
+	case "PING", "QUIT", "SELECT", "HELLO":
 		if !isAuthenticated(conn) && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
 			conn.WriteError("ERR rate limit exceeded")
 			return
@@ -298,6 +302,9 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		switch command {
 		case "PING":
 			s.cmdPing(conn, args)
+		case "HELLO":
+			// 认证前也要能协商协议版本，与 Redis 一致
+			s.cmdHello(conn, args)
 		case "QUIT":
 			conn.WriteString("OK")
 			conn.Close()
@@ -595,6 +602,16 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdPublish(conn, tenant, args)
 	case "PUBSUB":
 		s.cmdPubsub(conn, tenant, args)
+
+	// 内省命令
+	case "ECHO":
+		s.cmdEcho(conn, args)
+	case "CLIENT":
+		s.cmdClient(conn, args)
+	case "CONFIG":
+		s.cmdConfig(conn, tenant, args)
+	case "COMMAND":
+		s.cmdCommand(conn, args)
 
 	// 服务器命令
 	case "INFO":

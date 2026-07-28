@@ -157,6 +157,13 @@ var commandTable = map[string]commandSpec{
 	"PUBLISH":      {minArgs: 2, maxArgs: 2, write: true},
 	"PUBSUB":       {minArgs: 1, maxArgs: -1},
 
+	// 内省
+	"ECHO":    {minArgs: 1, maxArgs: 1},
+	"HELLO":   {minArgs: 0, maxArgs: -1},
+	"CLIENT":  {minArgs: 1, maxArgs: -1},
+	"CONFIG":  {minArgs: 1, maxArgs: -1},
+	"COMMAND": {minArgs: 0, maxArgs: -1},
+
 	// 服务器
 	"INFO":   {minArgs: 0, maxArgs: 1},
 	"DBSIZE": {minArgs: 0, maxArgs: 0},

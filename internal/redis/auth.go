@@ -19,6 +19,18 @@ type connCtx struct {
 	lastUsed      int64       // 最后使用时间（Unix 纳秒时间戳，用于观测）
 	sub           *subscriber // 非 nil 表示连接已被订阅循环接管
 	tx            *txState    // 事务状态，首次用到 MULTI/WATCH 时创建
+	id            int         // 连接序号，供 CLIENT ID / HELLO 返回
+	name          string      // CLIENT SETNAME 设置的名字
+	libName       string      // CLIENT SETINFO 上报的客户端库名
+	libVer        string      // CLIENT SETINFO 上报的客户端库版本
+}
+
+// connSeq 为每条连接分配递增的序号，供 CLIENT ID 与 HELLO 使用。
+var connSeq atomic.Int64
+
+// connectionID 返回连接序号。
+func connectionID(conn redcon.Conn) int {
+	return int(getConnCtx(conn).id)
 }
 
 var (

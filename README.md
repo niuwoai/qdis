@@ -92,7 +92,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 
 ## 支持的命令
 
-- **连接**：PING, AUTH, QUIT, SELECT
+- **连接**：PING, AUTH, QUIT, SELECT, ECHO, HELLO
+- **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS）
 - **事务**：MULTI, EXEC, DISCARD, WATCH, UNWATCH
 - **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET
   - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
@@ -118,7 +119,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 
 - 脚本：`EVAL` / `EVALSHA` / `SCRIPT`
 - 有序集合的阻塞命令：`BZPOPMIN` / `BZPOPMAX`
-- RESP3 与 `HELLO`、`CLIENT`、`CONFIG`、`COMMAND`
+- RESP3（`HELLO 3` 按 Redis 约定返回 `NOPROTO`，客户端回落到 RESP2）
+- `CONFIG SET`（配额与策略按租户下发，请用控制 API）
 - Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
 - 位图、HyperLogLog、GEO
 - 主从复制、Sentinel、Cluster
@@ -196,6 +198,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.7.0-rc2
+当前版本：1.8.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)

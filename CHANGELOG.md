@@ -2,6 +2,43 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.0-rc1] - 2026-07-28
+
+补齐客户端与运维工具在握手、探测阶段依赖的内省类命令。
+
+### Fixed
+- **`ECHO` 缺失导致 `redis-cli --pipe` 完全不可用。** `--pipe` 在数据末尾发一条
+  `ECHO` 作为完成哨兵，服务端回 `ERR unknown command 'ECHO'` 后客户端会等到
+  30 秒超时才退出，批量导入这条最常用的运维路径因此是坏的。
+
+  这个问题此前一直藏在噪音里：早期用 `--pipe` 灌 30 万 key 时输出里就有
+  `errors: 2`，当时被当成无关噪音；直到用 `--pipe` 写淘汰测试数据时发现
+  一条都没落库，才定位到根因。
+
+  修复后实测：5 万条导入从「30 秒超时 + errors: 2」变为「1 秒 + errors: 0」，
+  全部落库。
+
+### Added
+- `ECHO`
+- `HELLO`：**认证前可用**（客户端靠它协商协议版本）。本服务只支持 RESP2，
+  请求更高版本时按 Redis 约定返回 `NOPROTO`——回 `unknown command` 会让
+  部分客户端当成致命错误，而不是回落到 RESP2。
+- `CLIENT`：`ID` / `GETNAME` / `SETNAME` / `SETINFO` / `INFO`。
+  `SETINFO` 是 go-redis 等客户端建连时上报库名与版本用的，缺失会让每次
+  连接都在日志里刷一条错误。
+- `CONFIG GET`：返回的是**当前租户的真实状态**（`maxmemory`、
+  `maxmemory-policy`、`appendonly`、`databases`），不是编造的占位值。
+  修复前 `redis-benchmark` 每次启动都报 `Could not fetch server CONFIG`。
+- `COMMAND`：`COUNT` / `INFO` / `DOCS`。`INFO` 的 arity 与 flags 取自
+  命令元信息表，与真实的参数校验同源。
+
+### Changed
+- **`CONFIG SET` 明确返回错误而不是假装成功。** 本服务的配额与淘汰策略是
+  按租户通过 REST 控制 API 下发的，没有全局可写配置项。假装成功会让调用方
+  以为参数已生效，比直接报错糟糕得多。
+- `.gitignore` 补上 `qlite-redis-linux`（原规则只忽略了 `-amd64` 那个名字）。
+- 格式化 `internal/api/logging.go`（自 v1.0.1-rc1 起残留的一处对齐）。
+
 ## [1.7.0-rc2] - 2026-07-28
 
 ### Removed

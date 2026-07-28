@@ -62,7 +62,7 @@ func newTxSession(t *testing.T, m *TenantManager, instanceID string) *txSession 
 		t.Fatal(err)
 	}
 	c := &txConn{}
-	c.ctx = &connCtx{instanceID: instanceID, authenticated: true, remoteAddr: "127.0.0.1:0"}
+	c.ctx = &connCtx{instanceID: instanceID, authenticated: true, remoteAddr: "127.0.0.1:0", id: int(connSeq.Add(1))}
 	return &txSession{s: NewServer(":0", m), tenant: tenant, conn: c}
 }
 
@@ -408,7 +408,7 @@ func TestCommandTableMatchesRouter(t *testing.T) {
 
 	// 事务控制指令在 dispatch 层处理，不出现在 routeCommand 里
 	for name := range commandTable {
-		if isTransactionCommand(name) || name == "AUTH" {
+		if isTransactionCommand(name) || name == "AUTH" || name == "HELLO" {
 			continue
 		}
 		if !routed[name] {

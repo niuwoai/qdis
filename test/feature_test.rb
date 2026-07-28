@@ -31,6 +31,7 @@ class FeatureSuite
     check_list_commands
     check_zset_commands
     check_eviction
+    check_introspection
   ensure
     @api.request('DELETE', "/api/v1/tenants/#{INSTANCE_ID}")
   end
@@ -271,6 +272,43 @@ class FeatureSuite
   end
 
   # ---- 有序集合 ---------------------------------------------------------
+
+  # ---- 内省命令 ------------------------------------------------------
+  #
+  # ECHO 缺失会直接弄坏 redis-cli --pipe（它用 ECHO 作完成哨兵），
+  # 其余几个缺失会让客户端库与压测工具在每次连接时刷一遍错误。
+  def check_introspection
+    g = '内省命令'
+    r = client
+
+    expect(g, 'ECHO 原样回显', 'hello', r.echo('hello'))
+    expect(g, 'CLIENT ID 非零', true, r.client(:id).to_i > 0)
+    expect(g, 'CLIENT SETNAME/GETNAME', 'w1', (r.client(:setname, 'w1'); r.client(:getname)))
+    expect(g, 'COMMAND COUNT 非零', true, r.command(:count).to_i > 0)
+
+    cfg = r.config(:get, 'maxmemory-policy')
+    expect(g, 'CONFIG GET 返回真实策略', 'noeviction', cfg['maxmemory-policy'])
+    cfg2 = r.config(:get, 'databases')
+    expect(g, 'CONFIG GET databases', '16', cfg2['databases'])
+
+    # 配额按租户下发，没有全局可写配置；假装成功会让调用方以为参数生效了
+    begin
+      r.config(:set, 'maxmemory', '999')
+      record(g, 'CONFIG SET 明确报错而非假装成功', false, '报错', '静默成功')
+    rescue Redis::CommandError => e
+      record(g, 'CONFIG SET 明确报错而非假装成功', true, '报错', e.message)
+    end
+
+    # 只支持 RESP2：更高版本必须回 NOPROTO，客户端据此回落
+    begin
+      r.call('HELLO', '3')
+      record(g, 'HELLO 3 返回 NOPROTO', false, 'NOPROTO...', '无报错')
+    rescue Redis::CommandError => e
+      record(g, 'HELLO 3 返回 NOPROTO', e.message.include?('NOPROTO'), 'NOPROTO...', e.message)
+    end
+  ensure
+    r&.close
+  end
 
   def check_zset_commands
     g = '有序集合'

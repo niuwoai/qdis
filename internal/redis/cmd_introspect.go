@@ -1,0 +1,273 @@
+package redis
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/tidwall/redcon"
+
+	"qlite-redis/config"
+)
+
+// 本文件实现客户端与运维工具在握手、探测阶段会用到的内省类命令。
+//
+// 它们不碰 keyspace，但缺失会造成两类后果：
+//
+//   - ECHO 缺失会**直接弄坏 redis-cli --pipe**。--pipe 在数据末尾发一条 ECHO
+//     作为完成哨兵，收到错误后会等到 30 秒超时退出，批量导入这条最常用的
+//     运维路径因此不可用。这是本文件存在的首要原因。
+//   - CONFIG / CLIENT / COMMAND / HELLO 缺失不会阻断连接（主流客户端库都容错），
+//     但会在日志里刷错误、让 redis-benchmark 报 "Could not fetch server CONFIG"，
+//     也让 go-redis 的 CLIENT SETINFO 每次连接都失败一次。
+
+// cmdEcho 处理 ECHO 命令
+func (s *Server) cmdEcho(conn redcon.Conn, args []string) {
+	if len(args) != 1 {
+		conn.WriteError("ERR wrong number of arguments for 'ECHO' command")
+		return
+	}
+	conn.WriteBulkString(args[0])
+}
+
+// cmdHello 处理 HELLO 命令。
+//
+// 本服务只支持 RESP2。按 Redis 的约定，客户端请求更高协议版本时应返回
+// NOPROTO 错误，客户端据此回落到 RESP2——直接回 "unknown command" 会让
+// 部分客户端把它当成致命错误。
+func (s *Server) cmdHello(conn redcon.Conn, args []string) {
+	if len(args) > 0 {
+		ver, err := strconv.Atoi(args[0])
+		if err != nil {
+			conn.WriteError("NOPROTO unsupported protocol version")
+			return
+		}
+		if ver != 2 {
+			conn.WriteError("NOPROTO unsupported protocol version")
+			return
+		}
+	}
+
+	// RESP2 下 HELLO 的回复是扁平的 key-value 数组
+	conn.WriteArray(14)
+	conn.WriteBulkString("server")
+	conn.WriteBulkString("qlite-redis")
+	conn.WriteBulkString("version")
+	conn.WriteBulkString(config.Version)
+	conn.WriteBulkString("proto")
+	conn.WriteInt(2)
+	conn.WriteBulkString("id")
+	conn.WriteInt(connectionID(conn))
+	conn.WriteBulkString("mode")
+	conn.WriteBulkString("standalone")
+	conn.WriteBulkString("role")
+	conn.WriteBulkString("master")
+	conn.WriteBulkString("modules")
+	conn.WriteArray(0)
+}
+
+// cmdClient 处理 CLIENT 命令的子集。
+func (s *Server) cmdClient(conn redcon.Conn, args []string) {
+	if len(args) < 1 {
+		conn.WriteError("ERR wrong number of arguments for 'CLIENT' command")
+		return
+	}
+	c := getConnCtx(conn)
+
+	switch strings.ToUpper(args[0]) {
+	case "ID":
+		conn.WriteInt(connectionID(conn))
+
+	case "GETNAME":
+		if c.name == "" {
+			conn.WriteNull()
+			return
+		}
+		conn.WriteBulkString(c.name)
+
+	case "SETNAME":
+		if len(args) != 2 {
+			conn.WriteError("ERR wrong number of arguments for 'CLIENT SETNAME'")
+			return
+		}
+		// Redis 不允许名字里带空格或换行，否则会破坏 CLIENT LIST 的格式
+		if strings.ContainsAny(args[1], " \n\r") {
+			conn.WriteError("ERR Client names cannot contain spaces, newlines or special characters.")
+			return
+		}
+		c.name = args[1]
+		conn.WriteString("OK")
+
+	case "SETINFO":
+		// go-redis 等客户端在建连时上报库名与版本，仅作记录，回 OK 即可
+		if len(args) != 3 {
+			conn.WriteError("ERR wrong number of arguments for 'CLIENT SETINFO'")
+			return
+		}
+		switch strings.ToUpper(args[1]) {
+		case "LIB-NAME":
+			c.libName = args[2]
+		case "LIB-VER":
+			c.libVer = args[2]
+		default:
+			conn.WriteError("ERR Unrecognized option '" + args[1] + "'")
+			return
+		}
+		conn.WriteString("OK")
+
+	case "INFO":
+		conn.WriteBulkString(clientInfoLine(conn, c))
+
+	default:
+		conn.WriteError("ERR Unknown CLIENT subcommand '" + args[0] + "'")
+	}
+}
+
+// clientInfoLine 按 Redis 的 CLIENT INFO 格式输出当前连接的信息。
+func clientInfoLine(conn redcon.Conn, c *connCtx) string {
+	var b strings.Builder
+	b.WriteString("id=" + strconv.Itoa(connectionID(conn)))
+	b.WriteString(" addr=" + c.remoteAddr)
+	b.WriteString(" name=" + c.name)
+	b.WriteString(" db=" + strconv.Itoa(c.selectedDB))
+	b.WriteString(" resp=2")
+	b.WriteString(" lib-name=" + c.libName)
+	b.WriteString(" lib-ver=" + c.libVer)
+	return b.String()
+}
+
+// cmdConfig 处理 CONFIG 命令的只读子集。
+//
+// 只实现 GET：本服务的配额是**按租户**下发的（通过 REST 控制 API），
+// 没有全局可写的配置项。CONFIG SET 若假装成功会造成更坏的后果——
+// 客户端以为改了参数，实际什么都没发生。因此明确报错。
+func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string) {
+	if len(args) < 1 {
+		conn.WriteError("ERR wrong number of arguments for 'CONFIG' command")
+		return
+	}
+
+	switch strings.ToUpper(args[0]) {
+	case "GET":
+		if len(args) < 2 {
+			conn.WriteError("ERR wrong number of arguments for 'CONFIG GET'")
+			return
+		}
+		params := s.configParams(tenant)
+		// 按 glob 匹配，与 Redis 一致（redis-benchmark 用的是 CONFIG GET save 之类）
+		matched := make([]string, 0, len(params)*2)
+		for _, name := range configParamOrder {
+			for _, pattern := range args[1:] {
+				if matchGlobPattern(strings.ToLower(pattern), name) {
+					matched = append(matched, name, params[name])
+					break
+				}
+			}
+		}
+		conn.WriteArray(len(matched))
+		for _, v := range matched {
+			conn.WriteBulkString(v)
+		}
+
+	case "SET":
+		conn.WriteError("ERR CONFIG SET is not supported: 配额与策略按租户下发，请使用控制 API")
+
+	case "RESETSTAT":
+		conn.WriteString("OK")
+
+	default:
+		conn.WriteError("ERR Unknown CONFIG subcommand '" + args[0] + "'")
+	}
+}
+
+// configParamOrder 固定输出顺序，让响应可预期、便于测试。
+var configParamOrder = []string{"maxmemory", "maxmemory-policy", "appendonly", "save", "databases"}
+
+// configParams 返回映射到真实状态的配置项。
+// 这里的值都是**当前租户**的实际配置，不是编造的占位值。
+func (s *Server) configParams(tenant *TenantStore) map[string]string {
+	appendonly := "no"
+	if s.aof != nil {
+		appendonly = "yes"
+	}
+	return map[string]string{
+		"maxmemory":        strconv.FormatInt(tenant.GetMemoryLimit(), 10),
+		"maxmemory-policy": tenant.EvictionPolicy().String(),
+		"appendonly":       appendonly,
+		// 本服务的快照周期由启动参数控制，不按 Redis 的 save 规则表达
+		"save":      "",
+		"databases": strconv.Itoa(NumDBs),
+	}
+}
+
+// cmdCommand 处理 COMMAND 命令的子集。
+func (s *Server) cmdCommand(conn redcon.Conn, args []string) {
+	if len(args) == 0 {
+		// 无参数时 Redis 返回全部命令的描述，这里只给出与命令表一致的条目
+		conn.WriteArray(len(commandTable))
+		for name := range commandTable {
+			writeCommandInfo(conn, name, commandTable[name])
+		}
+		return
+	}
+
+	switch strings.ToUpper(args[0]) {
+	case "COUNT":
+		conn.WriteInt(len(commandTable))
+
+	case "INFO":
+		names := args[1:]
+		if len(names) == 0 {
+			conn.WriteArray(0)
+			return
+		}
+		conn.WriteArray(len(names))
+		for _, name := range names {
+			spec, ok := lookupCommand(strings.ToUpper(name))
+			if !ok {
+				conn.WriteNull()
+				continue
+			}
+			writeCommandInfo(conn, strings.ToLower(name), spec)
+		}
+
+	case "DOCS":
+		// redis-cli 用它做补全提示，拿不到就退化成无提示，回空 map 即可
+		conn.WriteArray(0)
+
+	default:
+		conn.WriteError("ERR Unknown COMMAND subcommand '" + args[0] + "'")
+	}
+}
+
+// writeCommandInfo 输出单条命令的元信息，格式对齐 Redis 的 COMMAND INFO。
+func writeCommandInfo(conn redcon.Conn, name string, spec commandSpec) {
+	conn.WriteArray(6)
+	conn.WriteBulkString(strings.ToLower(name))
+	// arity：正数表示固定参数个数，负数表示「至少」，均含命令名本身
+	if spec.maxArgs < 0 {
+		conn.WriteInt(-(spec.minArgs + 1))
+	} else if spec.minArgs == spec.maxArgs {
+		conn.WriteInt(spec.minArgs + 1)
+	} else {
+		conn.WriteInt(-(spec.minArgs + 1))
+	}
+	// flags
+	if spec.write {
+		conn.WriteArray(2)
+		conn.WriteBulkString("write")
+		conn.WriteBulkString("denyoom")
+	} else {
+		conn.WriteArray(1)
+		conn.WriteBulkString("readonly")
+	}
+	// first key / last key / step
+	if spec.keys == nil {
+		conn.WriteInt(0)
+		conn.WriteInt(0)
+		conn.WriteInt(0)
+		return
+	}
+	conn.WriteInt(1)
+	conn.WriteInt(1)
+	conn.WriteInt(1)
+}

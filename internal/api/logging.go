@@ -10,7 +10,7 @@ import (
 // responseWriter 包装 http.ResponseWriter 以捕获状态码和字节数
 type responseWriter struct {
 	http.ResponseWriter
-	status int
+	status  int
 	written int64
 }
 
