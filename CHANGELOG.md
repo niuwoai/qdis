@@ -2,6 +2,60 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.0-rc1] - 2026-07-28
+
+### Changed
+- **行为变更：`memory_limit_bytes` 的含义已修正为「存活堆字节数」。**
+  此前它只统计 key 与 value 的原始字节，完全没有计入 Go 的容器开销——
+  一个 string key 会同时被 3 个 map 和 2 个切片引用，每处都要付 map 桶、
+  string header 的代价。实测账面数字仅为真实占用的 1/1.8 到 1/6.2，
+  配额与淘汰策略因此形同虚设：上限设 64 MB 时真实占用早已冲过 150 MB。
+
+  各类型的开销系数改为实测标定（见 `internal/redis/memsize.go`）：
+
+  | 类型 | 单条容器开销 | 修正前账面倍数 | 修正后 |
+  |------|------|------|------|
+  | string | 160 B/key | 1.89x | 1.02x |
+  | string + TTL | 额外 64 B | 2.45x | 1.01x |
+  | hash 字段 | 72 B | 2.78x | 1.01x |
+  | list 元素 | 24 B | 1.81x | 1.00x |
+  | set 成员 | 56 B | 3.17x | 0.96x |
+  | zset 成员 | 112 B | 4.26x | 1.01x |
+  | stream 条目 | 384 B | 6.20x | 0.97x |
+
+  **影响**：同一个 `memory_limit_bytes` 现在能存的数据量约为原先的 1/2 到 1/6
+  （取决于类型）。当前没有线上租户，因此选择在此刻修正而非叠加兼容层——
+  越晚改，依赖旧数字的地方越多。按数据量规划容量时需重新标定套餐档位。
+
+### Added
+- 新增 `GO_MEMORY_LIMIT_BYTES` 配置，为进程设置 Go 软内存上限（GOMEMLIMIT）。
+  账面贴合的是存活堆，而进程 RSS 通常是存活堆的约 2 倍（`GOGC=100` 会让堆
+  长到存活量两倍才回收，且空闲页不会立刻归还操作系统）。设置该项后，运行时
+  会在接近上限时加大回收力度，把内存压力转成 CPU 开销而不是被 OOM killer 杀掉。
+  容量规划建议：所有租户配额之和不超过该值的一半。
+- 新增 `TestMeasureMemoryOverhead`：用 `runtime.ReadMemStats` 实测各类型的
+  真实开销并输出标定表，同时作为回归护栏——偏差超过 1.5 倍即失败。
+- 新增 `List.Each`，免分配遍历列表，用于内存计量求和。
+
+### Fixed
+- **修复内存计量的不对称漂移。** 集合类型建 key 时漏记了 key 自身的固定成本，
+  删除时却照退，账面持续偏低；Stream 反向偏高。`if usedBytes < 0 { = 0 }`
+  的兜底把负向漂移掩盖了，因此一直没被发现。
+
+  收费点收敛到四个关口：`setKeyTypeUnsafe`（建 key）、`setTTLUnsafe` /
+  `clearTTLUnsafe`（TTL）、`deleteKeyUnsafe` 与 `dropEmptyCollectionUnsafe`
+  （退款）。命令实现只负责值的增量，全部经由 `memsize.go` 的统一口径函数。
+- TTL 记录的开销此前完全没有计入账面，现按 64 B/条计入。
+- 配额预检此前不含新建 key 的固定成本，写入可绕过上限；现由
+  `newKeyBaseCharge` 补上。
+
+### Testing
+- 新增 `TestMemoryAccountingReturnsToZero`：17 组「建立 → 全删」用例，
+  覆盖各类型及覆盖写、部分删除、LTRIM/LREM/LSET/LMOVE、多逻辑库混用，
+  断言账面精确归零，并在中间态核对账面与逐 key 估算之和一致。
+- 新增 `TestMemoryAccountingRandomOpsReturnToZero`：4000 步随机操作序列，
+  固定种子可复现，每 200 步核对一次以缩小定位区间。
+
 ## [1.6.0-rc1] - 2026-07-28
 
 ### Added

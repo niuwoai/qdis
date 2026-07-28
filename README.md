@@ -47,6 +47,7 @@ export PERSISTENCE_INTERVAL=5
 | UNAUTH_CMD_PER_SEC | 1000 | 未认证命令每 IP 每秒上限 |
 | AUTH_MAX_FAILURES | 100 | AUTH 连续失败多少次后锁定该 IP |
 | AUTH_LOCKOUT_SECONDS | 60 | AUTH 锁定时长（秒） |
+| GO_MEMORY_LIMIT_BYTES | 0（不设置） | 进程级 Go 软内存上限，见「内存计量与容量规划」 |
 
 安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
 NAT/负载均衡之后」的常见部署，直接暴露公网时应调低。详见
@@ -123,9 +124,31 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - 主从复制、Sentinel、Cluster
 - 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
 
-**内存计量按逻辑字节数统计，实际 RSS 约为其 3.6 倍**——`memory_limit_bytes`
-目前不等于宿主机上的真实占用，按它规划容量会在预期的四分之一处 OOM。
-这一项将单独修正。
+## 内存计量与容量规划
+
+`memory_limit_bytes` 统计的是**存活堆字节数**，含 Go 容器开销（map 桶、
+string header 等），实测与 `runtime.ReadMemStats` 的偏差在 4% 以内。
+各类型的开销系数由 `TestMeasureMemoryOverhead` 实测标定。
+
+但**进程 RSS 通常是存活堆的约 2 倍**：Go 默认 `GOGC=100`，堆会长到存活量的
+两倍才触发回收，且运行时不会立刻把空闲页还给操作系统。实测 30 万条短 key：
+
+| 指标 | 数值 |
+|------|------|
+| 账面 `used_bytes` | 59.9 MB |
+| 存活堆（ReadMemStats） | 58.8 MB（账面/存活堆 = 1.02x）|
+| 进程 RSS 增长 | 118.9 MB（约 2 倍）|
+
+因此容量规划要用 `GO_MEMORY_LIMIT_BYTES` 给进程设软上限，并让**所有租户配额
+之和不超过它的一半**：
+
+```bash
+# 宿主机给 2 GB，则所有租户配额之和建议不超过 1 GB
+export GO_MEMORY_LIMIT_BYTES=2147483648
+```
+
+设了之后，Go 运行时会在接近上限时加大回收力度（内存压力转成 CPU 开销），
+而不是等着被 OOM killer 杀掉。
 
 ## REST API
 
@@ -173,6 +196,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.6.0-rc1
+当前版本：1.7.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)
