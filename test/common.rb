@@ -87,6 +87,14 @@ class API
   end
 end
 
+# 探测服务是否已经在运行（便于复用外部拉起的实例）
+def service_running?
+  uri = URI("http://#{API_ADDR}:#{API_PORT}/api/v1/health")
+  Net::HTTP.get_response(uri).code == '200'
+rescue StandardError
+  false
+end
+
 # 服务管理
 class ServiceManager
   attr_reader :pid

@@ -6,6 +6,11 @@ qlite-redis-linux-amd64
 # 持久化文件
 dump.rdb
 *.rdb
+*.rdb.bak
+*.aof
+
+# 测试报告产物
+/reports/
 
 # 临时文件
 *.tmp
