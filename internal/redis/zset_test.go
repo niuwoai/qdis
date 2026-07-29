@@ -214,24 +214,44 @@ func TestSortedSetTiesOrderedByMember(t *testing.T) {
 	}
 }
 
+// 期望值全部对着真实 Redis 7.2 实测取得，不是照 Go 的 strconv 推断的。
+// 此前这里断言 1234567890 应输出 "1.23456789e+09"——那是 Go 的 %g 行为，
+// Redis 输出的是 "1234567890"。测试把错误的实现固化住了，直到 GEO 的
+// 52 位 geohash 分值以科学计数法发给客户端才暴露出来。
 func TestFormatScore(t *testing.T) {
 	cases := map[float64]string{
-		1:                "1",
+		1:             "1",
+		-2:            "-2",
+		100:           "100",
+		0:             "0",
+		1234567890:    "1234567890",
+		math.MaxInt32: "2147483647",
+		// GEO 的分值就落在这个量级，必须是整数形态
+		3479099956230698: "3479099956230698",
+		// double2ll 的边界：±LLONG_MAX/2，超出就走浮点格式化
+		4611686018427387904:  "4611686018427387904",
+		-4611686018427387904: "-4611686018427387904",
+
 		1.5:              "1.5",
-		-2:               "-2",
 		0.1:              "0.1",
-		math.Inf(1):      "inf",
-		math.Inf(-1):     "-inf",
-		1234567890:       "1.23456789e+09",
-		0:                "0",
-		math.MaxInt32:    "2.147483647e+09",
-		-0.000001:        "-1e-06",
 		3.14159265358979: "3.14159265358979",
+		// 定点与科学计数的分界恰好在 1e-6 / 1e-7 之间
+		-0.000001: "-0.000001",
+		1e-7:      "1e-7",
+		1e100:     "1e+100",
+		1e19:      "1e+19",
+
+		math.Inf(1):  "inf",
+		math.Inf(-1): "-inf",
 	}
 	for in, want := range cases {
 		if got := formatScore(in); got != want {
 			t.Fatalf("formatScore(%v) = %q，期望 %q", in, got, want)
 		}
+	}
+	// 负零与正零同样输出 "0"
+	if got := formatScore(math.Copysign(0, -1)); got != "0" {
+		t.Fatalf("formatScore(-0) = %q，期望 \"0\"", got)
 	}
 }
 
