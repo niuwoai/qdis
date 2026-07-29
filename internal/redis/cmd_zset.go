@@ -31,14 +31,13 @@ func normalizeRankRange(start, stop, length int) (int, int, bool) {
 	return start, stop, true
 }
 
-// writeZMembers 输出成员列表，withScores 时按 member/score 交替输出。
+// writeZMembers 输出成员列表。
+//
+// withScores 的形态两种协议下不同：RESP2 是扁平交替数组，
+// RESP3 是二元组数组且分值为 double 类型，交给 writeScoredMembers 统一处理。
 func writeZMembers(conn redcon.Conn, members []ZMember, withScores bool) {
 	if withScores {
-		conn.WriteArray(len(members) * 2)
-		for _, m := range members {
-			conn.WriteBulkString(m.Member)
-			conn.WriteBulkString(formatScore(m.Score))
-		}
+		writeScoredMembers(conn, members)
 		return
 	}
 	conn.WriteArray(len(members))
@@ -330,7 +329,7 @@ func (s *Server) cmdZScore(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteNull()
 		return
 	}
-	conn.WriteBulkString(formatScore(score))
+	writeDouble(conn, score)
 }
 
 // cmdZCount 处理 ZCOUNT 命令
@@ -431,5 +430,5 @@ func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	if !exists {
 		db.setKeyTypeUnsafe(key, TypeZSet).obj = zset
 	}
-	conn.WriteBulkString(formatScore(newScore))
+	writeDouble(conn, newScore)
 }

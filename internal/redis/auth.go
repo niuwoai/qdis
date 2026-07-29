@@ -28,6 +28,11 @@ type connCtx struct {
 	// 消费方保存 args 切片本身——AOF 与事务入队均克隆（见对应实现）。
 	argsBuf []string     // 参数切片缓冲，每条命令开头清残留后复用
 	tracked trackingConn // 错误跟踪包装，避免每条命令一次堆分配
+
+	// proto 是 HELLO 协商到的协议版本，0 与 2 都按 RESP2 处理。
+	// resp3 是复用的包装器，避免每条命令为它分配一次。
+	proto int
+	resp3 resp3Conn
 }
 
 // connSeq 为每条连接分配递增的序号，供 CLIENT ID 与 HELLO 使用。

@@ -7,16 +7,7 @@ import (
 // NumDBs 每个租户的数据库数量（0-15，兼容 Redis）
 const NumDBs = 16
 
-// StreamEntry Stream 条目：ID (timestamp-sequence) -> field-value pairs
-type StreamEntry struct {
-	ID     string
-	Fields map[string]string
-}
-
-// Stream 结构：按 ID 有序存储
-type Stream struct {
-	Entries []StreamEntry
-}
+// Stream 相关的类型定义已移到 stream.go。
 
 // entry 是一个 key 的全部状态。
 //

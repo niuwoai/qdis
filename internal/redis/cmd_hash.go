@@ -109,7 +109,7 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
 	if db.keyExpiredNowUnsafe(key) {
-		conn.WriteArray(0)
+		writeMapLen(conn, 0)
 		return
 	}
 	if db.wrongTypeUnsafe(key, TypeHash) {
@@ -118,11 +118,12 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	hash, ok := db.hashVal(key)
 	if !ok {
-		conn.WriteArray(0)
+		writeMapLen(conn, 0)
 		return
 	}
 
-	conn.WriteArray(len(hash) * 2)
+	// RESP3 下是 map 类型，RESP2 下退化成扁平的键值数组
+	writeMapLen(conn, len(hash))
 	for field, value := range hash {
 		conn.WriteBulkString(field)
 		conn.WriteBulkString(value)

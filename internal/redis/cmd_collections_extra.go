@@ -254,11 +254,11 @@ func (s *Server) cmdHRandField(conn redcon.Conn, db *RedisDB, args []string) {
 		}
 		picked := pickRandom(fields, count)
 		if withValues {
-			conn.WriteArray(len(picked) * 2)
+			pairs := make([]string, 0, len(picked)*2)
 			for _, f := range picked {
-				conn.WriteBulkString(f)
-				conn.WriteBulkString(h[f])
+				pairs = append(pairs, f, h[f])
 			}
+			writeFieldValuePairs(conn, pairs)
 			return
 		}
 		conn.WriteArray(len(picked))
@@ -396,7 +396,8 @@ func (s *Server) cmdSetAlgebra(conn redcon.Conn, db *RedisDB, op int, name strin
 		conn.WriteError(errMsg)
 		return
 	}
-	conn.WriteArray(len(result))
+	// RESP3 下 SUNION/SINTER/SDIFF 都是 set 类型
+	writeSetLen(conn, len(result))
 	for m := range result {
 		conn.WriteBulkString(m)
 	}
@@ -464,7 +465,7 @@ func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	if !ok || count == 0 {
 		tenant.mu.Unlock()
 		if hasCount {
-			conn.WriteArray(0)
+			writeSetLen(conn, 0)
 		} else {
 			conn.WriteNull()
 		}
@@ -507,7 +508,9 @@ func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if hasCount {
-		conn.WriteArray(len(picked))
+		// 带 count 的 SPOP 在 RESP3 下是 set；不带 count 的返回单个成员，
+		// 两种协议下都是普通 bulk string
+		writeSetLen(conn, len(picked))
 		for _, m := range picked {
 			conn.WriteBulkString(m)
 		}
@@ -709,10 +712,12 @@ func (s *Server) cmdZPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, rev
 	if zset.Len() == 0 {
 		db.dropEmptyCollectionUnsafe(key)
 	}
+	// 与带 WITHSCORES 的范围查询不同：ZPOPMIN/MAX 在 RESP3 下仍是扁平数组，
+	// 只有分值变成 double。实测确认，不要想当然地改成嵌套二元组。
 	conn.WriteArray(len(popped) * 2)
 	for _, m := range popped {
 		conn.WriteBulkString(m.Member)
-		conn.WriteBulkString(strconv.FormatFloat(m.Score, 'g', -1, 64))
+		writeDouble(conn, m.Score)
 	}
 }
 
@@ -800,7 +805,7 @@ func (s *Server) cmdZMScore(conn redcon.Conn, db *RedisDB, args []string) {
 	for _, m := range args[1:] {
 		if zset != nil {
 			if score, ok := zset.Score(m); ok {
-				conn.WriteBulkString(formatScore(score))
+				writeDouble(conn, score)
 				continue
 			}
 		}
@@ -855,12 +860,12 @@ func (s *Server) cmdZRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	picked := pickRandom(members, count)
 	if withScores {
-		conn.WriteArray(len(picked) * 2)
+		scored := make([]ZMember, 0, len(picked))
 		for _, m := range picked {
 			score, _ := zset.Score(m)
-			conn.WriteBulkString(m)
-			conn.WriteBulkString(formatScore(score))
+			scored = append(scored, ZMember{Member: m, Score: score})
 		}
+		writeScoredMembers(conn, scored)
 		return
 	}
 	conn.WriteArray(len(picked))

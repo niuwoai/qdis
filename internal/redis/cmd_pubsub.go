@@ -91,9 +91,10 @@ func (s *Server) cmdPUnsubscribe(conn redcon.Conn, tenant *TenantStore, args []s
 	setSubscribed(conn, s.pubSub.SubCount(sub) > 0)
 }
 
-// writeSubConfirm 输出 (P)SUBSCRIBE / (P)UNSUBSCRIBE 的三元组确认帧
+// writeSubConfirm 输出 (P)SUBSCRIBE / (P)UNSUBSCRIBE 的三元组确认帧。
+// RESP3 下这些确认帧同样是 push 类型，不是普通数组。
 func writeSubConfirm(conn redcon.Conn, kind, name string, count int) {
-	conn.WriteArray(3)
+	writePushLen(conn, 3)
 	conn.WriteBulkString(kind)
 	conn.WriteBulkString(name)
 	conn.WriteInt(count)
@@ -101,7 +102,7 @@ func writeSubConfirm(conn redcon.Conn, kind, name string, count int) {
 
 // writeEmptyUnsubConfirm 输出无订阅可取消时的确认帧（channel 位为 nil）
 func writeEmptyUnsubConfirm(conn redcon.Conn, kind string) {
-	conn.WriteArray(3)
+	writePushLen(conn, 3)
 	conn.WriteBulkString(kind)
 	conn.WriteNull()
 	conn.WriteInt(0)

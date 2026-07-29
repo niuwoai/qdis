@@ -231,8 +231,9 @@ func (s *Server) cmdGeoPos(conn redcon.Conn, db *RedisDB, args []string) {
 			continue
 		}
 		conn.WriteArray(2)
-		conn.WriteBulkString(formatGeoCoord(lon))
-		conn.WriteBulkString(formatGeoCoord(lat))
+		// RESP3 下坐标是 double 类型，文本形式与 RESP2 相同
+		writeDoubleString(conn, formatGeoCoord(lon))
+		writeDoubleString(conn, formatGeoCoord(lat))
 	}
 }
 
@@ -523,8 +524,8 @@ func writeGeoResults(conn redcon.Conn, points []geoPoint, spec geoSearchSpec) {
 		}
 		if spec.withCoord {
 			conn.WriteArray(2)
-			conn.WriteBulkString(formatGeoCoord(p.lon))
-			conn.WriteBulkString(formatGeoCoord(p.lat))
+			writeDoubleString(conn, formatGeoCoord(p.lon))
+			writeDoubleString(conn, formatGeoCoord(p.lat))
 		}
 	}
 }

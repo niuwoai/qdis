@@ -142,7 +142,7 @@ func (s *Server) detachForSubscribe(conn redcon.Conn, pending redcon.Command) bo
 		return false
 	}
 	c := getConnCtx(conn)
-	sub := newSubscriber(dc, conn, c.instanceID)
+	sub := newSubscriber(dc, conn, c.instanceID, c.proto == 3)
 	c.sub = sub
 
 	s.subsMu.Lock()
@@ -333,6 +333,14 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	cctx := getConnCtx(conn)
+
+	// 协商到 RESP3 的连接统一套一层写出包装。放在这里而不是每个命令里判断：
+	// WriteNull 的调用点遍布各处，包一层才不会漏。HELLO 自己不能走这条
+	// （它要在协商成功后才切换），因此它在自己的实现里处理。
+	if cctx.proto == 3 {
+		cctx.resp3.Conn = conn
+		conn = &cctx.resp3
+	}
 
 	// 命令名零分配解析：已知命令映射到表内共享常量，未知命令才走分配路径
 	//（反正马上要报 unknown command）。
@@ -858,11 +866,35 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 	case "XADD":
 		s.cmdXAdd(conn, tenant, db, args)
 	case "XRANGE":
-		s.cmdXRange(conn, db, args)
+		s.cmdXRange(conn, db, args, false)
+	case "XREVRANGE":
+		s.cmdXRange(conn, db, args, true)
 	case "XLEN":
 		s.cmdXLen(conn, db, args)
 	case "XREAD":
 		s.cmdXRead(conn, db, args)
+	case "XDEL":
+		s.cmdXDel(conn, tenant, db, args)
+	case "XTRIM":
+		s.cmdXTrim(conn, tenant, db, args)
+	case "XSETID":
+		s.cmdXSetID(conn, tenant, db, args)
+
+	// Stream 消费组
+	case "XGROUP":
+		s.cmdXGroup(conn, tenant, db, args)
+	case "XREADGROUP":
+		s.cmdXReadGroup(conn, tenant, db, args)
+	case "XACK":
+		s.cmdXAck(conn, tenant, db, args)
+	case "XPENDING":
+		s.cmdXPending(conn, db, args)
+	case "XCLAIM":
+		s.cmdXClaim(conn, tenant, db, args)
+	case "XAUTOCLAIM":
+		s.cmdXAutoClaim(conn, tenant, db, args)
+	case "XINFO":
+		s.cmdXInfo(conn, db, args)
 
 	// Pub/Sub 命令
 	case "SUBSCRIBE":
@@ -917,6 +949,14 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdDBSize(conn, db, args)
 	case "TIME":
 		s.cmdTime(conn, args)
+
+	// 对象内省与转储
+	case "OBJECT":
+		s.cmdObject(conn, tenant, db, args)
+	case "DUMP":
+		s.cmdDump(conn, db, args)
+	case "RESTORE":
+		s.cmdRestore(conn, tenant, db, args)
 
 	// 排序
 	case "SORT":

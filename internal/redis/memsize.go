@@ -13,7 +13,7 @@ package redis
 //	list 元素      25.8 B/element   → 扣掉摊薄后约 24 B
 //	set 成员       69.5 B/member    → 扣掉摊薄后约 53 B
 //	zset 成员     130.3 B/member    → 扣掉摊薄后约 114 B（map 与 btree 双份索引）
-//	stream 条目   389.5 B/entry     → 扣掉摊薄后约 388 B（每条自带一个 map）
+//	stream 条目    89.8 B/entry     → 扣掉摊薄后约 80 B（字段是扁平切片，不再是 map）
 //
 // 开销之所以这么高：一个 key 会同时被 db.keys、db.stringKeys、db.orderPos
 // 三个 map 和 db.order、db.lruClock 两个切片引用，每处都要付 map 桶、
@@ -37,9 +37,17 @@ const (
 	setMemberOverheadBytes = 56
 	// zsetMemberOverheadBytes 是有序集合中一个成员的成本，含 btree 索引那一份
 	zsetMemberOverheadBytes = 112
-	// streamEntryOverheadBytes 是 Stream 中一个条目的成本；偏高是因为每个条目
-	// 都自带一个 map[string]string 存字段
-	streamEntryOverheadBytes = 384
+	// streamEntryOverheadBytes 是 Stream 中一个条目的成本。
+	// 字段从 map[string]string 改成扁平的 []string 后这个数大幅下降——
+	// 原来的 384 里绝大部分是那个 map 的桶开销。按 TestMeasureMemoryOverhead
+	// 实测的每条 ~90B 标定。
+	streamEntryOverheadBytes = 80
+	// streamPendingOverheadBytes 是 PEL 中一条待确认记录的成本。
+	// 消费组必须计量：一个长期不 ACK 的消费者会让 PEL 一直涨，
+	// 不算进配额的话租户内存会被悄悄突破。
+	streamPendingOverheadBytes = 120
+	// streamConsumerOverheadBytes 是一个消费者自身的固定成本
+	streamConsumerOverheadBytes = 200
 	// scoreBytes 是有序集合分值（float64）占用的字节
 	scoreBytes = 8
 )
@@ -79,11 +87,40 @@ func zsetMemberSize(member string) int64 {
 	return int64(len(member)) + scoreBytes + zsetMemberOverheadBytes
 }
 
-// streamEntrySize 是 Stream 中一个条目的成本。
-func streamEntrySize(id string, fields map[string]string) int64 {
-	size := int64(len(id)) + streamEntryOverheadBytes
-	for field, value := range fields {
-		size += int64(len(field) + len(value))
+// streamFlatEntrySize 按扁平字段切片计算条目成本。
+//
+// ID 的字节数按位数算而不是 id.String()：这个函数在 XADD 的写路径上，
+// 为了量一下长度就分配一个字符串是白花的开销。
+func streamFlatEntrySize(id StreamID, fields []string) int64 {
+	size := streamIDLen(id) + streamEntryOverheadBytes
+	for _, f := range fields {
+		size += int64(len(f))
+	}
+	return size
+}
+
+// streamIDLen 是 ID 字符串形式的字节数（"ms-seq"）。
+func streamIDLen(id StreamID) int64 {
+	return int64(decimalLen(id.Ms)) + 1 + int64(decimalLen(id.Seq))
+}
+
+func decimalLen(v uint64) int {
+	n := 1
+	for v >= 10 {
+		v /= 10
+		n++
+	}
+	return n
+}
+
+// streamGroupSize 是消费组状态的成本：PEL 条目与消费者各自的固定开销。
+// 消费组能把内存吃掉不少——一个长期不 ACK 的消费者会让 PEL 一直涨，
+// 不计量的话租户配额会被悄悄突破。
+func streamGroupSize(g *StreamGroup) int64 {
+	size := int64(len(g.Name)) + streamEntryOverheadBytes
+	size += int64(len(g.Pending)) * streamPendingOverheadBytes
+	for name := range g.Consumers {
+		size += int64(len(name)) + streamConsumerOverheadBytes
 	}
 	return size
 }
@@ -130,7 +167,10 @@ func zsetTotalSize(zset *SortedSet) int64 {
 func streamTotalSize(stream *Stream) int64 {
 	var size int64
 	for _, entry := range stream.Entries {
-		size += streamEntrySize(entry.ID, entry.Fields)
+		size += streamFlatEntrySize(entry.ID, entry.Fields)
+	}
+	for _, g := range stream.Groups {
+		size += streamGroupSize(g)
 	}
 	return size
 }

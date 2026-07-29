@@ -121,7 +121,7 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 			ListKeys:      make(map[string][]string),
 			SetKeys:       make(map[string][]string),
 			SortedsetKeys: make(map[string]map[string]float64),
-			StreamKeys:    make(map[string][]StreamEntryData),
+			StreamKeys:    make(map[string]StreamData),
 			TTL:           make(map[string]int64),
 		}
 
@@ -148,15 +148,7 @@ func (r *RDB) collectTenantData(instanceID string) *tenantSnapshot {
 			dbData.SortedsetKeys[k] = v.ToMap()
 		}
 		for k, stream := range db.GetStreamKeys() {
-			entries := make([]StreamEntryData, 0, len(stream.Entries))
-			for _, e := range stream.Entries {
-				fields := make(map[string]string, len(e.Fields))
-				for fk, fv := range e.Fields {
-					fields[fk] = fv
-				}
-				entries = append(entries, StreamEntryData{ID: e.ID, Fields: fields})
-			}
-			dbData.StreamKeys[k] = entries
+			dbData.StreamKeys[k] = streamToData(stream)
 		}
 		now := time.Now()
 		for k, expireTime := range db.GetTTL() {
@@ -290,13 +282,9 @@ func (r *RDB) Load() error {
 					keys[k] = "zset"
 					sortedsetKeys[k] = redis.SortedSetFromMap(v)
 				}
-				for k, entries := range dbData.StreamKeys {
+				for k, sd := range dbData.StreamKeys {
 					keys[k] = "stream"
-					stream := &redis.Stream{Entries: make([]redis.StreamEntry, 0, len(entries))}
-					for _, e := range entries {
-						stream.Entries = append(stream.Entries, redis.StreamEntry{ID: e.ID, Fields: e.Fields})
-					}
-					streamKeys[k] = stream
+					streamKeys[k] = streamFromData(sd)
 				}
 				for k, seconds := range dbData.TTL {
 					if seconds > 0 {
@@ -329,13 +317,7 @@ func (r *RDB) Load() error {
 					totalBytes += tenant.EstimateMemory(k, v)
 				}
 				for k, stream := range streamKeys {
-					totalBytes += int64(len(k))
-					for _, e := range stream.Entries {
-						totalBytes += int64(len(e.ID))
-						for fk, fv := range e.Fields {
-							totalBytes += int64(len(fk) + len(fv))
-						}
-					}
+					totalBytes += tenant.EstimateMemory(k, stream)
 				}
 			}
 		} else {

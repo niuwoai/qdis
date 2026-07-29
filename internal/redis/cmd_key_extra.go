@@ -222,13 +222,43 @@ func cloneValue(e *entry) (str string, obj any) {
 		return "", z
 	case TypeStream:
 		src := e.obj.(*Stream)
-		st := &Stream{Entries: make([]StreamEntry, len(src.Entries))}
+		st := &Stream{
+			Entries:      make([]StreamEntry, len(src.Entries)),
+			LastID:       src.LastID,
+			MaxDeletedID: src.MaxDeletedID,
+			EntriesAdded: src.EntriesAdded,
+		}
 		for i, se := range src.Entries {
-			fields := make(map[string]string, len(se.Fields))
-			for k, v := range se.Fields {
-				fields[k] = v
+			st.Entries[i] = StreamEntry{ID: se.ID, Fields: append([]string(nil), se.Fields...)}
+		}
+		// 消费组一并深拷贝：COPY 出来的流若与源共享 PEL，
+		// 在其中一份上 XACK 会把另一份的待确认记录也抹掉
+		if len(src.Groups) > 0 {
+			st.Groups = make(map[string]*StreamGroup, len(src.Groups))
+			for name, g := range src.Groups {
+				ng := &StreamGroup{
+					Name:          g.Name,
+					LastDelivered: g.LastDelivered,
+					EntriesRead:   g.EntriesRead,
+					Pending:       make(map[StreamID]*StreamPending, len(g.Pending)),
+					Consumers:     make(map[string]*StreamConsumer, len(g.Consumers)),
+				}
+				for id, p := range g.Pending {
+					cp := *p
+					ng.Pending[id] = &cp
+				}
+				for cname, c := range g.Consumers {
+					nc := &StreamConsumer{
+						Name: c.Name, SeenTime: c.SeenTime, ActiveTime: c.ActiveTime,
+						Pending: make(map[StreamID]struct{}, len(c.Pending)),
+					}
+					for id := range c.Pending {
+						nc.Pending[id] = struct{}{}
+					}
+					ng.Consumers[cname] = nc
+				}
+				st.Groups[name] = ng
 			}
-			st.Entries[i] = StreamEntry{ID: se.ID, Fields: fields}
 		}
 		return "", st
 	}

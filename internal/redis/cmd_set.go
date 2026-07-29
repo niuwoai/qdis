@@ -118,7 +118,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
 	if db.keyExpiredNowUnsafe(key) {
-		conn.WriteArray(0)
+		writeSetLen(conn, 0)
 		return
 	}
 
@@ -129,7 +129,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 
 	set, ok := db.setVal(key)
 	if !ok {
-		conn.WriteArray(0)
+		writeSetLen(conn, 0)
 		return
 	}
 
@@ -138,7 +138,8 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 		members = append(members, member)
 	}
 
-	conn.WriteArray(len(members))
+	// RESP3 下是 set 类型（~），RESP2 下是普通数组
+	writeSetLen(conn, len(members))
 	for _, member := range members {
 		conn.WriteBulkString(member)
 	}

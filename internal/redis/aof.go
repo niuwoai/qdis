@@ -64,6 +64,13 @@ func (c *trackingConn) setEffect(cmd string, args []string) {
 	c.effCmd, c.effArgs = cmd, args
 }
 
+// resp3Enabled 把协议版本从被包装的连接透出来。
+// 不转发的话，写命令因为多了这层包装会全部退回 RESP2 的输出形态。
+func (c *trackingConn) resp3Enabled() bool {
+	m, ok := c.Conn.(resp3Marker)
+	return ok && m.resp3Enabled()
+}
+
 // recordEffect 把等效写命令记到连接上（若该连接支持记录）。
 func recordEffect(conn redcon.Conn, cmd string, args []string) {
 	if er, ok := conn.(effectRecorder); ok {

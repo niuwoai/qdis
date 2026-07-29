@@ -62,6 +62,14 @@ func allButLastKey(args []string) []string {
 	return args[:len(args)-1]
 }
 
+// secondArgKey 用于 XGROUP / XINFO 这类首参是子命令、次参才是 key 的命令。
+func secondArgKey(args []string) []string {
+	if len(args) < 2 {
+		return nil
+	}
+	return args[1:2]
+}
+
 // evalKeys 用于 EVAL 系列：第二个参数是 key 个数，其后正好是那么多个 key。
 func evalKeys(args []string) []string {
 	if len(args) < 2 {
@@ -232,10 +240,24 @@ var commandTable = map[string]commandSpec{
 	"ZSCAN":            {minArgs: 2, maxArgs: -1, keys: firstArgKey},
 
 	// Stream
-	"XADD":   {minArgs: 4, maxArgs: -1, write: true, keys: firstArgKey},
-	"XRANGE": {minArgs: 3, maxArgs: -1, keys: firstArgKey},
-	"XLEN":   {minArgs: 1, maxArgs: 1, keys: firstArgKey},
-	"XREAD":  {minArgs: 3, maxArgs: -1},
+	"XADD":      {minArgs: 4, maxArgs: -1, write: true, keys: firstArgKey},
+	"XRANGE":    {minArgs: 3, maxArgs: 5, keys: firstArgKey},
+	"XREVRANGE": {minArgs: 3, maxArgs: 5, keys: firstArgKey},
+	"XLEN":      {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"XREAD":     {minArgs: 3, maxArgs: -1},
+	"XDEL":      {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"XTRIM":     {minArgs: 3, maxArgs: -1, write: true, keys: firstArgKey},
+	"XSETID":    {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+
+	// 消费组。XREADGROUP 会改组游标与 PEL，是写命令而不是读命令——
+	// 标错的话从节点会放行它，两端的消费进度立刻分叉。
+	"XGROUP":     {minArgs: 1, maxArgs: -1, write: true, keys: secondArgKey},
+	"XREADGROUP": {minArgs: 6, maxArgs: -1, write: true},
+	"XACK":       {minArgs: 3, maxArgs: -1, write: true, keys: firstArgKey},
+	"XPENDING":   {minArgs: 2, maxArgs: -1, keys: firstArgKey},
+	"XCLAIM":     {minArgs: 5, maxArgs: -1, write: true, keys: firstArgKey},
+	"XAUTOCLAIM": {minArgs: 5, maxArgs: -1, write: true, keys: firstArgKey},
+	"XINFO":      {minArgs: 1, maxArgs: -1, keys: secondArgKey},
 
 	// Pub/Sub
 	"SUBSCRIBE":    {minArgs: 1, maxArgs: -1},
@@ -289,6 +311,11 @@ var commandTable = map[string]commandSpec{
 	"EVAL_RO":    {minArgs: 2, maxArgs: -1, keys: evalKeys},
 	"EVALSHA_RO": {minArgs: 2, maxArgs: -1, keys: evalKeys},
 	"SCRIPT":     {minArgs: 1, maxArgs: -1},
+
+	// 对象内省与转储
+	"OBJECT":  {minArgs: 1, maxArgs: 2, keys: secondArgKey},
+	"DUMP":    {minArgs: 1, maxArgs: 1, keys: firstArgKey},
+	"RESTORE": {minArgs: 3, maxArgs: -1, write: true, keys: firstArgKey},
 
 	// 服务器
 	"INFO":   {minArgs: 0, maxArgs: 1},

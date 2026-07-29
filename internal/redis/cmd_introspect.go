@@ -29,32 +29,40 @@ func (s *Server) cmdEcho(conn redcon.Conn, args []string) {
 	conn.WriteBulkString(args[0])
 }
 
-// cmdHello 处理 HELLO 命令。
+// cmdHello 处理 HELLO 命令，支持 RESP2 与 RESP3 协商。
 //
-// 本服务只支持 RESP2。按 Redis 的约定，客户端请求更高协议版本时应返回
-// NOPROTO 错误，客户端据此回落到 RESP2——直接回 "unknown command" 会让
-// 部分客户端把它当成致命错误。
+// 其他版本号返回 NOPROTO，客户端据此回落——直接回 "unknown command"
+// 会让部分客户端把它当成致命错误。
 func (s *Server) cmdHello(conn redcon.Conn, args []string) {
+	cctx := getConnCtx(conn)
 	if len(args) > 0 {
 		ver, err := strconv.Atoi(args[0])
-		if err != nil {
+		if err != nil || (ver != 2 && ver != 3) {
 			conn.WriteError("NOPROTO unsupported protocol version")
 			return
 		}
-		if ver != 2 {
-			conn.WriteError("NOPROTO unsupported protocol version")
-			return
+		// 协商结果记在连接上，dispatch 据此决定是否包 RESP3 的写出层。
+		// 注意本条 HELLO 的回复也要按新版本发出——客户端从这一刻起
+		// 就按新协议解析了。
+		cctx.proto = ver
+		if ver == 3 {
+			cctx.resp3.Conn = conn
+			conn = &cctx.resp3
 		}
 	}
 
-	// RESP2 下 HELLO 的回复是扁平的 key-value 数组
-	conn.WriteArray(14)
+	// RESP3 下 HELLO 回的是 map，RESP2 下是扁平的 key-value 数组
+	writeMapLen(conn, 7)
 	conn.WriteBulkString("server")
 	conn.WriteBulkString("qlite-redis")
 	conn.WriteBulkString("version")
 	conn.WriteBulkString(config.Version)
 	conn.WriteBulkString("proto")
-	conn.WriteInt(2)
+	if cctx.proto == 3 {
+		conn.WriteInt(3)
+	} else {
+		conn.WriteInt(2)
+	}
 	conn.WriteBulkString("id")
 	conn.WriteInt(connectionID(conn))
 	conn.WriteBulkString("mode")
@@ -136,11 +144,20 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 		conn.WriteString("OK")
 
 	case "INFO":
-		conn.WriteBulkString(clientInfoLine(conn, c))
+		// RESP3 下是 verbatim string（=，带 txt: 前缀）
+		writeVerbatim(conn, clientInfoLine(conn, c))
 
 	default:
 		conn.WriteError("ERR Unknown CLIENT subcommand '" + args[0] + "'")
 	}
+}
+
+// clientProtoVersion 返回连接协商到的协议版本；未协商过按 2 计。
+func clientProtoVersion(c *connCtx) int {
+	if c.proto == 3 {
+		return 3
+	}
+	return 2
 }
 
 // clientInfoLine 按 Redis 的 CLIENT INFO 格式输出当前连接的信息。
@@ -150,7 +167,7 @@ func clientInfoLine(conn redcon.Conn, c *connCtx) string {
 	b.WriteString(" addr=" + c.remoteAddr)
 	b.WriteString(" name=" + c.name)
 	b.WriteString(" db=" + strconv.Itoa(c.selectedDB))
-	b.WriteString(" resp=2")
+	b.WriteString(" resp=" + strconv.Itoa(clientProtoVersion(c)))
 	b.WriteString(" lib-name=" + c.libName)
 	b.WriteString(" lib-ver=" + c.libVer)
 	return b.String()
@@ -184,7 +201,8 @@ func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string)
 				}
 			}
 		}
-		conn.WriteArray(len(matched))
+		// matched 是 name/value 交替；RESP3 下要作为 map 发出
+		writeMapLen(conn, len(matched)/2)
 		for _, v := range matched {
 			conn.WriteBulkString(v)
 		}
