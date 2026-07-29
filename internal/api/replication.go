@@ -71,6 +71,13 @@ func (s *Server) handleReplicationStream(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+	// 复制流是长连接，必须摘掉服务器的 WriteTimeout。
+	// 留着它的后果不是「慢」而是「错」：连接每 10 秒被掐一次，从节点每次
+	// 重连都走全量重引导，主节点被迫反复 rewrite，数据量越大越糟。
+	if err := clearWriteDeadline(w); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "cannot stream: "+err.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()

@@ -61,6 +61,21 @@ func (s *Server) SetRDB(rdb *persistence.RDB) {
 // 请求体最大 1MB
 const maxRequestBodyBytes = 1024 * 1024
 
+// longRunningEndpoints 是耗时随数据量增长、不该受 WriteTimeout 约束的接口。
+// 其余接口保留超时——它们的耗时应该是恒定的，超时了就是真出了问题。
+var longRunningEndpoints = map[string]bool{
+	"/api/v1/rdb/export":            true,
+	"/api/v1/aof/rewrite":           true,
+	"/api/v1/replication/bootstrap": true,
+	"/api/v1/replication/stream":    true,
+}
+
+// clearWriteDeadline 摘掉本次响应的写超时。
+// 依赖 responseWriter 实现 Unwrap()，否则 ResponseController 找不到底层连接。
+func clearWriteDeadline(w http.ResponseWriter) error {
+	return http.NewResponseController(w).SetWriteDeadline(time.Time{})
+}
+
 // Start 启动服务器
 func (s *Server) Start() error {
 	handlers := NewHandlers(s.manager, s.redisPort, s.persistencePath)
@@ -78,6 +93,13 @@ func (s *Server) Start() error {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
 		path := r.URL.Path
+
+		// 快照导出、rewrite、引导、复制流的耗时由数据量决定，不由代码决定。
+		// 让它们受 WriteTimeout 约束等于给「数据集多大算正常」定了个隐藏上限，
+		// 超过就静默失败，所以这几条整体豁免。
+		if longRunningEndpoints[path] {
+			_ = clearWriteDeadline(w)
+		}
 
 		if path == "/api/v1/status" && r.Method == http.MethodGet {
 			handlers.Status(w, r)

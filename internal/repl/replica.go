@@ -111,54 +111,96 @@ func (r *Replica) Position() (int64, int64) {
 	return r.epoch.Load(), r.offset.Load()
 }
 
+// run 是复制主循环：先引导拿到基线，之后一直跟流。
+//
+// 关键区分：普通断流（网络抖动、主节点重启监听、超时）只需从已应用的位点
+// 续传；只有主节点 rewrite 导致位点作废（409）才需要重新引导。
+// 把两者混为一谈的代价不是多跑一次——每次引导都会让主节点 rewrite 一遍 AOF，
+// 于是「抖一下 → 全量重来 → 主节点 rewrite → epoch 变了 → 再全量重来」，
+// 数据量越大越难收敛。
 func (r *Replica) run(ctx context.Context) {
 	defer close(r.done)
+
+	var epoch, offset int64
+	var appliedAtBootstrap, lastApplied int64
+	hasBaseline := false
 	backoff := time.Second
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		err := r.syncOnce(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			r.lastErr.Store(err.Error())
-			logger.Warn("replication interrupted, retrying", "error", err, "backoff", backoff)
-		}
+	waitBackoff := func() bool {
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
-			return
+			return false
 		}
 		if backoff < 30*time.Second {
 			backoff *= 2
 		}
+		return true
 	}
-}
-
-// syncOnce 执行一轮「引导 + 跟流」。返回错误表示需要退避重试。
-func (r *Replica) syncOnce(ctx context.Context) error {
-	epoch, offset, err := r.bootstrap(ctx)
-	if err != nil {
-		return fmt.Errorf("bootstrap: %w", err)
-	}
-	r.bootstraps.Add(1)
-	logger.Info("replica bootstrapped", "epoch", epoch, "offset", offset)
 
 	for {
-		newOffset, err := r.follow(ctx, epoch, offset)
-		offset = newOffset
-		if err != nil {
-			if isStale(err) {
-				// 主节点发生了 rewrite：位点作废，回到引导
-				logger.Info("replication epoch changed on master, full resync")
-				return nil
-			}
-			return fmt.Errorf("stream: %w", err)
-		}
 		if ctx.Err() != nil {
-			return nil
+			return
+		}
+
+		if !hasBaseline {
+			e, o, err := r.bootstrap(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				r.lastErr.Store(err.Error())
+				logger.Warn("replica bootstrap failed, retrying", "error", err, "backoff", backoff)
+				if !waitBackoff() {
+					return
+				}
+				continue
+			}
+			epoch, offset, hasBaseline = e, o, true
+			r.bootstraps.Add(1)
+			appliedAtBootstrap = r.applied.Load()
+			logger.Info("replica bootstrapped", "epoch", epoch, "offset", offset)
+		}
+
+		newOffset, _, err := r.follow(ctx, epoch, offset)
+		offset = newOffset
+		if ctx.Err() != nil {
+			return
+		}
+
+		// 退避只按「真的应用到了数据」重置，而不是按「连上了」或「引导成功了」。
+		// 后两者在故障时照样会成功，于是一条恒定失败的增量能让从节点以固定
+		// 频率无限重引导；只认实际进展，这种情况才会真正退到 30 秒。
+		if applied := r.applied.Load(); applied > lastApplied {
+			lastApplied = applied
+			backoff = time.Second
+		}
+
+		switch {
+		case err == nil:
+			// follow 只在 ctx 取消时无错返回，上面已处理
+			continue
+		case isStale(err):
+			logger.Info("replication position invalidated, full resync",
+				"epoch", epoch, "offset", offset)
+			hasBaseline = false
+			// 引导之后一条都没应用上就又要重同步，说明重同步治不好这个病
+			// （比如某条增量恒定应用失败）。这时必须退避：每次引导都会让
+			// 主节点 rewrite 一遍 AOF，不退避就是拿从节点打自己的主节点。
+			if r.applied.Load() == appliedAtBootstrap {
+				logger.Warn("resync made no progress, backing off",
+					"backoff", backoff, "last_error", err)
+				if !waitBackoff() {
+					return
+				}
+			}
+			continue
+		default:
+			r.lastErr.Store(err.Error())
+			logger.Warn("replication stream interrupted, resuming from offset",
+				"error", err, "epoch", epoch, "offset", offset, "backoff", backoff)
+			if !waitBackoff() {
+				return
+			}
 		}
 	}
 }
@@ -225,23 +267,24 @@ func isStale(err error) bool {
 	return ok
 }
 
-// follow 从 (epoch, offset) 起持续应用增量，返回最后应用到的位点。
-func (r *Replica) follow(ctx context.Context, epoch, offset int64) (int64, error) {
+// follow 从 (epoch, offset) 起持续应用增量。
+// 返回最后应用到的位点、本次是否真正挂上了流，以及断开原因。
+func (r *Replica) follow(ctx context.Context, epoch, offset int64) (int64, bool, error) {
 	req, err := r.request(ctx, http.MethodGet,
 		fmt.Sprintf("/api/v1/replication/stream?epoch=%d&offset=%d", epoch, offset))
 	if err != nil {
-		return offset, err
+		return offset, false, err
 	}
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return offset, err
+		return offset, false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusConflict {
-		return offset, staleError{}
+		return offset, false, staleError{}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return offset, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return offset, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	r.linked.Store(true)
@@ -254,13 +297,13 @@ func (r *Replica) follow(ctx context.Context, epoch, offset int64) (int64, error
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			var entry persistence.AOFEntry
 			if jerr := json.Unmarshal(line, &entry); jerr != nil {
-				return offset, fmt.Errorf("bad entry at offset %d: %w", offset, jerr)
+				return offset, true, fmt.Errorf("bad entry at offset %d: %w", offset, jerr)
 			}
 			if aerr := persistence.ApplyEntry(r.manager, entry); aerr != nil {
 				// 应用失败说明主从状态已不一致，全量重同步兜底
 				logger.Error("apply replication entry failed, forcing resync",
 					"error", aerr, "command", entry.Command)
-				return offset, staleError{}
+				return offset, true, staleError{}
 			}
 			offset += int64(len(line))
 			r.offset.Store(offset)
@@ -268,7 +311,9 @@ func (r *Replica) follow(ctx context.Context, epoch, offset int64) (int64, error
 			r.appliedAt.Store(time.Now().UnixNano())
 		}
 		if err != nil {
-			return offset, err // 含 io.EOF：主节点断流，外层重连续传
+			// 含 io.EOF：主节点断流。位点已经推进到 offset，外层从这里续传，
+			// 不需要重新引导。
+			return offset, true, err
 		}
 	}
 }
