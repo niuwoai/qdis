@@ -119,6 +119,13 @@ func removeConnCtxEntry(conn redcon.Conn) {
 	delete(connCtxs, conn)
 }
 
+// connectionCount 返回当前活跃连接总数（供 INFO 暴露）。
+func connectionCount() int {
+	connMu.RLock()
+	defer connMu.RUnlock()
+	return len(connCtxs)
+}
+
 // countConnectionsByIP 统计指定 IP 的当前连接数（基于 connCtxs 实时计数，避免手动增减不同步）
 func countConnectionsByIP(ip string) int {
 	connMu.RLock()

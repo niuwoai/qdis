@@ -23,6 +23,7 @@ type Server struct {
 	aof             *persistence.AOF
 	rdb             *persistence.RDB
 	promote         func() error // 从节点转主回调，仅从节点模式注入
+	replicaStatus   func() any   // 从节点复制状态快照，仅从节点模式注入
 }
 
 // NewServer 创建 REST API 服务器
@@ -42,12 +43,17 @@ func (s *Server) SetAOF(aof *persistence.AOF) {
 	s.aof = aof
 }
 
-// SetRDB 设置 RDB 管理器，用于触发 AOF rewrite 时写入基线快照。
 // SetPromote 注入从节点转主的回调（仅从节点模式设置）。
 func (s *Server) SetPromote(fn func() error) {
 	s.promote = fn
 }
 
+// SetReplicaStatus 注入从节点复制状态查询（仅从节点模式设置）。
+func (s *Server) SetReplicaStatus(fn func() any) {
+	s.replicaStatus = fn
+}
+
+// SetRDB 设置 RDB 管理器，用于触发 AOF rewrite 时写入基线快照。
 func (s *Server) SetRDB(rdb *persistence.RDB) {
 	s.rdb = rdb
 }

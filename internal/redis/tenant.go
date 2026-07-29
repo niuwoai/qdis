@@ -48,6 +48,10 @@ type TenantStore struct {
 	// blocking 维护 BLPOP 等阻塞命令的等待队列
 	blocking blockingRegistry
 
+	// expiredKeys 是累计因 TTL 到期被回收的 key 数。与 evictedKeys 分开统计：
+	// 过期是业务预期内的，淘汰是配额不足的信号，混在一起会掩盖真正的问题。
+	expiredKeys atomic.Int64
+
 	// pendingEvictions 是本次命令执行期间淘汰掉的 key（锁内收集）。
 	// 复制要求淘汰必须以显式 DEL 传播——LRU 抽样是随机的，主从各自淘汰
 	// 必然分叉。不能在淘汰现场直接追加 AOF：Rewrite 持文件锁后会取

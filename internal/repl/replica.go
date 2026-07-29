@@ -35,6 +35,50 @@ type Replica struct {
 	offset atomic.Int64
 	// lastErr 供状态接口暴露最近一次同步错误
 	lastErr atomic.Value
+	// linked 表示当前是否挂在主节点的流上（区分「连着但没数据」与「断了」）
+	linked atomic.Bool
+	// appliedAt 是最后一次成功应用条目的时刻（UnixNano），用于判断静默时长
+	appliedAt atomic.Int64
+	// bootstraps/applied 是累计计数，长期趋势比瞬时值更能说明问题
+	bootstraps atomic.Int64
+	applied    atomic.Int64
+	startedAt  time.Time
+}
+
+// Status 是从节点复制状态快照，供控制 API 暴露。
+type Status struct {
+	MasterURL     string `json:"master_url"`
+	Linked        bool   `json:"linked"`
+	Epoch         int64  `json:"epoch"`
+	Offset        int64  `json:"offset"`
+	AppliedTotal  int64  `json:"applied_total"`
+	Bootstraps    int64  `json:"bootstraps"`
+	IdleSeconds   int64  `json:"idle_seconds"`
+	UptimeSeconds int64  `json:"uptime_seconds"`
+	LastError     string `json:"last_error,omitempty"`
+}
+
+// Snapshot 返回当前复制状态。
+//
+// idle_seconds 是运维判读的关键：linked=true 但 idle 持续增长，说明流还连着
+// 却没有数据流动（主节点空闲，或某个环节卡住）；linked=false 才是真断链。
+func (r *Replica) Snapshot() Status {
+	st := Status{
+		MasterURL:     r.masterURL,
+		Linked:        r.linked.Load(),
+		Epoch:         r.epoch.Load(),
+		Offset:        r.offset.Load(),
+		AppliedTotal:  r.applied.Load(),
+		Bootstraps:    r.bootstraps.Load(),
+		UptimeSeconds: int64(time.Since(r.startedAt).Seconds()),
+	}
+	if at := r.appliedAt.Load(); at > 0 {
+		st.IdleSeconds = int64(time.Since(time.Unix(0, at)).Seconds())
+	}
+	if v, ok := r.lastErr.Load().(string); ok {
+		st.LastError = v
+	}
+	return st
 }
 
 // Start 启动复制循环（异步）。
@@ -47,9 +91,10 @@ func Start(masterURL, token string, manager *redis.TenantManager, rdb *persisten
 		rdb:       rdb,
 		rdbPath:   rdbPath,
 		// 流连接是长连接，不设总超时；连接建立本身设限
-		client: &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}},
-		cancel: cancel,
-		done:   make(chan struct{}),
+		client:    &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}},
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		startedAt: time.Now(),
 	}
 	go r.run(ctx)
 	return r
@@ -98,6 +143,7 @@ func (r *Replica) syncOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("bootstrap: %w", err)
 	}
+	r.bootstraps.Add(1)
 	logger.Info("replica bootstrapped", "epoch", epoch, "offset", offset)
 
 	for {
@@ -198,6 +244,10 @@ func (r *Replica) follow(ctx context.Context, epoch, offset int64) (int64, error
 		return offset, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
+	r.linked.Store(true)
+	r.lastErr.Store("")
+	defer r.linked.Store(false)
+
 	reader := bufio.NewReaderSize(resp.Body, 256*1024)
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -214,6 +264,8 @@ func (r *Replica) follow(ctx context.Context, epoch, offset int64) (int64, error
 			}
 			offset += int64(len(line))
 			r.offset.Store(offset)
+			r.applied.Add(1)
+			r.appliedAt.Store(time.Now().UnixNano())
 		}
 		if err != nil {
 			return offset, err // 含 io.EOF：主节点断流，外层重连续传

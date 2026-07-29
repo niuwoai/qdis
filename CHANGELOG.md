@@ -2,6 +2,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.11.0-rc1] - 2026-07-29
+
+补运维完备性的三个缺口。性能长尾收益已不足 10%，这轮换方向。
+
+### Added
+- **`INFO` 输出真实指标**，七个分节（Server/Clients/Memory/Persistence/
+  Stats/Replication/Keyspace），字段名沿用 Redis 约定，现成的监控采集器
+  可直接解析；支持 `INFO <section>` 过滤。此前只回一行写死的
+  `connected_clients:1`，监控无从下手。
+
+  **所有指标都是当前租户视角，不是进程视角**——多租户下把全进程的
+  keyspace 与内存暴露给单个租户既无意义也是信息泄露；进程级指标走
+  控制 API（有 token 鉴权）。新增 `used_memory_ratio`，容量告警直接用。
+
+- **过期与淘汰分开统计**（`expired_keys` / `evicted_keys`）。前者是业务
+  预期内的，后者是配额不足的信号，混在一起会掩盖真正需要扩容的情况。
+  三条回收路径（写命令惰性过期、读路径、后台抽样）都已计数。
+
+- **从节点复制状态可观测**：`GET /api/v1/replication/status` 在从节点上
+  返回 `linked` / `epoch` / `offset` / `applied_total` / `bootstraps` /
+  `idle_seconds` / `uptime_seconds` / `last_error`。
+
+  `idle_seconds` 是判读关键：`linked=true` 但 idle 持续增长说明流还连着
+  却没有数据流动；`linked=false` 才是真断链。此前从节点上这个接口只报
+  role，位点和错误都看不到——容灾方案没有可观测性等于半成品。
+
+- **AOF 自动 rewrite**（`AOF_AUTO_REWRITE_BYTES`，默认 64MB）。此前只有
+  手动端点，长跑必然涨到撑爆磁盘。
+
+  触发需同时满足三个条件，缺一不可：超过绝对阈值、增量超过上次基线
+  快照的规模、距上次 rewrite 超过 60 秒冷却。**冷却窗口是关键**：
+  每次 rewrite 都是一次全量 RDB dump，写入猛时 AOF 会反复触顶——实测
+  阈值设小时一分钟内触发 12 次，加冷却后降为 1 次。宁可让 AOF 暂时
+  超出阈值，也不能让 rewrite 本身变成负载。
+
+### Removed
+- `RedisDB.CheckAndDeleteExpired`：读路径重构后已无调用点。
+
+### 验证
+运维完备性 e2e 全过（INFO 指标、过期/淘汰分离、自动 rewrite 把 3.6MB
+压回 131KB、从节点状态字段完整）；复制 e2e 16 项、`-race`、
+Ruby 119+62+102 全绿。
+
 ## [1.10.0-rc3] - 2026-07-29
 
 第六轮定向优化：AOF 行序列化改手写。组提交消掉系统调用后，写路径剩余

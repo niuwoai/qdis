@@ -126,12 +126,16 @@ func (s *Server) handleReplicationStatus(w http.ResponseWriter, r *http.Request)
 	resp := map[string]any{"aof_enabled": s.aof != nil}
 	if redis.ReplicaMode.Load() {
 		resp["role"] = "slave"
+		// 从节点的位点来自复制进度，而非本地 AOF（从节点不写 AOF）
+		if s.replicaStatus != nil {
+			resp["replication"] = s.replicaStatus()
+		}
 	} else {
 		resp["role"] = "master"
-	}
-	if s.aof != nil {
-		epoch, offset := s.aof.Position()
-		resp["epoch"], resp["offset"] = epoch, offset
+		if s.aof != nil {
+			epoch, offset := s.aof.Position()
+			resp["epoch"], resp["offset"] = epoch, offset
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)

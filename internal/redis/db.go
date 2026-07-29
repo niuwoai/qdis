@@ -125,17 +125,6 @@ func (db *RedisDB) DeleteKey(key string) bool {
 	return db.deleteKeyUnsafe(key)
 }
 
-// CheckAndDeleteExpired 检查并删除过期键（调用方需未持锁，内部会加锁）
-func (db *RedisDB) CheckAndDeleteExpired(key string) bool {
-	db.tenant.mu.Lock()
-	defer db.tenant.mu.Unlock()
-	if db.keyExpiredNowUnsafe(key) {
-		db.deleteKeyUnsafe(key)
-		return true
-	}
-	return false
-}
-
 // keyExpiredNowUnsafe 惰性版过期检查：先查条目，有 TTL 才取当前时间。
 // 绝大多数 key 没有 TTL，这让热路径免掉一次 time.Now。
 // 调用方必须已持有 tenant 锁。

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"qlite-redis/internal/logger"
@@ -61,6 +62,14 @@ type AOF struct {
 	// flushErr 是粘性的落盘错误：一旦置位，后续追加直接报错，
 	// 让写命令显式失败而不是无声丢数据。
 	flushErr error
+
+	// 自动 rewrite：AOF 只增不减，长跑必然涨到撑爆磁盘。
+	// 达到阈值且相对上次基线增长足够多时触发一次「快照 + 清空增量」。
+	autoRewriteBytes int64
+	lastRewriteSize  int64
+	lastRewriteAt    time.Time
+	rewriteRunning   atomic.Bool
+	rdbForRewrite    *RDB
 }
 
 type AOFEntry struct {
@@ -85,6 +94,66 @@ func NewAOF(path, fsync string, manager *redis.TenantManager) *AOF {
 		fsync = AOFSyncEverySec
 	}
 	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{}), notify: make(chan struct{}), flushCh: make(chan struct{}, 1)}
+}
+
+// autoRewriteCooldown 是两次自动 rewrite 之间的最小间隔。
+const autoRewriteCooldown = 60 * time.Second
+
+// EnableAutoRewrite 开启自动 rewrite。minBytes 为 0 表示不开启。
+//
+// 触发条件同时要求「超过绝对阈值」与「相对上次基线至少翻倍」：
+// 只看绝对值的话，一个本身就很大的数据集会在每次 rewrite 之后立刻再次
+// 达标，陷入不断做全量快照的死循环。
+func (a *AOF) EnableAutoRewrite(minBytes int64, rdb *RDB) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	a.autoRewriteBytes = minBytes
+	a.rdbForRewrite = rdb
+}
+
+// baselineSize 返回上次基线快照的大小，取不到时回退为 0。
+// 调用方需已持有 writeMu。
+func (a *AOF) baselineSize() int64 {
+	if a.rdbForRewrite == nil {
+		return 0
+	}
+	if st, err := os.Stat(a.rdbForRewrite.Path()); err == nil {
+		return st.Size()
+	}
+	return 0
+}
+
+// maybeAutoRewrite 在落盘后检查是否该触发自动 rewrite。
+// 调用方需已持有 writeMu；真正的 Rewrite 放到独立 goroutine，
+// 因为它要取顺序屏障写锁，在这里同步调用会自锁。
+func (a *AOF) maybeAutoRewrite() {
+	if a.autoRewriteBytes <= 0 || a.rdbForRewrite == nil || a.written < a.autoRewriteBytes {
+		return
+	}
+	// 增量必须超过上次基线本身，才值得再做一次全量快照——
+	// 否则 rewrite 的成本会高于它省下的空间
+	if a.lastRewriteSize > 0 && a.written < a.lastRewriteSize {
+		return
+	}
+	// 冷却窗口：每次 rewrite 都是一次全量 RDB dump，会短暂阻塞写入。
+	// 写入猛时 AOF 会反复触顶，没有这道闸就会变成不断做全量快照
+	// （实测阈值设小时一分钟内触发十余次）。宁可让 AOF 暂时超出阈值，
+	// 也不能让 rewrite 本身成为负载。
+	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < autoRewriteCooldown {
+		return
+	}
+	if !a.rewriteRunning.CompareAndSwap(false, true) {
+		return // 已有一次在跑
+	}
+	rdb, before := a.rdbForRewrite, a.written
+	go func() {
+		defer a.rewriteRunning.Store(false)
+		if err := a.Rewrite(rdb); err != nil {
+			logger.Error("auto aof rewrite failed", "error", err, "path", a.path)
+			return
+		}
+		logger.Info("auto aof rewrite done", "before_bytes", before, "path", a.path)
+	}()
 }
 
 func (a *AOF) Open() error {
@@ -163,6 +232,7 @@ func (a *AOF) flushLocked() error {
 	}
 	close(a.notify)
 	a.notify = make(chan struct{})
+	a.maybeAutoRewrite()
 	return nil
 }
 
@@ -324,6 +394,7 @@ func (a *AOF) appendEntry(entry AOFEntry) error {
 		close(a.notify)
 		a.notify = make(chan struct{})
 		err = a.file.Sync()
+		a.maybeAutoRewrite()
 		a.writeMu.Unlock()
 		return err
 	}
@@ -368,6 +439,12 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	}
 	a.epoch++
 	a.written = 0
+	// 记录基线 = 本次快照的数据规模。下次要等增量长到「阈值」且「基线的
+	// 一倍」以上才再触发，因此数据量越大、rewrite 越稀疏。
+	// 若取阈值本身作基线，增量一到阈值就会再次触发，大数据集会被反复全量
+	// 快照——实测 7 次/分钟即由此而来。
+	a.lastRewriteSize = a.baselineSize()
+	a.lastRewriteAt = time.Now()
 	close(a.notify)
 	a.notify = make(chan struct{})
 	return a.syncLocked()

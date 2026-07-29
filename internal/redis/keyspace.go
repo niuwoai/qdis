@@ -38,6 +38,7 @@ func (db *RedisDB) wrongTypeUnsafe(key, want string) bool {
 func (db *RedisDB) expireIfNeededUnsafe(key string) bool {
 	if db.keyExpiredNowUnsafe(key) {
 		db.deleteKeyUnsafe(key)
+		db.tenant.expiredKeys.Add(1)
 		return true
 	}
 	return false

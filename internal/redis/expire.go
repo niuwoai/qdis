@@ -134,5 +134,6 @@ func (db *RedisDB) collectExpiredRound() (sampled, expired int) {
 	for _, key := range victims {
 		db.deleteKeyUnsafe(key)
 	}
+	db.tenant.expiredKeys.Add(int64(len(victims)))
 	return sampled, len(victims)
 }

@@ -70,6 +70,20 @@ func (r *blockingRegistry) unregister(w *listWaiter) {
 	}
 }
 
+// waiterCount 返回当前被阻塞的连接数（供 INFO 暴露）。
+// 同一连接监听多个 key 时会在多个队列里各出现一次，这里按连接去重。
+func (r *blockingRegistry) waiterCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen := make(map[*listWaiter]struct{})
+	for _, queue := range r.queues {
+		for _, w := range queue {
+			seen[w] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
 // signalReady 唤醒等待该 key 的前 n 个连接（按 FIFO）。
 // 调用方必须已持有 tenant 写锁，这样「元素入列」与「唤醒」对等待者而言是原子的。
 func (r *blockingRegistry) signalReady(dbIndex int, key string, n int) {

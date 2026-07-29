@@ -262,3 +262,6 @@ func (ts *TenantStore) maintainLRU() bool {
 // 写命令在 dispatch 层被拒（复制应用走 routeCommand 不受影响），
 // 配额与淘汰裁决交由主节点的复制流。promote 时清除。
 var ReplicaMode atomic.Bool
+
+// ExpiredKeys 返回累计因 TTL 到期被回收的 key 数，供监控使用。
+func (ts *TenantStore) ExpiredKeys() int64 { return ts.expiredKeys.Load() }

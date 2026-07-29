@@ -524,3 +524,6 @@ func syncDir(dir string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// Path 返回快照文件路径。
+func (r *RDB) Path() string { return r.path }

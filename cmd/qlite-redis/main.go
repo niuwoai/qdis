@@ -65,6 +65,7 @@ func main() {
 			logger.Error("failed to open AOF", "error", err, "path", cfg.AOFPath)
 			os.Exit(1)
 		}
+		aof.EnableAutoRewrite(cfg.AOFAutoRewriteBytes, rdb)
 		defer aof.Close()
 		logger.Info("AOF enabled", "path", cfg.AOFPath, "fsync", cfg.AOFFsync)
 	}
@@ -97,6 +98,7 @@ func main() {
 	var replica *repl.Replica
 	if isReplica {
 		replica = repl.Start(cfg.ReplicaOf, cfg.MasterToken, manager, rdb, cfg.PersistencePath)
+		apiSrv.SetReplicaStatus(func() any { return replica.Snapshot() })
 		apiSrv.SetPromote(func() error {
 			replica.Stop()
 			redis.ReplicaMode.Store(false)
