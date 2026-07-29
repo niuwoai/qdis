@@ -819,6 +819,26 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 	case "PUBSUB":
 		s.cmdPubsub(conn, tenant, args)
 
+	// 位图
+	case "SETBIT":
+		s.cmdSetBit(conn, tenant, db, args)
+	case "GETBIT":
+		s.cmdGetBit(conn, db, args)
+	case "BITCOUNT":
+		s.cmdBitCount(conn, db, args)
+	case "BITPOS":
+		s.cmdBitPos(conn, db, args)
+	case "BITOP":
+		s.cmdBitOp(conn, tenant, db, args)
+
+	// HyperLogLog
+	case "PFADD":
+		s.cmdPFAdd(conn, tenant, db, args)
+	case "PFCOUNT":
+		s.cmdPFCount(conn, db, args)
+	case "PFMERGE":
+		s.cmdPFMerge(conn, tenant, db, args)
+
 	// 内省命令
 	case "ECHO":
 		s.cmdEcho(conn, args)

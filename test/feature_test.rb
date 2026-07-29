@@ -30,6 +30,9 @@ class FeatureSuite
     check_watch
     check_list_commands
     check_zset_commands
+    check_bitmap
+    check_hyperloglog
+    check_ttl_semantics
     check_eviction
     check_introspection
   ensure
@@ -306,6 +309,134 @@ class FeatureSuite
     rescue Redis::CommandError => e
       record(g, 'HELLO 3 返回 NOPROTO', e.message.include?('NOPROTO'), 'NOPROTO...', e.message)
     end
+  ensure
+    r&.close
+  end
+
+  def check_bitmap
+    g = '位图'
+    r = client
+    r.del('bm', 'bm2', 'dst', 'notstr')
+
+    expect(g, 'SETBIT 返回旧值 0', 0, r.setbit('bm', 7, 1))
+    expect(g, 'SETBIT 重复置位返回旧值 1', 1, r.setbit('bm', 7, 1))
+    expect(g, 'GETBIT', 1, r.getbit('bm', 7))
+    # 位图就是普通 string，两套命令必须能互相看到对方写的值
+    expect(g, '位图可被 GET 读为普通串', "\x01".b, r.get('bm').b)
+    r.set('foobar', 'foobar')
+    expect(g, 'SET 写的串可被 GETBIT 读', 1, r.getbit('foobar', 1))
+
+    expect(g, 'BITCOUNT 全串', 26, r.bitcount('foobar'))
+    expect(g, 'BITCOUNT 字节区间', 4, r.bitcount('foobar', 0, 0))
+    expect(g, 'BITCOUNT 负下标', 7, r.bitcount('foobar', -2, -1))
+    expect(g, 'BITCOUNT 字节区间 1 1', 6, r.bitcount('foobar', 1, 1))
+    expect(g, 'BITCOUNT 右端越界按串尾截断', 4, r.bitcount('foobar', 5, 30))
+    expect(g, 'BITCOUNT 起点越界返回 0', 0, r.bitcount('foobar', 6, 30))
+    # 同样的 5..30，按 BIT 算是完全不同的区间；这条盯住单位没被忽略
+    expect(g, 'BITCOUNT BIT 区间', 17, r.call('BITCOUNT', 'foobar', '5', '30', 'BIT'))
+
+    r.set('bp', "\xff\xf0\x00".b)
+    expect(g, 'BITPOS 找 0', 12, r.bitpos('bp', 0))
+    expect(g, 'BITPOS 找 1', 0, r.bitpos('bp', 1))
+    r.set('bp2', "\x00\x0f\x00".b)
+    expect(g, 'BITPOS 找 1 带起始字节', 12, r.bitpos('bp2', 1, 0))
+
+    r.set('a', "\xff\x00".b)
+    r.set('b', "\x0f\x0f".b)
+    expect(g, 'BITOP AND 返回长度', 2, r.bitop('AND', 'dst', 'a', 'b'))
+    expect(g, 'BITOP AND 结果', "\x0f\x00".b, r.get('dst').b)
+    r.bitop('OR', 'dst', 'a', 'b')
+    expect(g, 'BITOP OR 结果', "\xff\x0f".b, r.get('dst').b)
+    r.bitop('XOR', 'dst', 'a', 'b')
+    expect(g, 'BITOP XOR 结果', "\xf0\x0f".b, r.get('dst').b)
+    r.bitop('NOT', 'dst', 'a')
+    expect(g, 'BITOP NOT 结果', "\x00\xff".b, r.get('dst').b)
+    # 源全空时目标应被删除，而不是留一个空串
+    r.del('e1', 'e2')
+    expect(g, 'BITOP 空源返回 0', 0, r.bitop('OR', 'dst', 'e1', 'e2'))
+    expect(g, 'BITOP 空源删除目标', false, r.exists?('dst'))
+
+    r.del('notstr')
+    r.rpush('notstr', 'x')
+    begin
+      r.setbit('notstr', 0, 1)
+      record(g, '对 list 执行 SETBIT 报 WRONGTYPE', false, 'WRONGTYPE', '未报错')
+    rescue Redis::CommandError => e
+      record(g, '对 list 执行 SETBIT 报 WRONGTYPE', e.message.include?('WRONGTYPE'), 'WRONGTYPE', e.message)
+    end
+  ensure
+    r&.close
+  end
+
+  def check_hyperloglog
+    g = 'HyperLogLog'
+    r = client
+    r.del('hll', 'hll2', 'merged', 'plainstr')
+
+    expect(g, '空 key PFCOUNT 为 0', 0, r.pfcount('hll'))
+    expect(g, '首次 PFADD 返回 1', true, r.pfadd('hll', 'a'))
+    # 重复添加已有元素不应改变基数——这条也是「不复制整串」快路径的行为边界
+    expect(g, '重复 PFADD 返回 0', false, r.pfadd('hll', 'a'))
+    expect(g, '3 个元素基数精确', 3, (r.pfadd('hll', %w[b c]); r.pfcount('hll')))
+
+    # 大基数：标准误差约 0.81%，放宽到 3% 留出余量
+    r.del('big')
+    r.pipelined { |p| 50_000.times { |i| p.pfadd('big', "u#{i}") } }
+    est = r.pfcount('big')
+    err = ((est - 50_000).abs / 50_000.0 * 100)
+    record(g, '5 万基数误差 < 3%', err < 3.0, '< 3%', format('%.2f%% (估算 %d)', err, est))
+
+    r.del('s1', 's2')
+    r.pfadd('s1', %w[a b c])
+    r.pfadd('s2', %w[c d e])
+    expect(g, '多 key PFCOUNT 取并集', 5, r.pfcount('s1', 's2'))
+    r.pfmerge('merged', 's1', 's2')
+    expect(g, 'PFMERGE 结果基数', 5, r.pfcount('merged'))
+
+    # 普通串不是合法 HLL：必须明确报错，否则会返回一个看似合理的假基数
+    r.set('plainstr', 'hello')
+    begin
+      r.pfcount('plainstr')
+      record(g, '对普通串 PFCOUNT 报错', false, 'WRONGTYPE', '未报错')
+    rescue Redis::CommandError => e
+      record(g, '对普通串 PFCOUNT 报错', e.message.include?('WRONGTYPE'), 'WRONGTYPE', e.message)
+    end
+  ensure
+    r&.close
+  end
+
+  def check_ttl_semantics
+    g = 'TTL 语义'
+    r = client
+
+    # Redis 把 string 写分成两类，TTL 处置相反。搞混的后果是静默的：
+    # SETEX 出来的会话 key 被 APPEND 一下就再也不过期了，没有任何报错。
+    keep = {
+      'APPEND' => -> { r.set('k', 'abc'); r.expire('k', 100); r.append('k', 'xx') },
+      'SETRANGE' => -> { r.set('k', 'abc'); r.expire('k', 100); r.setrange('k', 0, 'y') },
+      'INCR' => -> { r.set('k', '1'); r.expire('k', 100); r.incr('k') },
+      'SETBIT' => -> { r.del('k'); r.setbit('k', 3, 1); r.expire('k', 100); r.setbit('k', 5, 1) },
+      'PFADD' => -> { r.del('k'); r.pfadd('k', 'e1'); r.expire('k', 100); r.pfadd('k', 'e2') }
+    }
+    keep.each do |name, op|
+      op.call
+      record(g, "#{name} 保留 TTL", r.ttl('k').positive?, '> 0', r.ttl('k'))
+    end
+
+    clear = {
+      'SET' => -> { r.set('k', 'abc'); r.expire('k', 100); r.set('k', 'v') },
+      'GETSET' => -> { r.set('k', 'abc'); r.expire('k', 100); r.getset('k', 'v') },
+      'BITOP' => -> { r.set('k', 'abc'); r.expire('k', 100); r.bitop('OR', 'k', 'k', 'k') }
+    }
+    clear.each do |name, op|
+      op.call
+      expect(g, "#{name} 清掉 TTL", -1, r.ttl('k'))
+    end
+
+    r.set('k', 'abc')
+    r.expire('k', 100)
+    r.call('SET', 'k', 'v', 'KEEPTTL')
+    record(g, 'SET KEEPTTL 保留 TTL', r.ttl('k').positive?, '> 0', r.ttl('k'))
   ensure
     r&.close
   end

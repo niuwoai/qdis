@@ -4,8 +4,8 @@ import "testing"
 
 // Redis 对 string 的写分两类，TTL 处置完全相反：
 //
-//	整值替换（SET / GETSET / MSET）→ 清掉原有 TTL
-//	原地改值（APPEND / SETRANGE / INCR*）→ 保留
+//	整值替换（SET / GETSET / MSET / BITOP）→ 清掉原有 TTL
+//	原地改值（APPEND / SETRANGE / INCR* / SETBIT / PFADD / PFMERGE）→ 保留
 //
 // 这条区分曾经被写错过一次：所有 string 写都走同一个「顺手清 TTL」的入口，
 // 于是 SETEX 出来的会话 key 被 APPEND 一下就永生了，且不报任何错。
@@ -21,9 +21,13 @@ func TestStringWriteTTLSemantics(t *testing.T) {
 		{"SETRANGE", []string{"SET", "k", "abc"}, []string{"SETRANGE", "k", "0", "y"}, true},
 		{"INCR", []string{"SET", "k", "1"}, []string{"INCR", "k"}, true},
 		{"INCRBYFLOAT", []string{"SET", "k", "1"}, []string{"INCRBYFLOAT", "k", "1.5"}, true},
+		{"SETBIT", []string{"SETBIT", "k", "3", "1"}, []string{"SETBIT", "k", "5", "1"}, true},
+		{"PFADD", []string{"PFADD", "k", "e1"}, []string{"PFADD", "k", "e2"}, true},
+		{"PFMERGE", []string{"PFADD", "k", "e1"}, []string{"PFMERGE", "k", "k"}, true},
 
 		{"SET", []string{"SET", "k", "abc"}, []string{"SET", "k", "v"}, false},
 		{"GETSET", []string{"SET", "k", "abc"}, []string{"GETSET", "k", "v"}, false},
+		{"BITOP", []string{"SET", "k", "abc"}, []string{"BITOP", "OR", "k", "k", "k"}, false},
 
 		{"SET KEEPTTL", []string{"SET", "k", "abc"}, []string{"SET", "k", "v", "KEEPTTL"}, true},
 	}

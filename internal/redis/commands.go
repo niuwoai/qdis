@@ -44,6 +44,14 @@ func allButLastKey(args []string) []string {
 	return args[:len(args)-1]
 }
 
+// bitopKeys 用于 BITOP：首参是操作符，其余全是 key（含目标）。
+func bitopKeys(args []string) []string {
+	if len(args) < 2 {
+		return nil
+	}
+	return args[1:]
+}
+
 // firstTwoKeys 用于 RPOPLPUSH / LMOVE 这类涉及源与目的两个 key 的命令。
 func firstTwoKeys(args []string) []string {
 	if len(args) < 2 {
@@ -206,6 +214,18 @@ var commandTable = map[string]commandSpec{
 	"PUNSUBSCRIBE": {minArgs: 0, maxArgs: -1},
 	"PUBLISH":      {minArgs: 2, maxArgs: 2, write: true},
 	"PUBSUB":       {minArgs: 1, maxArgs: -1},
+
+	// 位图（值就是 string，因此 key 位置与 string 命令一致）
+	"SETBIT":   {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"GETBIT":   {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"BITCOUNT": {minArgs: 1, maxArgs: 4, keys: firstArgKey},
+	"BITPOS":   {minArgs: 2, maxArgs: 5, keys: firstArgKey},
+	"BITOP":    {minArgs: 3, maxArgs: -1, write: true, keys: bitopKeys},
+
+	// HyperLogLog
+	"PFADD":   {minArgs: 1, maxArgs: -1, write: true, keys: firstArgKey},
+	"PFCOUNT": {minArgs: 1, maxArgs: -1, keys: allArgKeys},
+	"PFMERGE": {minArgs: 1, maxArgs: -1, write: true, keys: allArgKeys},
 
 	// 内省
 	"ECHO":    {minArgs: 1, maxArgs: 1},
