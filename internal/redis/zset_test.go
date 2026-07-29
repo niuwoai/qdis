@@ -20,6 +20,7 @@ type zreply struct {
 
 func (c *zreply) WriteError(msg string)       { c.err = msg }
 func (c *zreply) WriteBulkString(bulk string) { c.items = append(c.items, bulk) }
+func (c *zreply) WriteBulk(bulk []byte)       { c.items = append(c.items, string(bulk)) }
 func (c *zreply) WriteString(str string)      { c.items = append(c.items, str) }
 func (c *zreply) WriteInt(n int)              { c.items = append(c.items, strconv.Itoa(n)) }
 func (c *zreply) WriteInt64(n int64)          { c.items = append(c.items, strconv.FormatInt(n, 10)) }

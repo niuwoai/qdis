@@ -201,7 +201,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	db.setKeyTypeUnsafe(key, TypeString).str = value
+	db.setKeyTypeUnsafe(key, TypeString).buf = exactBytes(value)
 	db.tenant.usedBytes += stringValueSize(value)
 	conn.WriteInt(1)
 }
@@ -260,12 +260,14 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 		return
 	}
 
-	val, ok := db.stringVal(key)
+	// 零拷贝：redcon 的 WriteBulk 会同步把字节拷进连接的写缓冲，
+	// 不会留住这个切片，因此可以直接把底层数组交出去
+	val, ok := db.stringBytes(key)
 	if !ok {
 		conn.WriteNull()
 		return
 	}
-	conn.WriteBulkString(val)
+	conn.WriteBulk(val)
 }
 
 // cmdDel 处理 DEL 命令
@@ -324,7 +326,7 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 		return
 	}
 
-	db.setKeyTypeUnsafe(key, TypeString).str = newVal
+	db.setKeyTypeUnsafe(key, TypeString).buf = exactBytes(newVal)
 	tenant.usedBytes += newSize - oldSize
 	conn.WriteInt64(val)
 }

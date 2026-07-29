@@ -162,6 +162,9 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - 脚本的 `SCRIPT KILL` 与 `FUNCTION` 系列（脚本靠 5 秒执行上限兜底，不支持手动 kill）
 - Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
 - 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
+- **`SETRANGE` 在中间改写时仍是 O(n)**：`APPEND` 与向后扩展的 `SETRANGE` 已是
+  摊还 O(1)，但改写已有字节必须换一块新 buffer（这是零拷贝读的安全前提），
+  因此那条路径仍要复制整串。反复改写同一个大串的用法要留意。
 - **`GEOSEARCHSTORE ... STOREDIST` 的完整精度距离与 Redis 有约 1e-14 的相对
   误差**（190 公里上差 2e-11 米）：Go 的 `math.Sin/Cos/Asin` 与 C 的 libm 差
   1 ULP。`GEODIST` 与 `WITHDIST` 输出到 4 位小数，看不出区别；主从一致性

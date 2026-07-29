@@ -56,7 +56,7 @@ func (s *Server) cmdSetBit(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		return
 	}
 
-	cur, _ := db.stringVal(key)
+	cur, _ := db.stringBytes(key)
 	byteIdx := int(offset >> 3)
 	bitMask := byte(1) << uint(7-offset&7)
 
@@ -114,7 +114,7 @@ func (s *Server) cmdGetBit(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteInt(0)
 		return
 	}
-	cur, _ := db.stringVal(args[0])
+	cur, _ := db.stringBytes(args[0])
 	byteIdx := int(offset >> 3)
 	if byteIdx >= len(cur) {
 		conn.WriteInt(0)
@@ -172,9 +172,9 @@ func (s *Server) cmdBitCount(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	var cur string
+	var cur []byte
 	if !db.keyExpiredNowUnsafe(args[0]) {
-		cur, _ = db.stringVal(args[0])
+		cur, _ = db.stringBytes(args[0])
 	}
 	if len(args) == 1 {
 		conn.WriteInt(countBits(cur))
@@ -212,7 +212,7 @@ func (s *Server) cmdBitCount(conn redcon.Conn, db *RedisDB, args []string) {
 	conn.WriteInt(countBits(cur[s2 : e2+1]))
 }
 
-func countBits(s string) int {
+func countBits(s []byte) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
 		n += bits.OnesCount8(s[i])
@@ -249,9 +249,9 @@ func (s *Server) cmdBitPos(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	var cur string
+	var cur []byte
 	if !db.keyExpiredNowUnsafe(args[0]) {
-		cur, _ = db.stringVal(args[0])
+		cur, _ = db.stringBytes(args[0])
 	}
 
 	// 未指定范围时按整串；末尾是否隐含无限长的 0 取决于是否给了 end，
@@ -326,7 +326,7 @@ func (s *Server) cmdBitOp(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	srcs := make([]string, 0, len(srcKeys))
+	srcs := make([][]byte, 0, len(srcKeys))
 	maxLen := 0
 	for _, k := range srcKeys {
 		db.expireIfNeededUnsafe(k)
@@ -334,7 +334,7 @@ func (s *Server) cmdBitOp(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 			conn.WriteError(ErrMsgWrongType)
 			return
 		}
-		v, _ := db.stringVal(k)
+		v, _ := db.stringBytes(k)
 		srcs = append(srcs, v)
 		if len(v) > maxLen {
 			maxLen = len(v)

@@ -2,6 +2,7 @@ package redis
 
 import (
 	"time"
+	"unsafe"
 )
 
 // Redis 值类型名，与 TYPE 命令返回值一致。
@@ -149,6 +150,37 @@ func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
 // 用下面两个具名包装——名字本身就是调用点对语义的表态。
 // 调用方必须已持有 tenant 写锁，且已完成配额检查。
 func (db *RedisDB) writeStringEntryUnsafe(key, value string, clearTTL bool) {
+	// 整值替换一律换新 buffer，且按精确容量分配：既满足「已有字节不可改」
+	// 的不变式，也让 cap 等于 len，计量口径与改造前完全一致。
+	db.replaceStringBufUnsafe(key, exactBytes(value), clearTTL)
+}
+
+// exactBytes 把字符串的底层字节借成一个 cap 恰好等于 len 的切片。
+//
+// 为什么不复制：SET 是最热的写路径，而 value 本来就是 dispatch 从读缓冲里
+// 拷出来的独立字符串，再拷一遍纯属浪费。实测多这一次复制会让 SET 慢
+// 14%~45%——为了修 APPEND 而拖慢 SET 是笔亏本买卖。
+//
+// 为什么安全，全靠 **cap 严格等于 len** 这一条：
+//
+//   - 字符串不可变，任何对已有字节的写入都是未定义行为；而 entry.buf 的
+//     不变式第 1 条已经规定「已有字节不可改」，唯一允许的原地操作是 append。
+//   - cap 等于 len 时，append 必然触发重新分配，写入的是新申请的内存，
+//     绝不会碰到字符串那块。第一次 APPEND 之后 buf 就是自有内存了，
+//     之后的追加才在原地增长。
+//
+// 也不能图省事写 []byte(s)：那条转换会把容量向上取到 Go 的 size class
+// （3 字节的串 cap 是 8），既破坏上面的安全前提，又让按 cap 记的存储成本
+// 与按 len 预估的配额对不上，账面持续漂移。
+func exactBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
+// replaceStringBufUnsafe 把 key 的值整体换成 buf（buf 的所有权移交给 entry）。
+func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool) {
 	if e, ok := db.entries[key]; ok {
 		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e) - keyBaseSize(key)
 		switch {
@@ -162,12 +194,34 @@ func (db *RedisDB) writeStringEntryUnsafe(key, value string, clearTTL bool) {
 		}
 		e.typ = TypeString
 		e.obj = nil
-		e.str = value
+		e.buf = buf
 		e.lru = currentLRUClock()
 	} else {
-		db.setKeyTypeUnsafe(key, TypeString).str = value
+		db.setKeyTypeUnsafe(key, TypeString).buf = buf
 	}
-	db.tenant.usedBytes += stringValueSize(value)
+	db.tenant.usedBytes += stringBufSize(buf)
+}
+
+// appendStringEntryUnsafe 在原 buffer 上向后追加，返回追加后的总长度。
+//
+// 这是**唯一**允许原地改动 entry.buf 的入口。它只写 len 之后的位置，
+// 因此更早通过 stringBytes 拿到切片的读者不受影响——这正是 entry.buf
+// 上不变式第 1 条要保住的东西。
+// key 不存在或类型不符时由调用方先处理；这里假定已完成校验与配额检查。
+func (db *RedisDB) appendStringEntryUnsafe(key, suffix string) int {
+	e, ok := db.entries[key]
+	if !ok {
+		// 首次写入：按精确大小建 buffer，与 SET 的口径一致
+		db.replaceStringBufUnsafe(key, exactBytes(suffix), false)
+		return len(suffix)
+	}
+	before := stringBufSize(e.buf)
+	e.buf = append(e.buf, suffix...)
+	e.lru = currentLRUClock()
+	// 按 cap 计量：append 的倍增会真的占住那么多内存，只记 len 会让
+	// 「反复追加」的租户悄悄突破配额
+	db.tenant.usedBytes += stringBufSize(e.buf) - before
+	return len(e.buf)
 }
 
 // setStringEntryUnsafe 用于整值替换：与 Redis 一致地清掉原有 TTL

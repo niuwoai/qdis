@@ -25,6 +25,7 @@ func (c *txConn) WriteError(msg string) {
 }
 func (c *txConn) WriteString(str string)      { c.items = append(c.items, str) }
 func (c *txConn) WriteBulkString(bulk string) { c.items = append(c.items, bulk) }
+func (c *txConn) WriteBulk(bulk []byte)       { c.items = append(c.items, string(bulk)) }
 func (c *txConn) WriteInt(n int)              { c.items = append(c.items, strconv.Itoa(n)) }
 func (c *txConn) WriteInt64(n int64)          { c.items = append(c.items, strconv.FormatInt(n, 10)) }
 func (c *txConn) WriteNull()                  { c.nulls++; c.items = append(c.items, "(nil)") }

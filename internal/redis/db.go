@@ -17,8 +17,26 @@ const NumDBs = 16
 // 租户写锁内，直接拉长临界区。合并后一次查找拿到全部状态，
 // 字段修改原地完成，不再产生额外的 map 读写。
 type entry struct {
-	str string // TypeString 的值；其余类型置空
-	obj any    // 集合类容器：map[string]string / *List / map[string]struct{} / *SortedSet / *Stream
+	// buf 是 TypeString 的值；其余类型置空。
+	//
+	// 用 []byte 而不是 string 是为了让 APPEND 能摊还 O(1)：Go 的 string 不可变，
+	// 每次追加都要复制整串，反复 APPEND 同一个 key 会退化成 O(n²)——实测
+	// 追加出一个 1.6MB 的串要 7.9 秒，而 Redis 是 0.27 秒。
+	//
+	// **安全不变式**（读路径能零拷贝地把它交出去，全靠这两条）：
+	//
+	//  1. buf 的前 len(buf) 个字节一经写入就不再改变。要改动已有字节的操作
+	//     （SET/SETRANGE/SETBIT/INCR/BITOP/PFADD…）一律换一块新 buffer，
+	//     只有 APPEND 允许在原 buffer 上向后追加。append 只写 len 之后的位置，
+	//     因此更早读到的切片覆盖的那段永远是它当时看到的内容。
+	//  2. 一块 buffer 只能被一个 entry 引用。COPY/RESTORE 这类会产生第二个
+	//     entry 的操作必须复制——否则两个 entry 各自 append 会写到同一个
+	//     下标上，互相踩掉对方的数据。
+	//
+	// 破坏任一条都会造成「读出来的值悄悄变了」这类最难查的 bug，
+	// TestStringBufferAliasing 专门盯这两条。
+	buf []byte
+	obj any // 集合类容器：map[string]string / *List / map[string]struct{} / *SortedSet / *Stream
 
 	expireAt int64  // 过期时刻 UnixNano；0 表示无 TTL
 	pos      int32  // 在 order 切片中的下标（SCAN 游标与淘汰抽样用）
@@ -59,11 +77,26 @@ func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 // 与旧的「按类型分表直接索引」语义一致，调用方无需改判断逻辑。
 // 调用方必须已持有 tenant 锁。
 
+// stringVal 返回值的**副本**。需要长期持有、放进结果集合、或存进另一个 entry
+// 的场合用它——拿走的是一份独立的字符串，不受后续 APPEND 影响。
 func (db *RedisDB) stringVal(key string) (string, bool) {
 	if e, ok := db.entries[key]; ok && e.typ == TypeString {
-		return e.str, true
+		return string(e.buf), true
 	}
 	return "", false
+}
+
+// stringBytes 返回底层切片本身，不复制。
+//
+// 只能用于「读完立刻用掉」的场合：写回连接（redcon 会同步拷进写缓冲）、
+// 扫描计数、按下标取字节。**不要把返回值存起来**，也不要拿它去构造另一个
+// entry 的值——见 entry.buf 上的不变式第 2 条。
+// 大值上这个零拷贝很关键：BITCOUNT 扫一个 512MB 的位图不该先复制一遍。
+func (db *RedisDB) stringBytes(key string) ([]byte, bool) {
+	if e, ok := db.entries[key]; ok && e.typ == TypeString {
+		return e.buf, true
+	}
+	return nil, false
 }
 
 func (db *RedisDB) hashVal(key string) (map[string]string, bool) {
@@ -143,7 +176,7 @@ func (db *RedisDB) estimateEntryMemoryUnsafe(key string, e *entry) int64 {
 
 	switch e.typ {
 	case TypeString:
-		size += stringValueSize(e.str)
+		size += stringBufSize(e.buf)
 	case TypeHash:
 		size += hashTotalSize(e.obj.(map[string]string))
 	case TypeList:
@@ -225,7 +258,7 @@ func (db *RedisDB) GetStringKeys() map[string]string {
 	m := make(map[string]string)
 	for k, e := range db.entries {
 		if e.typ == TypeString {
-			m[k] = e.str
+			m[k] = string(e.buf)
 		}
 	}
 	return m
@@ -314,7 +347,7 @@ func (db *RedisDB) attachLoaded(key, typ string, set func(e *entry)) {
 
 func (db *RedisDB) SetStringKeys(m map[string]string) {
 	for k, v := range m {
-		db.attachLoaded(k, TypeString, func(e *entry) { e.str = v })
+		db.attachLoaded(k, TypeString, func(e *entry) { e.buf = exactBytes(v) })
 	}
 }
 

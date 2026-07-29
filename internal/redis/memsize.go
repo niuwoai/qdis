@@ -67,6 +67,15 @@ func stringValueSize(value string) int64 {
 	return int64(len(value))
 }
 
+// stringBufSize 按 cap 计量 string 的存储成本。
+//
+// 用 cap 而不是 len：APPEND 走 Go 的 append，容量是倍增的，真实占用可能是
+// 长度的两倍。只记 len 的话，反复追加的租户能悄悄突破配额。
+// 非 APPEND 的写入都按精确大小分配，cap 等于 len，口径与改造前一致。
+func stringBufSize(buf []byte) int64 {
+	return int64(cap(buf))
+}
+
 // hashFieldSize 是 hash 中一个字段的成本。
 func hashFieldSize(field, value string) int64 {
 	return int64(len(field)+len(value)) + hashFieldOverheadBytes

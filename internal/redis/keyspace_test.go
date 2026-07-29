@@ -15,6 +15,7 @@ type scanConn struct {
 
 func (c *scanConn) WriteError(msg string)       { c.err = msg }
 func (c *scanConn) WriteBulkString(bulk string) { c.items = append(c.items, bulk) }
+func (c *scanConn) WriteBulk(bulk []byte)       { c.items = append(c.items, string(bulk)) }
 
 func scanOnce(s *Server, tenant *TenantStore, db *RedisDB, args ...string) (string, []string, string) {
 	c := &scanConn{}

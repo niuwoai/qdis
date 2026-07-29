@@ -63,7 +63,7 @@ func buildDumpPayload(e *entry) (dumpPayload, bool) {
 	p := dumpPayload{Type: e.typ}
 	switch e.typ {
 	case TypeString:
-		p.Str = e.str
+		p.Str = string(e.buf)
 	case TypeList:
 		p.List = e.obj.(*List).ToSlice()
 	case TypeSet:

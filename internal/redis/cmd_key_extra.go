@@ -196,7 +196,9 @@ func (s *Server) cmdRenameNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 func cloneValue(e *entry) (str string, obj any) {
 	switch e.typ {
 	case TypeString:
-		return e.str, nil
+		// 必须复制：两个 entry 共享一块 buffer 时，各自 append 会写到同一个
+		// 下标上互相踩掉（见 entry.buf 的不变式第 2 条）
+		return string(e.buf), nil
 	case TypeHash:
 		src := e.obj.(map[string]string)
 		m := make(map[string]string, len(src))
@@ -309,7 +311,7 @@ func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	str, obj := cloneValue(e)
 	ne := db.setKeyTypeUnsafe(dst, e.typ)
-	ne.str, ne.obj = str, obj
+	ne.buf, ne.obj = exactBytes(str), obj
 	// 值的成本记账（setKeyTypeUnsafe 只记了 key 固定成本）
 	tenant.usedBytes += newSize - keyBaseSize(dst)
 	if e.expireAt != 0 {

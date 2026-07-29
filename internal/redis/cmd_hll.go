@@ -42,8 +42,8 @@ func newHLL() []byte {
 }
 
 // validHLL 报告串是否为合法的 HLL 表示。
-func validHLL(s string) bool {
-	return len(s) == hllTotalLen && s[:hllHeaderLen] == string(hllMagic[:])
+func validHLL(s []byte) bool {
+	return len(s) == hllTotalLen && string(s[:hllHeaderLen]) == string(hllMagic[:])
 }
 
 // hllRegisterFor 计算元素落在哪个寄存器、以及该寄存器应有的值。
@@ -86,21 +86,21 @@ func hllCount(registers []byte) uint64 {
 
 // loadHLL 读出 key 的 HLL 表示。返回 ok=false 表示类型或格式不合法，
 // 此时错误已写回客户端。
-func loadHLL(conn redcon.Conn, db *RedisDB, key string) (string, bool, bool) {
+func loadHLL(conn redcon.Conn, db *RedisDB, key string) ([]byte, bool, bool) {
 	if db.wrongTypeUnsafe(key, TypeString) {
 		conn.WriteError(ErrMsgWrongType)
-		return "", false, false
+		return nil, false, false
 	}
 	if db.keyExpiredNowUnsafe(key) {
-		return "", false, true
+		return nil, false, true
 	}
-	cur, exists := db.stringVal(key)
+	cur, exists := db.stringBytes(key)
 	if !exists {
-		return "", false, true
+		return nil, false, true
 	}
 	if !validHLL(cur) {
 		conn.WriteError(errNotHLL)
-		return "", false, false
+		return nil, false, false
 	}
 	return cur, true, true
 }
@@ -152,7 +152,8 @@ func (s *Server) cmdPFAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 
 	var buf []byte
 	if exists {
-		buf = []byte(cur)
+		// 必须复制：PFADD 要改动已有寄存器，不能在原 buffer 上原地改
+		buf = append([]byte(nil), cur...)
 	} else {
 		buf = newHLL()
 		charge := int64(hllTotalLen) + db.newKeyBaseCharge(key)
