@@ -138,19 +138,27 @@ func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
 	}
 }
 
-// setStringEntryUnsafe 把 key 写成 string 值，已存在时原地覆盖。
+// writeStringEntryUnsafe 把 key 写成 string 值，已存在时原地覆盖。
 //
 // 原地覆盖不重建条目、不动迭代索引——这是单表模型相对「删旧建新」省下的
 // 主要开销：一次堆分配、若干 map 写、order 摘除与重挂。账务与删旧建新
 // 严格等价：退旧值与 TTL 开销，charge 新值，key 底价原样保留。
-// 与 Redis 语义一致，覆盖会清掉原有 TTL（KEEPTTL/EX 由调用方随后重设）。
+//
+// clearTTL 区分 Redis 的两类写：整值替换（SET/GETSET/MSET/BITOP）清掉原有
+// TTL，原地改值（APPEND/SETRANGE/SETBIT/PFADD/PFMERGE）保留。别用这个函数，
+// 用下面两个具名包装——名字本身就是调用点对语义的表态。
 // 调用方必须已持有 tenant 写锁，且已完成配额检查。
-func (db *RedisDB) setStringEntryUnsafe(key, value string) {
+func (db *RedisDB) writeStringEntryUnsafe(key, value string, clearTTL bool) {
 	if e, ok := db.entries[key]; ok {
 		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e) - keyBaseSize(key)
-		if e.expireAt != 0 {
+		switch {
+		case e.expireAt == 0:
+		case clearTTL:
 			delete(db.ttlKeys, key)
 			e.expireAt = 0
+		default:
+			// 上面按「含 TTL」整体退了账，保留 TTL 就得把这笔开销加回来
+			db.tenant.usedBytes += ttlOverheadBytes
 		}
 		e.typ = TypeString
 		e.obj = nil
@@ -160,6 +168,20 @@ func (db *RedisDB) setStringEntryUnsafe(key, value string) {
 		db.setKeyTypeUnsafe(key, TypeString).str = value
 	}
 	db.tenant.usedBytes += stringValueSize(value)
+}
+
+// setStringEntryUnsafe 用于整值替换：与 Redis 一致地清掉原有 TTL
+// （KEEPTTL/EX 由调用方随后重设）。
+func (db *RedisDB) setStringEntryUnsafe(key, value string) {
+	db.writeStringEntryUnsafe(key, value, true)
+}
+
+// updateStringEntryUnsafe 用于原地改值：保留原有 TTL。
+//
+// 这条区分不是细节——SETEX 一个会话 key 之后再 APPEND，若 TTL 被抹掉，
+// 这个 key 就永生了，且没有任何报错。
+func (db *RedisDB) updateStringEntryUnsafe(key, value string) {
+	db.writeStringEntryUnsafe(key, value, false)
 }
 
 // matchGlobPattern 按 Redis glob 语义匹配：* 任意序列、? 单字符、[...] 字符类、\ 转义。

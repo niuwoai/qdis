@@ -35,7 +35,8 @@ func (s *Server) mutateString(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
-	db.setStringEntryUnsafe(key, newVal)
+	// APPEND/SETRANGE/INCRBYFLOAT 都是原地改值，Redis 保留 TTL
+	db.updateStringEntryUnsafe(key, newVal)
 	reply(newVal)
 }
 
