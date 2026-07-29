@@ -241,7 +241,7 @@ func (a *AOF) RUnlock() {
 
 // AppendRedis 追加一条数据命令。调用方应已持有顺序屏障读锁（见 RLock）。
 func (a *AOF) AppendRedis(instanceID string, db int, command string, args []string) error {
-	return a.appendEntry(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: cloneStrings(args)})
+	return a.appendEntry(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: args})
 }
 
 func (a *AOF) AppendTenantCreate(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
@@ -296,12 +296,6 @@ func (a *AOF) AppendTenantDeleteLocked(instanceID string) error {
 // 加一层 bufio 会把 everysec 的丢失窗口从「1 秒」放大成「1 秒 + 未刷出的缓冲」，
 // 属于降低持久性保证，需要单独评估后再做。
 func (a *AOF) appendEntry(entry AOFEntry) error {
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-
 	a.writeMu.Lock()
 	if a.file == nil {
 		a.writeMu.Unlock()
@@ -313,22 +307,28 @@ func (a *AOF) appendEntry(entry AOFEntry) error {
 		return err
 	}
 
+	// 序列化直接追加进组提交缓冲：无中间缓冲、无反射、零分配。
+	// 纯字节追加约百纳秒量级，放在锁内不构成瓶颈。
+	start := len(a.pending)
+	a.pending = appendEntryLine(a.pending, &entry)
+
 	if a.fsync == AOFSyncAlways {
 		// always：每条直写并 fsync，保持「返回即持久」的契约
-		if _, err := a.file.Write(data); err != nil {
+		n, err := a.file.Write(a.pending[start:])
+		a.pending = a.pending[:start]
+		if err != nil {
 			a.writeMu.Unlock()
 			return err
 		}
-		a.written += int64(len(data))
+		a.written += int64(n)
 		close(a.notify)
 		a.notify = make(chan struct{})
-		err := a.file.Sync()
+		err = a.file.Sync()
 		a.writeMu.Unlock()
 		return err
 	}
 
-	// everysec/no：只进内存缓冲，落盘交给 flusher 微批完成
-	a.pending = append(a.pending, data...)
+	// everysec/no：留在缓冲里，落盘交给 flusher 微批完成
 	a.writeMu.Unlock()
 	select {
 	case a.flushCh <- struct{}{}:
