@@ -118,20 +118,36 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - 2^14 寄存器，实测 5 万基数误差约 2%；存储格式为 qlite 私有，见「尚未支持」
 - **Stream**：XADD, XRANGE, XLEN, XREAD
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
-- **服务器**：INFO, DBSIZE
+- **地理位置**：GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, GEORADIUS, GEORADIUSBYMEMBER（含 `_RO` 变体）
+  - 底层就是 zset、score 是 52 位 geohash，`ZRANGE` / `ZREM` / TTL / 淘汰 / 复制全部沿用现成机制
+  - 编码与 Redis 逐位一致，两边的 `ZSCORE`、`GEOPOS`、`GEOHASH` 输出相同
+- **排序**：SORT, SORT_RO
+  - 支持 `BY` / `LIMIT` / `GET` / `ASC|DESC` / `ALPHA` / `STORE`；`BY` 与 `GET` 支持 `key*->field` 的 hash 模式
+  - 不带 `STORE` 时是纯读命令，从节点上可执行
+- **脚本**：EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT LOAD|EXISTS|FLUSH|HELP
+  - 提供 `redis.call` / `pcall` / `error_reply` / `status_reply` / `sha1hex`，以及精简版 `cjson`
+  - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
+  - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
+  - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
+- **服务器**：INFO, DBSIZE, TIME
 
 ## 尚未支持
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
-- 脚本：`EVAL` / `EVALSHA` / `SCRIPT`
 - 有序集合的阻塞命令：`BZPOPMIN` / `BZPOPMAX`
 - RESP3（`HELLO 3` 按 Redis 约定返回 `NOPROTO`，客户端回落到 RESP2）
 - `CONFIG SET`（配额与策略按租户下发，请用控制 API）
 - Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
-- GEO 系列命令
+- 脚本的 `SCRIPT KILL` 与 `FUNCTION` 系列（脚本靠 5 秒执行上限兜底，不支持手动 kill）
 - Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
 - 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
+- **`GEOSEARCHSTORE ... STOREDIST` 的完整精度距离与 Redis 有约 1e-14 的相对
+  误差**（190 公里上差 2e-11 米）：Go 的 `math.Sin/Cos/Asin` 与 C 的 libm 差
+  1 ULP。`GEODIST` 与 `WITHDIST` 输出到 4 位小数，看不出区别；主从一致性
+  不受影响（两端跑同一份 Go 代码）。
+- **Lua 编译错误的具体措辞与 Redis 不同**（两套语法分析器），错误码与
+  `user_script:行号` 一致。
 - **HyperLogLog 与真实 Redis 的二进制格式不互通**：Redis 用 6 位打包加稀疏
   编码，本实现用每寄存器一字节的私有稠密表（每个 HLL key 固定 16KB）。
   qlite↔qlite 的复制与持久化不受影响，但 HLL 无法在两种实现之间直接搬迁，

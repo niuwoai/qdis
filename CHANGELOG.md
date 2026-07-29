@@ -2,6 +2,88 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.13.0-rc1] - 2026-07-29
+
+补齐 Lua 脚本、GEO 与 SORT 三块能力，并引入与真实 Redis 的差分测试。
+差分测试当场揪出四个「不报错但结果是错的」缺陷——其中两个不在本轮新功能里，
+是既有代码带了很久的。
+
+### Added
+- **与真实 Redis 的差分测试**（`test/compat_test.rb`，213 条）。同一批命令
+  分别打给 `redis-server` 7.2 与 qlite，逐条比对返回值（含错误文案）。
+
+  加它是因为吃过亏：命令的边角语义靠记忆或读文档推断非常不可靠，而手抄
+  期望值一旦抄错，测试反而会把错误固化下来。这轮里我手写的期望值错了三次
+  （`BITCOUNT` 的 BIT 区间、`SORT` 的 `LIMIT -1 2`、分值格式），三次都是
+  差分测试纠正的。没装 `redis-server` 时整套跳过并明确说明，不伪装成通过。
+
+- **Lua 脚本**：`EVAL` / `EVALSHA` / `EVAL_RO` / `EVALSHA_RO` /
+  `SCRIPT LOAD|EXISTS|FLUSH|HELP`，含 `redis.call` / `pcall` /
+  `error_reply` / `status_reply` / `sha1hex` / `setresp`，以及 `cjson`。
+
+  三个设计决定：
+
+  1. **复制传播的是副作用，不是脚本**。脚本里每条写单独落 AOF，`EVAL`
+     本身一个字都不落。因此脚本用 `TIME`、随机数决定写什么都不会主从分叉
+     ——从节点只看到一串确定的写命令。实测：一个用 `TIME` 拼字符串的脚本，
+     主从取到的值逐字一致；脚本内的 `SPOP` 被固化成 `SREM` 后传播，
+     50 选 20 的随机弹出后两端成员集合完全相同。
+  2. **脚本整体持事务屏障写锁，与 EXEC 同级**。Lua 最经典的用途就是原子的
+     check-and-set，中途能被插入写入的话这类脚本会静默失效。去掉这把锁的
+     变异测试显示：8 并发各 60 次自增，480 次只落地 402 次。
+  3. **沙箱按白名单开库**。`os` / `io` / `debug` / `package` 一律不开，
+     `base` 库里 `dofile` / `loadfile` / `load` / `require` 等能触到文件
+     系统或绕过沙箱的也移除——这是多租户服务，脚本拿到 `io.open` 就等于
+     拿到整台机器。
+
+  脚本有 5 秒执行上限：执行期间攥着屏障写锁与 AOF 锁，一个 `while true do end`
+  打不断就是把整个租户永久挂死。脚本内的阻塞命令（`BLPOP` 等）退化为非阻塞，
+  同理。脚本缓存按租户隔离，一个租户的 `SCRIPT FLUSH` 不影响别人，
+  `EVALSHA` 也不会命中别的租户加载的脚本。
+
+- **GEO**：`GEOADD` / `GEOPOS` / `GEODIST` / `GEOHASH` / `GEOSEARCH` /
+  `GEOSEARCHSTORE` / `GEORADIUS` / `GEORADIUSBYMEMBER` 及两个 `_RO` 变体。
+  底层就是 zset、score 是 52 位 geohash，因此 `ZRANGE` / `ZREM` / TTL /
+  淘汰 / 复制全部沿用现成机制。编码与 Redis 逐位一致（实测
+  `ZSCORE Sicily Palermo` 两端同为 `3479099956230698`）。搜索按半径估算
+  精度取中心格加 8 邻域，再用精确球面距离过滤，复杂度取决于命中格子里的
+  成员数而非集合大小。
+
+- **SORT** / **SORT_RO**：支持 `BY` / `LIMIT` / `GET` / `ASC|DESC` /
+  `ALPHA` / `STORE`，`BY` 与 `GET` 均支持 `key*->field` 的 hash 模式。
+  `SORT` 只在带 `STORE` 时才算写命令——静态标成写会让从节点拒掉一条本来
+  合法的读命令，为此命令表新增了按参数判定的能力。
+
+- **TIME** 命令。
+
+### Fixed
+- **分值不再以科学计数法输出**。`formatScore` 用的是 Go 的 `%g`，
+  于是 `ZSCORE` 对 `1234567890` 返回 `"1.23456789e+09"`，客户端拿去当整数
+  解析直接就崩。Redis 的规则是「能无损装进 int64 就按整数打」。
+  `ZMSCORE` / `ZRANDMEMBER` / `ZSCAN` 三条输出路径此前各自绕开了统一的
+  格式化函数，一并收口。
+
+  这个缺陷被一条断言了错误行为的单测掩护着——测试写的就是
+  `1234567890 → "1.23456789e+09"`，把 Go 的行为当成了 Redis 的行为。
+  小数与科学计数的边界（`-0.000001` 用定点、`1e-7` 不补前导零）也一并对齐。
+
+- **脚本内的随机写命令不再主从分叉**。效果改写机制此前只认 `*trackingConn`，
+  脚本执行时命令写到的是另一种连接，类型断言静默失败——`SPOP` 照常返回结果，
+  确定形式却没进 AOF。改成接口后两条路径都覆盖。
+
+- **脚本内的阻塞命令不再真的阻塞**。判定依据是连接上的 `inMulti` 标记，
+  而脚本没有连接上下文，于是 `getConnCtx` 返回空 ctx、判定落空。
+  `BLPOP key 0` 在脚本里会攥着屏障写锁永久等下去。
+
+### Known gaps
+- `GEOSEARCHSTORE ... STOREDIST` 存的完整精度距离与 Redis 有约 1e-14 的
+  相对误差（190 公里上差 2e-11 米）：Go 的 `math.Sin/Cos/Asin` 与 C 的
+  libm 差 1 ULP。`GEODIST` 与 `WITHDIST` 输出到 4 位小数，看不出区别；
+  主从一致性不受影响（两端跑同一份 Go 代码）。
+- Lua 编译错误的具体措辞与 Redis 不同（两套语法分析器），错误码与
+  `user_script:行号` 一致。
+- `cjson` 是精简实现，不支持 `encode_sparse_array` 等调节项。
+
 ## [1.12.0-rc1] - 2026-07-29
 
 补位图与基数统计两类命令，顺带修掉三个在写这轮测试时才暴露出来的缺陷——
