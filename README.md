@@ -116,7 +116,13 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - `BITOP` 支持 `AND|OR|XOR|NOT`，短操作数尾部补零，结果为空时删除目标 key
 - **HyperLogLog**：PFADD, PFCOUNT, PFMERGE
   - 2^14 寄存器，实测 5 万基数误差约 2%；存储格式为 qlite 私有，见「尚未支持」
-- **Stream**：XADD, XRANGE, XLEN, XREAD
+- **Stream**：XADD, XRANGE, XREVRANGE, XLEN, XREAD, XDEL, XTRIM, XSETID
+  - `XADD` 支持 `NOMKSTREAM` / `MAXLEN` / `MINID`（`~` 语法接受，但裁剪始终是精确的）
+  - 字段保持插入顺序；ID 按数值比较（`10-1` 大于 `2-1`）
+  - `XREAD` 的 `BLOCK` 接受但不阻塞，见「尚未支持」
+- **Stream 消费组**：XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER,
+  XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO STREAM|GROUPS|CONSUMERS
+  - 组游标、PEL 与消费者随 key 一起持久化和复制，重启与故障切换后待确认消息不丢
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **地理位置**：GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, GEORADIUS, GEORADIUSBYMEMBER（含 `_RO` 变体）
   - 底层就是 zset、score 是 52 位 geohash，`ZRANGE` / `ZREM` / TTL / 淘汰 / 复制全部沿用现成机制
@@ -129,16 +135,30 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
   - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
   - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
+- **对象内省与转储**：OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP, DUMP, RESTORE
+  - `OBJECT ENCODING` 返回 Redis 的编码名（listpack / hashtable / skiplist /
+    intset / embstr / raw …），门限取 Redis 的默认配置。**但我们的内部结构
+    与 Redis 不同**（列表是环形缓冲、集合与哈希是 Go map、有序集合是 map 加
+    btree），这个字段表达的是「紧凑的小对象还是展开的大对象」这一层信息，
+    不能用来推断实际内存布局
+  - `DUMP` / `RESTORE` 的载荷格式是 qlite 私有的，见「尚未支持」
 - **服务器**：INFO, DBSIZE, TIME
+- **协议**：RESP2 与 RESP3（`HELLO 3` 协商）
+  - RESP3 下 `HGETALL` / `CONFIG GET` / `XINFO STREAM` 是 map，`SMEMBERS` /
+    `SUNION` / `SINTER` / `SDIFF` / `SPOP key count` 是 set，`ZSCORE` /
+    `ZINCRBY` / `GEOPOS` 等是 double，带 `WITHSCORES` 的范围查询变成二元组
+    数组，Pub/Sub 消息是 push 帧
+  - 这 22 处差异是拿真实 Redis 逐字节对拍出来的，见 `test/compat_test.rb`
 
 ## 尚未支持
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
 - 有序集合的阻塞命令：`BZPOPMIN` / `BZPOPMAX`
-- RESP3（`HELLO 3` 按 Redis 约定返回 `NOPROTO`，客户端回落到 RESP2）
+- **`XREAD` / `XREADGROUP` 的 `BLOCK` 不阻塞**：参数被接受并校验，但立即返回。
+  真正的阻塞需要接进 BLPOP 那套等待机制。明确说明好过静默忽略——
+  调用方以为自己在等待、实际在空转轮询，是更难查的问题
 - `CONFIG SET`（配额与策略按租户下发，请用控制 API）
-- Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
 - 脚本的 `SCRIPT KILL` 与 `FUNCTION` 系列（脚本靠 5 秒执行上限兜底，不支持手动 kill）
 - Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
 - 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
@@ -148,6 +168,18 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   不受影响（两端跑同一份 Go 代码）。
 - **Lua 编译错误的具体措辞与 Redis 不同**（两套语法分析器），错误码与
   `user_script:行号` 一致。
+- **`DUMP` 的载荷与真实 Redis 不互通**：尾部结构（2 字节版本号 + 8 字节 CRC64）
+  一致，但值本身是 qlite 私有的序列化。要互通就得把 Redis 整套 RDB 值编码
+  实现一遍，而我们的内部结构本来就不同。同实例、qlite 集群内的搬迁不受影响，
+  跨到真 Redis 需按业务重建。
+- **`SMEMBERS` / `HGETALL` 的返回顺序与 Redis 不同**：Redis 的小集合走 listpack
+  恰好保持插入序，我们用 Go map 是随机序。Redis 文档把这两者的顺序定义为
+  「未指定」，依赖它本来就不安全，但从 Redis 迁移过来时值得留意。
+- **`OBJECT IDLETIME` 在非 LRU 淘汰策略下反映的是「距上次写入多久」**而不是
+  「距上次访问多久」：读命令只在 LRU 类策略下刷新访问时钟，这是为了让默认的
+  `noeviction` 不为此付出代价。
+- **`XINFO STREAM` 的 `radix-tree-keys` / `radix-tree-nodes` 是为兼容输出形状
+  而折算的**，我们的存储是切片，没有基数树，别拿它们估算内存。
 - **HyperLogLog 与真实 Redis 的二进制格式不互通**：Redis 用 6 位打包加稀疏
   编码，本实现用每寄存器一字节的私有稠密表（每个 HLL key 固定 16KB）。
   qlite↔qlite 的复制与持久化不受影响，但 HLL 无法在两种实现之间直接搬迁，

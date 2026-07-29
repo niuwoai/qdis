@@ -18,6 +18,7 @@ require_relative 'common'
 require 'redis'
 require 'tmpdir'
 require 'digest'
+require 'socket'
 
 INSTANCE_ID = 'qlite_u_compat'
 PASSWORD = 'compatpass'
@@ -89,6 +90,11 @@ class CompatSuite
     check_sort
     check_geo
     check_lua
+    check_stream
+    check_stream_groups
+    check_object
+    check_dump_restore
+    check_resp3
   ensure
     @q&.close
     @r&.close
@@ -154,6 +160,44 @@ class CompatSuite
                            note: [note, "相对误差 <= #{tolerance}"].compact.join('；'))
     passed ? log_success("[#{group}] #{label}") : log_error("[#{group}] #{label}：Redis=#{rv.inspect} qlite=#{qv.inspect}")
     passed
+  end
+
+  # diff_masked 先用 masker 抹掉结果里与时间有关的位置再比较。
+  #
+  # XPENDING 的 idle、XINFO CONSUMERS 的 idle/inactive 都是「距今多少毫秒」，
+  # 两边执行有先后，值必然不同。抹掉它们只留结构与其余字段，比整条跳过强得多
+  # ——消费者名、待确认条数、投递次数这些才是真正要盯的。
+  def diff_masked(group, argv, note: nil, &masker)
+    qv, rv = exec_both(argv)
+    mq = masker.call(qv)
+    mr = masker.call(rv)
+    passed = mq == mr
+    label = argv.join(' ')
+    @results << Result.new(group: group, name: label, passed: passed,
+                           expected: mr.inspect, actual: mq.inspect,
+                           note: [note, '时间相关字段已屏蔽'].compact.join('；'))
+    passed ? log_success("[#{group}] #{label}") : log_error("[#{group}] #{label}：Redis=#{mr.inspect} qlite=#{mq.inspect}")
+    passed
+  end
+
+  # mask_pending_idle 把 XPENDING 明细里的 idle（第 3 列）换成占位符。
+  def self.mask_pending_idle
+    ->(v) { v.is_a?(Array) ? v.map { |row| row.is_a?(Array) && row.size == 4 ? [row[0], row[1], :idle, row[3]] : row } : v }
+  end
+
+  # mask_kv_fields 把「键 值 键 值」形式里指定键的值换成占位符。
+  def self.mask_kv_fields(*keys)
+    lambda do |v|
+      return v unless v.is_a?(Array)
+
+      v.map do |row|
+        next row unless row.is_a?(Array)
+
+        out = row.dup
+        out.each_with_index { |cell, i| out[i + 1] = :masked if keys.include?(cell) && i + 1 < out.size }
+        out
+      end
+    end
   end
 
   # record 用于比对不是「同一条命令的两个结果」的场合。
@@ -539,6 +583,355 @@ class CompatSuite
     5.times { |i| diff g, ['EVAL', limiter, '1', 'rate', '60', '3'], note: "限流脚本第 #{i + 1} 次" }
     diff g, %w[GET rate]
     diff g, %w[TTL rate]
+  end
+
+  def check_stream
+    g = 'Stream'
+    reset
+    # 用显式 ID，两边才有可比性（`*` 取当前时间，必然不同）
+    seed %w[XADD st 1-1 alpha 1 bravo 2 charlie 3 delta 4 echo 5]
+    seed %w[XADD st 2-1 f v]
+    seed %w[XADD st 10-1 x y]
+
+    # 字段顺序：这里曾经用 map 存字段，同一条记录连续读会出现不同顺序
+    5.times { |i| diff g, %w[XRANGE st - +], note: "字段与条目顺序第 #{i + 1} 次读取应完全一致" }
+
+    diff g, %w[XLEN st]
+    diff g, %w[XRANGE st - + COUNT 2]
+    diff g, %w[XREVRANGE st + -], note: 'XREVRANGE 的参数顺序与 XRANGE 相反'
+    diff g, %w[XREVRANGE st + - COUNT 1]
+    # ID 的数值序与字典序相反：10-1 必须排在 2-1 之后
+    diff g, %w[XRANGE st 2 10], note: '10-1 数值上大于 2-1，按字符串比会排错'
+    diff g, %w[XRANGE st 2-1 2-1]
+    diff g, %w[XRANGE st (1-1 +], note: '开区间起点'
+    diff g, %w[XRANGE st - (10-1], note: '开区间终点'
+    diff g, %w[XRANGE st 1 1], note: '省略序号时起点补 0、终点补最大值'
+    diff g, %w[XRANGE nosuchkey - +]
+    diff g, %w[XRANGE st bad-id +], note: '非法 ID'
+
+    diff g, %w[XADD st 1-1 a b], note: 'ID 不大于当前最大值应报错'
+    diff g, %w[XADD st 0-0 a b], note: '0-0 应被拒绝'
+    diff g, %w[XADD st 11-* a b], note: 'ms-* 自动补序号'
+    diff g, %w[XADD st 11-* c d]
+    diff g, %w[XRANGE st 11 11]
+    diff g, %w[XADD nosuchstream NOMKSTREAM 1-1 a b], note: 'NOMKSTREAM 不建流'
+    diff g, %w[EXISTS nosuchstream]
+
+    diff g, %w[XREAD COUNT 2 STREAMS st 0]
+    diff g, %w[XREAD STREAMS st 10-1], note: '读取指定 ID 之后的记录'
+    diff g, %w[XREAD STREAMS st 99999], note: '没有更新时返回 nil'
+    diff g, %w[XREAD STREAMS st nosuchkey 0 0]
+
+    diff g, %w[XDEL st 2-1]
+    diff g, %w[XLEN st]
+    diff g, %w[XDEL st 2-1], note: '重复删除返回 0'
+    diff g, %w[XRANGE st - +]
+
+    reset
+    1.upto(10) { |i| seed ['XADD', 'tr', "#{i}-1", 'v', i.to_s] }
+    diff g, %w[XTRIM tr MAXLEN 5]
+    diff g, %w[XRANGE tr - +]
+    diff g, %w[XTRIM tr MINID 8]
+    diff g, %w[XRANGE tr - +]
+    diff g, %w[XADD tr MAXLEN 2 20-1 v x]
+    diff g, %w[XLEN tr]
+
+    # XSETID 与 XADD 自动 ID 的交互：删掉末条后 ID 不能回退
+    reset
+    seed %w[XADD si 100-1 a b]
+    seed %w[XADD si 200-1 c d]
+    diff g, %w[XDEL si 200-1]
+    diff g, %w[XADD si 150-1 e f], note: '删掉末条后仍不能用更小的 ID'
+    diff g, %w[XSETID si 500-5]
+    diff g, %w[XADD si 300-1 g h], note: 'XSETID 之后更小的 ID 也要被拒'
+    diff g, %w[XSETID si 1-1], note: 'XSETID 不能小于现存最大条目'
+    diff g, %w[XSETID nosuchkey 1-1]
+
+    seed %w[SET notstream v]
+    diff g, %w[XADD notstream 1-1 a b], note: '类型错误'
+    diff g, %w[XLEN notstream]
+    diff g, %w[XRANGE notstream - +]
+  end
+
+  def check_stream_groups
+    g = '消费组'
+    reset
+    1.upto(5) { |i| seed ['XADD', 'mq', "#{i}-1", 'job', i.to_s] }
+
+    diff g, %w[XGROUP CREATE mq grp 0]
+    diff g, %w[XGROUP CREATE mq grp 0], note: '重复创建应报 BUSYGROUP'
+    diff g, %w[XGROUP CREATE nosuchkey grp 0], note: '流不存在且无 MKSTREAM'
+    diff g, %w[XGROUP CREATE newstream grp 0 MKSTREAM]
+    diff g, %w[EXISTS newstream]
+    diff g, %w[XINFO GROUPS mq]
+
+    # `>` 取新消息并挂进 PEL
+    diff g, %w[XREADGROUP GROUP grp alice COUNT 2 STREAMS mq >]
+    diff g, %w[XPENDING mq grp], note: '汇总形式'
+    diff g, %w[XREADGROUP GROUP grp bob COUNT 2 STREAMS mq >]
+    diff g, %w[XPENDING mq grp]
+    diff_masked(g, %w[XPENDING mq grp - + 10], note: '明细形式', &CompatSuite.mask_pending_idle)
+    diff_masked(g, %w[XPENDING mq grp - + 10 alice], note: '按消费者过滤', &CompatSuite.mask_pending_idle)
+    diff_masked(g, %w[XINFO CONSUMERS mq grp], &CompatSuite.mask_kv_fields('idle', 'inactive'))
+
+    # 给具体 ID 是重读自己的待确认历史，不动组游标
+    diff g, %w[XREADGROUP GROUP grp alice STREAMS mq 0], note: '重读待确认历史'
+    diff g, %w[XREADGROUP GROUP grp alice STREAMS mq 99], note: '历史读完后返回空数组而非 nil'
+
+    diff g, %w[XACK mq grp 1-1]
+    diff g, %w[XACK mq grp 1-1], note: '重复 ACK 返回 0'
+    diff g, %w[XACK mq grp 99-1], note: '不存在的 ID'
+    diff g, %w[XPENDING mq grp]
+    diff g, %w[XREADGROUP GROUP grp alice STREAMS mq 0], note: 'ACK 之后不该再出现'
+
+    # NOACK 不进 PEL
+    diff g, %w[XREADGROUP GROUP grp carol NOACK COUNT 1 STREAMS mq >]
+    diff g, %w[XPENDING mq grp - + 10 carol], note: 'NOACK 读的不进 PEL'
+
+    diff g, %w[XGROUP CREATECONSUMER mq grp dave]
+    diff g, %w[XGROUP CREATECONSUMER mq grp dave], note: '已存在返回 0'
+    diff_masked(g, %w[XINFO CONSUMERS mq grp], &CompatSuite.mask_kv_fields('idle', 'inactive'))
+    diff g, %w[XGROUP DELCONSUMER mq grp bob], note: '返回被删消费者名下的待确认条数'
+    diff g, %w[XPENDING mq grp]
+
+    # XCLAIM：min-idle-time 为 0 时立刻可认领
+    reset
+    1.upto(3) { |i| seed ['XADD', 'cq', "#{i}-1", 'v', i.to_s] }
+    seed %w[XGROUP CREATE cq grp 0]
+    seed %w[XREADGROUP GROUP grp worker1 COUNT 3 STREAMS cq >]
+    diff g, %w[XCLAIM cq grp worker2 0 1-1]
+    diff_masked(g, %w[XPENDING cq grp - + 10], &CompatSuite.mask_pending_idle)
+    diff g, %w[XCLAIM cq grp worker2 0 2-1 JUSTID], note: 'JUSTID 只返回 ID 且不增加投递次数'
+    diff_masked(g, %w[XPENDING cq grp - + 10 worker2], &CompatSuite.mask_pending_idle)
+    diff g, %w[XCLAIM cq grp worker2 999999 3-1], note: 'idle 不足应认领不到'
+    diff g, %w[XCLAIM cq grp worker2 0 99-1], note: '不在 PEL 且不存在的 ID'
+    diff g, %w[XCLAIM cq grp worker3 0 1-1 RETRYCOUNT 42]
+    diff_masked(g, %w[XPENDING cq grp - + 10 worker3], &CompatSuite.mask_pending_idle)
+
+    diff g, %w[XAUTOCLAIM cq grp worker9 0 0]
+    diff_masked(g, %w[XPENDING cq grp - + 10 worker9], &CompatSuite.mask_pending_idle)
+    diff g, %w[XAUTOCLAIM cq grp worker9 0 0 COUNT 1]
+    diff g, %w[XAUTOCLAIM cq grp worker9 0 0 JUSTID]
+
+    # 被删掉的记录不该永远卡在 PEL 里
+    reset
+    seed %w[XADD dq 1-1 a b]
+    seed %w[XADD dq 2-1 c d]
+    seed %w[XGROUP CREATE dq grp 0]
+    seed %w[XREADGROUP GROUP grp w COUNT 2 STREAMS dq >]
+    seed %w[XDEL dq 1-1]
+    diff g, %w[XAUTOCLAIM dq grp w2 0 0], note: '第三个返回值是已删除的 ID'
+    diff g, %w[XPENDING dq grp]
+
+    diff g, %w[XGROUP DESTROY dq grp]
+    diff g, %w[XGROUP DESTROY dq grp], note: '重复销毁返回 0'
+    diff g, %w[XREADGROUP GROUP grp w STREAMS dq >], note: '组已销毁应报 NOGROUP'
+    diff g, %w[XPENDING dq grp]
+    diff g, %w[XACK dq grp 1-1], note: '组不存在时 XACK 返回 0'
+
+    # XGROUP SETID 重置游标后可以重新消费
+    reset
+    1.upto(3) { |i| seed ['XADD', 'rq', "#{i}-1", 'v', i.to_s] }
+    seed %w[XGROUP CREATE rq grp $]
+    diff g, %w[XREADGROUP GROUP grp w STREAMS rq >], note: '$ 建组只收新消息'
+    diff g, %w[XGROUP SETID rq grp 0]
+    diff g, %w[XREADGROUP GROUP grp w COUNT 10 STREAMS rq >]
+    diff g, %w[XINFO GROUPS rq]
+  end
+
+  def check_object
+    g = 'OBJECT'
+    reset
+    seed %w[SET s_int 12345]
+    seed %w[SET s_neg -9999]
+    seed ['SET', 's_zeropad', '007']
+    seed %w[SET s_short hello]
+    seed ['SET', 's_44', 'x' * 44]
+    seed ['SET', 's_45', 'x' * 45]
+    diff g, %w[OBJECT ENCODING s_int]
+    diff g, %w[OBJECT ENCODING s_neg]
+    diff g, %w[OBJECT ENCODING s_zeropad], note: '前导零不按整数编码'
+    diff g, %w[OBJECT ENCODING s_short]
+    diff g, %w[OBJECT ENCODING s_44], note: 'embstr 与 raw 的分界在 44 字节'
+    diff g, %w[OBJECT ENCODING s_45]
+
+    seed %w[RPUSH l_small a b c]
+    seed ['RPUSH', 'l_long', 'y' * 100]
+    diff g, %w[OBJECT ENCODING l_small]
+    diff g, %w[OBJECT ENCODING l_long], note: '单元素超 64 字节即转 quicklist'
+
+    seed %w[SADD set_int 1 2 3]
+    seed %w[SADD set_str a b c]
+    seed ['SADD', 'set_long', 'z' * 100]
+    diff g, %w[OBJECT ENCODING set_int]
+    diff g, %w[OBJECT ENCODING set_str]
+    diff g, %w[OBJECT ENCODING set_long]
+    200.times { |i| seed ['SADD', 'set_big', "m#{i}"] }
+    diff g, %w[OBJECT ENCODING set_big], note: '超 128 成员转 hashtable'
+
+    seed %w[HSET h_small f v]
+    seed ['HSET', 'h_long', 'f', 'w' * 100]
+    diff g, %w[OBJECT ENCODING h_small]
+    diff g, %w[OBJECT ENCODING h_long], note: '值超 64 字节即转 hashtable'
+
+    seed %w[ZADD z_small 1 a]
+    diff g, %w[OBJECT ENCODING z_small]
+    200.times { |i| seed ['ZADD', 'z_big', i.to_s, "m#{i}"] }
+    diff g, %w[OBJECT ENCODING z_big], note: '超 128 成员转 skiplist'
+
+    seed %w[XADD st_obj 1-1 f v]
+    diff g, %w[OBJECT ENCODING st_obj]
+
+    diff g, %w[OBJECT ENCODING nosuchkey]
+    diff g, %w[OBJECT REFCOUNT s_short]
+    diff g, %w[OBJECT REFCOUNT nosuchkey]
+    diff g, %w[OBJECT FREQ s_short], note: '非 LFU 策略下应报错'
+    diff g, %w[OBJECT NOSUCHSUB s_short]
+    diff g, %w[OBJECT ENCODING]
+    # IDLETIME 是时间量，只断言类型与非负
+    qv = invoke(@q, %w[OBJECT IDLETIME s_short])
+    rv = invoke(@r, %w[OBJECT IDLETIME s_short])
+    record(g, 'OBJECT IDLETIME 返回非负整数',
+           qv.is_a?(Integer) && qv >= 0 && rv.is_a?(Integer) && rv >= 0,
+           "非负整数（Redis=#{rv}）", qv.inspect, '具体数值取决于经过的时间')
+  end
+
+  def check_dump_restore
+    g = 'DUMP/RESTORE'
+    reset
+    # DUMP 的载荷格式是各自私有的，不能跨实现比对；这里验证的是
+    # 「同一实现内 DUMP 再 RESTORE 必须完全还原」，两边各自跑同一套流程。
+    seed %w[SET d_str hello]
+    seed %w[RPUSH d_list a b c]
+    seed %w[SADD d_set x y z]
+    seed %w[HSET d_hash f1 v1 f2 v2]
+    seed %w[ZADD d_zset 1 a 2 b]
+    seed %w[XADD d_stream 1-1 alpha 1 bravo 2]
+    seed %w[XADD d_stream 2-1 charlie 3]
+
+    # SMEMBERS 与 HGETALL 的返回顺序在 Redis 里是「未指定」的：小集合走
+    # listpack 恰好保持插入序，我们用 Go map 则是随机序。这不是 DUMP 的问题，
+    # 是两种存储的固有差异（README 有记录），因此这两条按无序集合比较。
+    unordered = %w[d_set d_hash]
+    {
+      'd_str' => %w[GET restored],
+      'd_list' => %w[LRANGE restored 0 -1],
+      'd_set' => %w[SMEMBERS restored],
+      'd_hash' => %w[HGETALL restored],
+      'd_zset' => %w[ZRANGE restored 0 -1 WITHSCORES],
+      'd_stream' => %w[XRANGE restored - +]
+    }.each do |src, verify|
+      [@q, @r].each do |client|
+        payload = client.call(['DUMP', src])
+        client.call(%w[DEL restored])
+        client.call(['RESTORE', 'restored', '0', payload])
+      end
+      if unordered.include?(src)
+        qa = invoke(@q, verify)
+        ra = invoke(@r, verify)
+        record(g, "#{verify.first} restored（无序比较）", qa.sort == ra.sort, ra.sort.inspect, qa.sort.inspect,
+               '返回顺序在 Redis 里本就未指定，按集合比较')
+      else
+        diff g, verify, note: "#{src} 转储后还原"
+      end
+      diff g, %w[TYPE restored]
+      diff g, %w[OBJECT ENCODING restored]
+    end
+
+    # 选项与错误分支
+    seed %w[SET dr_src original]
+    [[@q, nil], [@r, nil]].each do |client, _|
+      payload = client.call(%w[DUMP dr_src])
+      client.call(%w[DEL dr_dst])
+      client.call(['RESTORE', 'dr_dst', '0', payload])
+      # 已存在且未给 REPLACE
+      begin
+        client.call(['RESTORE', 'dr_dst', '0', payload])
+      rescue Redis::CommandError
+        # 预期报错，下面统一比对
+      end
+    end
+    qv, rv = exec_both(%w[GET dr_dst])
+    record(g, 'RESTORE 到已存在的 key 不覆盖', qv == rv && qv == 'original', rv.inspect, qv.inspect)
+
+    [[@q], [@r]].each do |(client)|
+      payload = client.call(%w[DUMP dr_src])
+      client.call(['RESTORE', 'dr_dst', '0', payload, 'REPLACE'])
+      client.call(['RESTORE', 'dr_ttl', '100000', payload, 'REPLACE'])
+    end
+    diff g, %w[GET dr_dst], note: 'REPLACE 允许覆盖'
+    qt = invoke(@q, %w[PTTL dr_ttl])
+    rt = invoke(@r, %w[PTTL dr_ttl])
+    record(g, 'RESTORE 的 TTL 生效', qt.is_a?(Integer) && qt > 90_000 && rt.is_a?(Integer) && rt > 90_000,
+           "> 90000（Redis=#{rt}）", qt.inspect)
+
+    diff g, %w[DUMP nosuchkey]
+    diff g, ['RESTORE', 'bad_dst', '0', 'not-a-valid-payload'], note: '载荷损坏应报校验错误'
+    diff g, ['RESTORE', 'bad_dst', '-1', 'x'], note: 'TTL 为负'
+  end
+
+  # RESP3 必须比对**原始字节**：客户端库会把 map / set / double 都还原成
+  # 普通的 Ruby 对象，类型差异在那一层已经看不见了。而类型正是 RESP3 的全部
+  # 内容——协商成功却发错类型，比不支持 RESP3 更糟，客户端会直接解析失败。
+  def check_resp3
+    g = 'RESP3'
+    setup = [
+      %w[FLUSHDB],
+      %w[HSET rh f1 v1], %w[SADD rs a], %w[ZADD rz 1.5 m],
+      %w[SET rstr hello], %w[RPUSH rl x],
+      ['GEOADD', 'rgeo', '13.361389', '38.115556', 'A'],
+      %w[XADD rx 1-1 f v]
+    ]
+    probes = [
+      %w[HGETALL rh], %w[CONFIG GET maxmemory-policy],
+      %w[SMEMBERS rs], %w[SUNION rs], %w[SINTER rs], %w[SDIFF rs], %w[SPOP rs 1],
+      %w[ZSCORE rz m], %w[ZMSCORE rz m nosuch], %w[ZINCRBY rz 1 m],
+      %w[ZRANGE rz 0 -1 WITHSCORES], %w[ZPOPMIN rz],
+      %w[GET nokey], %w[MGET rstr nokey], %w[LPOP nolist],
+      %w[GEOPOS rgeo A], %w[XINFO STREAM rx],
+      %w[HRANDFIELD rh 1 WITHVALUES],
+      %w[EXISTS rstr], %w[SISMEMBER rs a], %w[TYPE rstr], %w[INCRBYFLOAT rnum 1.5],
+      %w[LRANGE rl 0 -1], %w[TTL rstr]
+    ]
+
+    [2, 3].each do |proto|
+      qraw = raw_session(REDIS_ADDR, REDIS_PORT, proto, setup, probes,
+                         auth: [INSTANCE_ID, PASSWORD])
+      rraw = raw_session('127.0.0.1', REAL_REDIS_PORT, proto, setup, probes)
+      probes.each do |cmd|
+        label = cmd.join(' ')
+        q = qraw[label]
+        r = rraw[label]
+        record(g, "RESP#{proto} #{label}", q == r, r.inspect, q.inspect,
+               '按原始字节比对，类型标记不能有差异')
+      end
+    end
+  end
+
+  # raw_session 用裸 socket 跑一遍 RESP，返回每条探测命令的原始响应字节。
+  def raw_session(host, port, proto, setup, probes, auth: nil)
+    sock = TCPSocket.new(host, port)
+    sock.sync = true
+    send_cmd = lambda do |argv|
+      buf = +"*#{argv.size}\r\n"
+      argv.each { |a| buf << "$#{a.bytesize}\r\n#{a}\r\n" }
+      sock.write(buf)
+      sleep 0.02
+      begin
+        sock.read_nonblock(65_536)
+      rescue IO::WaitReadable
+        IO.select([sock], nil, nil, 1.0)
+        retry
+      rescue EOFError
+        ''
+      end
+    end
+    send_cmd.call(['AUTH', *auth]) if auth
+    send_cmd.call(['HELLO', '3']) if proto == 3
+    setup.each { |c| send_cmd.call(c) }
+    probes.to_h { |c| [c.join(' '), send_cmd.call(c)] }
+  ensure
+    sock&.close
   end
 end
 

@@ -302,12 +302,27 @@ class FeatureSuite
       record(g, 'CONFIG SET 明确报错而非假装成功', true, '报错', e.message)
     end
 
-    # 只支持 RESP2：更高版本必须回 NOPROTO，客户端据此回落
+    # RESP3 已支持：HELLO 3 应协商成功并报告 proto=3。
+    # 线上类型是否正确由差分测试逐字节盯（test/compat_test.rb），这里只验协商。
     begin
-      r.call('HELLO', '3')
-      record(g, 'HELLO 3 返回 NOPROTO', false, 'NOPROTO...', '无报错')
+      hello = r.call('HELLO', '3')
+      flat = hello.is_a?(Hash) ? hello.flatten : hello
+      idx = flat.index('proto')
+      record(g, 'HELLO 3 协商成功且 proto=3', !idx.nil? && flat[idx + 1].to_i == 3,
+             'proto=3', flat.inspect)
     rescue Redis::CommandError => e
-      record(g, 'HELLO 3 返回 NOPROTO', e.message.include?('NOPROTO'), 'NOPROTO...', e.message)
+      record(g, 'HELLO 3 协商成功且 proto=3', false, 'proto=3', e.message)
+    end
+
+    # 其余版本号仍回 NOPROTO，客户端据此回落
+    r2 = client
+    begin
+      r2.call('HELLO', '4')
+      record(g, 'HELLO 4 返回 NOPROTO', false, 'NOPROTO...', '无报错')
+    rescue Redis::CommandError => e
+      record(g, 'HELLO 4 返回 NOPROTO', e.message.include?('NOPROTO'), 'NOPROTO...', e.message)
+    ensure
+      r2.close
     end
   ensure
     r&.close

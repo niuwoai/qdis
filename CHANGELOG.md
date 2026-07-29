@@ -2,6 +2,69 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.0-rc1] - 2026-07-29
+
+补齐 Stream 消费组、OBJECT、DUMP/RESTORE 与 RESP3，这四块做完后 Redis 6 的
+主要能力面就没有空缺了。差分测试扩到 405 条，过程中又抓出三个既有缺陷，
+其中两个是「不报错但结果是错的」。
+
+### Added
+- **Stream 消费组**：`XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER`、
+  `XREADGROUP`、`XACK`、`XPENDING`、`XCLAIM`、`XAUTOCLAIM`、
+  `XINFO STREAM|GROUPS|CONSUMERS`；同时补齐 `XREVRANGE` / `XDEL` / `XTRIM` /
+  `XSETID` 与 `XADD` 的 `NOMKSTREAM` / `MAXLEN` / `MINID`。
+
+  组游标、PEL 与消费者随 key 一起持久化和复制。这一点不做的后果是静默的：
+  消费者重启后 PEL 为空、以为一切都已确认，那批未处理的消息再也没人管。
+
+- **RESP3**：`HELLO 3` 协商，按连接记录协议版本。22 处类型差异全部是拿真实
+  Redis 逐字节对拍出来的——map / set / double / push / verbatim / `_` 空值，
+  以及带 `WITHSCORES` 时**嵌套层数**的变化（类型没变但结构变了，这处最容易漏）。
+
+  实测确认了几个容易想当然的反例：`SISMEMBER` 与 `EXPIRE` 仍是整数不是布尔，
+  `INCRBYFLOAT` 与 `GEODIST` 仍是 bulk string 不是 double，`SRANDMEMBER` 仍是
+  数组不是 set。协商成功却发错类型比不支持 RESP3 更糟——客户端会直接解析失败，
+  而不是干净地回落。
+
+- **OBJECT** `ENCODING|REFCOUNT|IDLETIME|FREQ|HELP` 与 **DUMP / RESTORE**。
+
+- 差分测试扩到 405 条，新增 Stream、消费组、OBJECT、DUMP/RESTORE 与 RESP3
+  五组。RESP3 那组走裸 socket 比对**原始字节**：客户端库会把 map/set/double
+  都还原成普通对象，类型差异在那一层已经看不见了，而类型正是 RESP3 的全部内容。
+
+### Fixed
+- **Stream 的字段顺序不再是随机的**。字段此前存在 `map[string]string` 里，
+  Go 的 map 迭代顺序随机——同一条记录连续 `XRANGE` 六次会出现三种字段顺序。
+  真实 Redis 保持插入顺序，按位置取字段的客户端会直接读错数据。改成扁平的
+  保序切片。
+
+- **`XADD *` 的自动 ID 不再导致主从分叉**。AOF 里原样记着 `XADD key *`，
+  重放时按当时的时间重新生成 ID，主从的条目标识因此不同。现在固化成具体 ID
+  再传播。
+
+- **ID 比较从字符串改成数值**。`"10-0"` 与 `"9-0"` 的字典序和数值序恰好相反，
+  按字符串比是静默错——`XRANGE st 2 10` 会漏掉或多出记录。
+
+- **`ZPOPMIN` / `ZPOPMAX` 的分值不再以科学计数法输出**。上一轮修分值格式时
+  漏掉了这条独立的输出路径。
+
+- **`XREVRANGE key + -` 不再返回空数组**：内部把上界 `+`（全 1）加一时回绕成
+  了 `0-0`，导致整个遍历一次都不执行。
+
+### Changed
+- Stream 条目的内存开销常量从 384B 重新标定到 80B（字段容器从 map 换成切片，
+  原来那个数里绝大部分是 map 的桶开销），并把消费组的 PEL 与消费者计入配额
+  ——一个长期不 ACK 的消费者会让 PEL 一直涨，不计量就是配额被悄悄突破。
+- `XADD` 的内存增量改为增量计算。此前每次写都要前后各算一遍整条流的总大小，
+  建一条 N 条记录的流是 O(N²)。
+
+### Known gaps
+- `XREAD` / `XREADGROUP` 的 `BLOCK` 接受参数但不阻塞。
+- `DUMP` 载荷与真实 Redis 不互通（尾部结构一致，值的序列化是私有的）。
+- `SMEMBERS` / `HGETALL` 的返回顺序与 Redis 不同（Redis 文档定义为「未指定」）。
+- `OBJECT ENCODING` 返回的是 Redis 的编码名，但我们的内部结构不同；
+  `XINFO STREAM` 的 radix-tree-* 两个字段同理，都是为兼容输出形状而折算的。
+
 ## [1.13.0-rc1] - 2026-07-29
 
 补齐 Lua 脚本、GEO 与 SORT 三块能力，并引入与真实 Redis 的差分测试。
