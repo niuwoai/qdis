@@ -111,6 +111,11 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZREM, ZCARD, ZSCORE, ZCOUNT, ZRANK, ZREVRANK, ZINCRBY
   - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
   - 区间端点支持 `-inf`、`+inf` 与 `(` 开区间
+- **位图**：SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP
+  - 位图即普通 string，两套命令互通；`BITCOUNT` / `BITPOS` 支持 `BYTE|BIT` 单位与负数下标
+  - `BITOP` 支持 `AND|OR|XOR|NOT`，短操作数尾部补零，结果为空时删除目标 key
+- **HyperLogLog**：PFADD, PFCOUNT, PFMERGE
+  - 2^14 寄存器，实测 5 万基数误差约 2%；存储格式为 qlite 私有，见「尚未支持」
 - **Stream**：XADD, XRANGE, XLEN, XREAD
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **服务器**：INFO, DBSIZE
@@ -124,9 +129,13 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - RESP3（`HELLO 3` 按 Redis 约定返回 `NOPROTO`，客户端回落到 RESP2）
 - `CONFIG SET`（配额与策略按租户下发，请用控制 API）
 - Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
-- 位图、HyperLogLog、GEO
-- 主从复制、Sentinel、Cluster
+- GEO 系列命令
+- Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
 - 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
+- **HyperLogLog 与真实 Redis 的二进制格式不互通**：Redis 用 6 位打包加稀疏
+  编码，本实现用每寄存器一字节的私有稠密表（每个 HLL key 固定 16KB）。
+  qlite↔qlite 的复制与持久化不受影响，但 HLL 无法在两种实现之间直接搬迁，
+  跨实例迁移需按业务重建。
 
 ## 内存计量与容量规划
 
