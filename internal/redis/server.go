@@ -466,6 +466,14 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
+	// 脚本自行管理锁：一次 EVAL 内的多条命令必须整体原子，因此要像 EXEC
+	// 一样持屏障写锁，而不是普通命令的读锁。走到下面的通用路径再取读锁，
+	// 之后在脚本里升级成写锁就是自死锁（RWMutex 不可重入）。
+	if isScriptCommand(command) {
+		s.handleScriptCommand(conn, cctx, tenant, dbIndex, command, args)
+		return
+	}
+
 	// 事务屏障读锁：与 EXEC 的写锁互斥，保证事务内的命令之间不会插入其他连接
 	// 的命令。无竞争时开销实测低于测量噪声（< 5%）。
 	txShard := tenant.txMu.RLock(cctx.id)
@@ -480,7 +488,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 写命令需检查 TPS
-	isWrite := hasSpec && spec.write
+	isWrite := hasSpec && spec.isWriteWith(args)
 	if isWrite && ReplicaMode.Load() {
 		// 从节点只读；复制流的应用走 routeCommand，不经过这里
 		conn.WriteError("READONLY You can't write against a read only replica.")
@@ -529,6 +537,57 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	s.routeCommand(tracked, tenant, db, command, args)
 	if !tracked.hadError && hasSpec {
 		s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
+	}
+}
+
+// handleScriptCommand 是 EVAL/EVALSHA/SCRIPT 的入口。
+//
+// 它替脚本把锁一次性拿齐——屏障写锁保证脚本整体原子，AOF 顺序锁保证脚本
+// 产生的那串写在 AOF 里连续出现。脚本内部的 redis.call 因此不能再加任何
+// 一把，这也是 execScriptCommand 直接调 routeCommand 的原因。
+func (s *Server) handleScriptCommand(conn redcon.Conn, cctx *connCtx, tenant *TenantStore, dbIndex int, command string, args []string) {
+	if err := tenant.CheckQPS(); err != nil {
+		conn.WriteError("ERR rate limit exceeded")
+		return
+	}
+
+	// SCRIPT 子命令只动脚本缓存，不碰数据，不需要屏障
+	if command == "SCRIPT" {
+		s.cmdScript(conn, tenant, args)
+		return
+	}
+
+	readOnly := command == "EVAL_RO" || command == "EVALSHA_RO"
+	if !readOnly {
+		if ReplicaMode.Load() {
+			conn.WriteError("READONLY You can't write against a read only replica.")
+			return
+		}
+		if err := tenant.CheckTPS(); err != nil {
+			conn.WriteError("ERR tps limit exceeded")
+			return
+		}
+	}
+
+	tenant.txMu.Lock()
+	defer tenant.txMu.Unlock()
+	if s.aof != nil && !readOnly {
+		s.aof.RLock()
+		defer s.aof.RUnlock()
+		tenant.aofMu.Lock()
+		defer tenant.aofMu.Unlock()
+	}
+
+	db := tenant.GetDB(dbIndex)
+	switch command {
+	case "EVAL":
+		s.cmdEval(conn, tenant, db, dbIndex, args, false)
+	case "EVAL_RO":
+		s.cmdEval(conn, tenant, db, dbIndex, args, true)
+	case "EVALSHA":
+		s.cmdEvalSha(conn, tenant, db, dbIndex, args, false)
+	case "EVALSHA_RO":
+		s.cmdEvalSha(conn, tenant, db, dbIndex, args, true)
 	}
 }
 
@@ -856,6 +915,49 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdInfo(conn, tenant, args)
 	case "DBSIZE":
 		s.cmdDBSize(conn, db, args)
+	case "TIME":
+		s.cmdTime(conn, args)
+
+	// 排序
+	case "SORT":
+		s.cmdSort(conn, tenant, db, args)
+	case "SORT_RO":
+		s.cmdSortRO(conn, tenant, db, args)
+
+	// 脚本。正常路径由 dispatch 的脚本分支直接调用，走到这里只有一种情况：
+	// EVAL 被排进了 MULTI 队列，此刻 EXEC 已经持有屏障写锁与 AOF 锁。
+	case "EVAL":
+		s.cmdEval(conn, tenant, db, db.index, args, false)
+	case "EVAL_RO":
+		s.cmdEval(conn, tenant, db, db.index, args, true)
+	case "EVALSHA":
+		s.cmdEvalSha(conn, tenant, db, db.index, args, false)
+	case "EVALSHA_RO":
+		s.cmdEvalSha(conn, tenant, db, db.index, args, true)
+	case "SCRIPT":
+		s.cmdScript(conn, tenant, args)
+
+	// 地理位置
+	case "GEOADD":
+		s.cmdGeoAdd(conn, tenant, db, args)
+	case "GEOPOS":
+		s.cmdGeoPos(conn, db, args)
+	case "GEOHASH":
+		s.cmdGeoHash(conn, db, args)
+	case "GEODIST":
+		s.cmdGeoDist(conn, db, args)
+	case "GEOSEARCH":
+		s.cmdGeoSearch(conn, tenant, db, args)
+	case "GEOSEARCHSTORE":
+		s.cmdGeoSearchStore(conn, tenant, db, args)
+	case "GEORADIUS":
+		s.cmdGeoRadius(conn, tenant, db, args, false, false, "GEORADIUS")
+	case "GEORADIUS_RO":
+		s.cmdGeoRadius(conn, tenant, db, args, false, true, "GEORADIUS_RO")
+	case "GEORADIUSBYMEMBER":
+		s.cmdGeoRadius(conn, tenant, db, args, true, false, "GEORADIUSBYMEMBER")
+	case "GEORADIUSBYMEMBER_RO":
+		s.cmdGeoRadius(conn, tenant, db, args, true, true, "GEORADIUSBYMEMBER_RO")
 
 	default:
 		conn.WriteError(fmt.Sprintf("ERR unknown command '%s'", command))

@@ -284,7 +284,7 @@ func (s *Server) cmdExec(conn redcon.Conn, tenant *TenantStore, tx *txState) {
 
 // execQueued 执行事务中的一条命令并处理其副作用。
 func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, qc queuedCommand) {
-	if isWriteCommand(qc.name) {
+	if isWriteCommand(qc.name, qc.args) {
 		if err := tenant.CheckTPS(); err != nil {
 			conn.WriteError("ERR tps limit exceeded")
 			return
@@ -297,7 +297,7 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 		return
 	}
 
-	if s.aof != nil && isPersistentWriteCommand(qc.name) {
+	if s.aof != nil && isPersistentWriteCommand(qc.name, qc.args) {
 		s.appendEvictions(tenant)
 		aofCmd, aofArgs := normalizeForAOF(qc.name, qc.args)
 		if tracked.effCmd != "" {
@@ -318,7 +318,7 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 // 过度失效只会让客户端多重试一次，方向是安全的。
 func (s *Server) invalidateWatchers(tenant *TenantStore, dbIndex int, command string, args []string) {
 	spec, ok := lookupCommand(command)
-	if !ok || !spec.write {
+	if !ok || !spec.isWriteWith(args) {
 		return
 	}
 	tenant.watch.touch(dbIndex, spec.affectedKeys(args))

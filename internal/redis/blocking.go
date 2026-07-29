@@ -229,12 +229,13 @@ func (s *Server) waitForList(
 	timeout time.Duration,
 	attempt func(waiter *listWaiter) (*blockingPopResult, bool, string),
 ) (*blockingPopResult, string) {
-	// MULTI 内不阻塞：Redis 语义是立刻按非阻塞版本返回，
-	// 否则整个事务会连同租户屏障一起卡住。
+	// 事务内与脚本内都不阻塞：Redis 语义是立刻按非阻塞版本返回，
+	// 否则整个租户会连同屏障一起卡住。
 	//
-	// 这里直接调 attempt 而不走 attemptWithLocks：EXEC 已经持有事务屏障的
-	// 写锁与 AOF 顺序锁，再取一次读锁会自锁（Go 的 RWMutex 不可重入）。
-	if tx := getConnCtx(conn).tx; tx != nil && tx.inMulti {
+	// 这里直接调 attempt 而不走 attemptWithLocks：调用方（EXEC 或脚本入口）
+	// 已经持有事务屏障的写锁与 AOF 顺序锁，再取一次读锁会自锁
+	//（Go 的 RWMutex 不可重入）。
+	if shouldNotBlock(conn) {
 		result, ok, errMsg := attempt(nil)
 		if errMsg != "" {
 			return nil, errMsg

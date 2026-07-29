@@ -502,9 +502,8 @@ func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Unlock()
 
 	// 把随机结果固化成确定性的 SREM，供 AOF 与从节点原样应用
-	if tc, isTracking := conn.(*trackingConn); isTracking && len(picked) > 0 {
-		tc.effCmd = "SREM"
-		tc.effArgs = append([]string{key}, picked...)
+	if len(picked) > 0 {
+		recordEffect(conn, "SREM", append([]string{key}, picked...))
 	}
 
 	if hasCount {
@@ -801,7 +800,7 @@ func (s *Server) cmdZMScore(conn redcon.Conn, db *RedisDB, args []string) {
 	for _, m := range args[1:] {
 		if zset != nil {
 			if score, ok := zset.Score(m); ok {
-				conn.WriteBulkString(strconv.FormatFloat(score, 'g', -1, 64))
+				conn.WriteBulkString(formatScore(score))
 				continue
 			}
 		}
@@ -860,7 +859,7 @@ func (s *Server) cmdZRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 		for _, m := range picked {
 			score, _ := zset.Score(m)
 			conn.WriteBulkString(m)
-			conn.WriteBulkString(strconv.FormatFloat(score, 'g', -1, 64))
+			conn.WriteBulkString(formatScore(score))
 		}
 		return
 	}
@@ -892,7 +891,7 @@ func (s *Server) cmdZScan(conn redcon.Conn, db *RedisDB, args []string) {
 		if zset, ok := db.zsetVal(args[0]); ok {
 			zset.Each(func(m string, score float64) bool {
 				if matchGlobPattern(pattern, m) {
-					pairs = append(pairs, m, strconv.FormatFloat(score, 'g', -1, 64))
+					pairs = append(pairs, m, formatScore(score))
 				}
 				return true
 			})

@@ -51,6 +51,44 @@ type trackingConn struct {
 	effArgs []string
 }
 
+// effectRecorder 由能记录「等效确定性写命令」的连接实现。
+//
+// 抽成接口而不是直接断言 *trackingConn：脚本执行时命令写到的是 captureConn，
+// 断言会静默失败——SPOP 照常返回结果，效果却没进 AOF，主从由此分叉，
+// 而且分叉的是随机弹出的成员，抽查很难发现。
+type effectRecorder interface {
+	setEffect(cmd string, args []string)
+}
+
+func (c *trackingConn) setEffect(cmd string, args []string) {
+	c.effCmd, c.effArgs = cmd, args
+}
+
+// recordEffect 把等效写命令记到连接上（若该连接支持记录）。
+func recordEffect(conn redcon.Conn, cmd string, args []string) {
+	if er, ok := conn.(effectRecorder); ok {
+		er.setEffect(cmd, args)
+	}
+}
+
+// nonBlockingConn 由「绝不能阻塞」的执行上下文实现。
+//
+// 事务靠连接上的 inMulti 标记判断，脚本没有连接上下文，必须自己表态：
+// 脚本执行期间持着事务屏障写锁与 AOF 顺序锁，一个 BLPOP 阻塞下去
+// 就是把整个租户挂死，直到超时甚至永远。
+type nonBlockingConn interface {
+	mustNotBlock() bool
+}
+
+// shouldNotBlock 判断当前执行上下文是否禁止阻塞（事务内或脚本内）。
+func shouldNotBlock(conn redcon.Conn) bool {
+	if nb, ok := conn.(nonBlockingConn); ok && nb.mustNotBlock() {
+		return true
+	}
+	tx := getConnCtx(conn).tx
+	return tx != nil && tx.inMulti
+}
+
 func (c *trackingConn) WriteError(msg string) {
 	c.hadError = true
 	c.Conn.WriteError(msg)

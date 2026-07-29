@@ -1,5 +1,7 @@
 package redis
 
+import "strconv"
+
 // commandSpec 描述一条命令的元信息。
 //
 // 集中成表主要是事务的需要：MULTI 期间要在**入队时**就判断命令是否存在、
@@ -10,10 +12,26 @@ type commandSpec struct {
 	// minArgs / maxArgs 是命令名之后的参数个数范围，maxArgs 为 -1 表示不限
 	minArgs int
 	maxArgs int
-	// write 表示该命令会修改数据，用于 TPS 计数与 AOF 记录
+	// write 表示该命令**可能**修改数据，用于 TPS 计数与 AOF 记录。
+	// 它是最宽的静态声明，供 COMMAND INFO 这类拿不到参数的场合使用。
 	write bool
+	// writeOnlyIf 非 nil 时按实际参数收窄 write 的判定。
+	// SORT 是唯一需要它的：不带 STORE 时是纯读，静态标成写会让从节点
+	// 直接回 READONLY 拒绝一条本来合法的读命令。
+	writeOnlyIf func(args []string) bool
 	// keys 返回受影响的 key，供 WATCH 失效使用；nil 表示不针对具体 key
 	keys func(args []string) []string
+}
+
+// isWriteWith 按实际参数判定这次调用是否为写命令。
+func (spec commandSpec) isWriteWith(args []string) bool {
+	if !spec.write {
+		return false
+	}
+	if spec.writeOnlyIf != nil {
+		return spec.writeOnlyIf(args)
+	}
+	return true
 }
 
 // 常见的 key 位置约定。
@@ -42,6 +60,18 @@ func allButLastKey(args []string) []string {
 		return nil
 	}
 	return args[:len(args)-1]
+}
+
+// evalKeys 用于 EVAL 系列：第二个参数是 key 个数，其后正好是那么多个 key。
+func evalKeys(args []string) []string {
+	if len(args) < 2 {
+		return nil
+	}
+	n, err := strconv.Atoi(args[1])
+	if err != nil || n <= 0 || n > len(args)-2 {
+		return nil
+	}
+	return args[2 : 2+n]
 }
 
 // bitopKeys 用于 BITOP：首参是操作符，其余全是 key（含目标）。
@@ -235,9 +265,35 @@ var commandTable = map[string]commandSpec{
 	"COMMAND": {minArgs: 0, maxArgs: -1},
 	"ROLE":    {minArgs: 0, maxArgs: 0},
 
+	// 排序。SORT 只在带 STORE 时才写，静态标 write 会让从节点拒掉纯读的 SORT
+	"SORT":    {minArgs: 1, maxArgs: -1, write: true, writeOnlyIf: sortIsWrite, keys: sortKeys},
+	"SORT_RO": {minArgs: 1, maxArgs: -1, keys: firstArgKey},
+
+	// 地理位置。底层就是 zset，因此 ZREM/ZCARD 等对 GEO key 照常可用
+	"GEOADD":            {minArgs: 4, maxArgs: -1, write: true, keys: firstArgKey},
+	"GEOPOS":            {minArgs: 1, maxArgs: -1, keys: firstArgKey},
+	"GEOHASH":           {minArgs: 1, maxArgs: -1, keys: firstArgKey},
+	"GEODIST":           {minArgs: 3, maxArgs: 4, keys: firstArgKey},
+	"GEOSEARCH":         {minArgs: 4, maxArgs: -1, keys: firstArgKey},
+	"GEOSEARCHSTORE":    {minArgs: 5, maxArgs: -1, write: true, keys: firstTwoKeys},
+	"GEORADIUS":         {minArgs: 5, maxArgs: -1, write: true, writeOnlyIf: geoRadiusIsWrite, keys: geoRadiusKeys},
+	"GEORADIUSBYMEMBER": {minArgs: 4, maxArgs: -1, write: true, writeOnlyIf: geoRadiusIsWrite, keys: geoRadiusKeys},
+	"GEORADIUS_RO":      {minArgs: 5, maxArgs: -1, keys: firstArgKey},
+
+	"GEORADIUSBYMEMBER_RO": {minArgs: 4, maxArgs: -1, keys: firstArgKey},
+
+	// 脚本。EVAL/EVALSHA 一律标为写：脚本里写什么要跑完才知道，
+	// 保守地当成写命令，从节点上直接拒掉；只读脚本走 _RO 变体。
+	"EVAL":       {minArgs: 2, maxArgs: -1, write: true, keys: evalKeys},
+	"EVALSHA":    {minArgs: 2, maxArgs: -1, write: true, keys: evalKeys},
+	"EVAL_RO":    {minArgs: 2, maxArgs: -1, keys: evalKeys},
+	"EVALSHA_RO": {minArgs: 2, maxArgs: -1, keys: evalKeys},
+	"SCRIPT":     {minArgs: 1, maxArgs: -1},
+
 	// 服务器
 	"INFO":   {minArgs: 0, maxArgs: 1},
 	"DBSIZE": {minArgs: 0, maxArgs: 0},
+	"TIME":   {minArgs: 0, maxArgs: 0},
 }
 
 // commandNames 把命令名映射到表内共享的规范大写常量，供零分配解析使用。
@@ -278,18 +334,21 @@ func lookupCommand(name string) (commandSpec, bool) {
 }
 
 // isWriteCommand 报告命令是否会修改数据（计入 TPS）。
-func isWriteCommand(cmd string) bool {
+func isWriteCommand(cmd string, args []string) bool {
 	spec, ok := commandTable[cmd]
-	return ok && spec.write
+	return ok && spec.isWriteWith(args)
 }
 
 // isPersistentWriteCommand 报告命令是否走通用的 AOF 追加路径。
 //
-// 两类命令被排除：PUBLISH 会改变订阅者可见的状态但没有落盘的必要；
-// 阻塞命令必须改写成非阻塞形式再记录（原样记下 BLPOP 会让重放卡死），
-// 因此由它们自己负责追加。
-func isPersistentWriteCommand(cmd string) bool {
-	return isWriteCommand(cmd) && cmd != "PUBLISH" && !isBlockingCommand(cmd)
+// 三类命令被排除：PUBLISH 会改变订阅者可见的状态但没有落盘的必要；
+// 阻塞命令必须改写成非阻塞形式再记录（原样记下 BLPOP 会让重放卡死）；
+// EVAL 传播的是脚本产生的每一条写，脚本本身不落盘（否则从节点会把
+// 脚本再跑一遍，脚本里的 TIME、随机数就会让主从分叉）。
+// 这三类都由各自的实现负责追加。
+func isPersistentWriteCommand(cmd string, args []string) bool {
+	return isWriteCommand(cmd, args) && cmd != "PUBLISH" &&
+		!isBlockingCommand(cmd) && !isScriptCommand(cmd)
 }
 
 // checkArity 校验参数个数，返回 false 表示个数不合法。

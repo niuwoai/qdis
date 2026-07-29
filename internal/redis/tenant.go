@@ -48,6 +48,10 @@ type TenantStore struct {
 	// blocking 维护 BLPOP 等阻塞命令的等待队列
 	blocking blockingRegistry
 
+	// scripts 是 EVAL/EVALSHA 的脚本缓存。按租户隔离：一个租户的
+	// SCRIPT FLUSH 不该清掉别人的缓存，EVALSHA 也不该命中别人加载的脚本。
+	scripts *scriptCache
+
 	// expiredKeys 是累计因 TTL 到期被回收的 key 数。与 evictedKeys 分开统计：
 	// 过期是业务预期内的，淘汰是配额不足的信号，混在一起会掩盖真正的问题。
 	expiredKeys atomic.Int64
@@ -71,6 +75,7 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 		InstanceID: instanceID,
 		Password:   password,
 		CreatedAt:  time.Now(),
+		scripts:    newScriptCache(),
 	}
 	ts.memoryLimit.Store(memoryLimit)
 	ts.qpsLimit.Store(int64(qpsLimit))

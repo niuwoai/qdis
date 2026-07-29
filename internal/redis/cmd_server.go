@@ -158,3 +158,18 @@ func (s *Server) cmdDBSize(conn redcon.Conn, db *RedisDB, args []string) {
 
 	conn.WriteInt(db.GetKeyCount())
 }
+
+// cmdTime 处理 TIME：返回 [unix 秒, 微秒] 两个字符串。
+//
+// 它是脚本里非确定性的典型来源——正因为复制传播的是副作用而不是脚本本身，
+// 脚本里用 TIME 决定写什么才不会导致主从分叉。
+func (s *Server) cmdTime(conn redcon.Conn, args []string) {
+	if len(args) != 0 {
+		conn.WriteError("ERR wrong number of arguments for 'TIME' command")
+		return
+	}
+	now := time.Now()
+	conn.WriteArray(2)
+	conn.WriteBulkString(strconv.FormatInt(now.Unix(), 10))
+	conn.WriteBulkString(strconv.FormatInt(int64(now.Nanosecond()/1000), 10))
+}
