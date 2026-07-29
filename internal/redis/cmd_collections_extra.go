@@ -22,7 +22,7 @@ import (
 // cmdHMGet 处理 HMGET：逐字段取值，缺失为 nil
 func (s *Server) cmdHMGet(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HMGET' command")
+		conn.WriteError(errWrongArgs("HMGET"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -85,7 +85,7 @@ func (s *Server) hashRead(conn redcon.Conn, db *RedisDB, key string, reply func(
 // cmdHLen 处理 HLEN
 func (s *Server) cmdHLen(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HLEN' command")
+		conn.WriteError(errWrongArgs("HLEN"))
 		return
 	}
 	s.hashRead(conn, db, args[0], func(h map[string]string) { conn.WriteInt(len(h)) })
@@ -94,7 +94,7 @@ func (s *Server) cmdHLen(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHKeys 处理 HKEYS
 func (s *Server) cmdHKeys(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HKEYS' command")
+		conn.WriteError(errWrongArgs("HKEYS"))
 		return
 	}
 	s.hashRead(conn, db, args[0], func(h map[string]string) {
@@ -108,7 +108,7 @@ func (s *Server) cmdHKeys(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHVals 处理 HVALS
 func (s *Server) cmdHVals(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HVALS' command")
+		conn.WriteError(errWrongArgs("HVALS"))
 		return
 	}
 	s.hashRead(conn, db, args[0], func(h map[string]string) {
@@ -122,7 +122,7 @@ func (s *Server) cmdHVals(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHExists 处理 HEXISTS
 func (s *Server) cmdHExists(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HEXISTS' command")
+		conn.WriteError(errWrongArgs("HEXISTS"))
 		return
 	}
 	s.hashRead(conn, db, args[0], func(h map[string]string) {
@@ -137,7 +137,7 @@ func (s *Server) cmdHExists(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHSetNX 处理 HSETNX：字段已存在则不写
 func (s *Server) cmdHSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'HSETNX' command")
+		conn.WriteError(errWrongArgs("HSETNX"))
 		return
 	}
 	key, field, value := args[0], args[1], args[2]
@@ -172,7 +172,7 @@ func (s *Server) cmdHSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdHIncrByFloat 处理 HINCRBYFLOAT
 func (s *Server) cmdHIncrByFloat(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'HINCRBYFLOAT' command")
+		conn.WriteError(errWrongArgs("HINCRBYFLOAT"))
 		return
 	}
 	delta, err := strconv.ParseFloat(args[2], 64)
@@ -222,7 +222,7 @@ func (s *Server) cmdHIncrByFloat(conn redcon.Conn, tenant *TenantStore, db *Redi
 // cmdHRandField 处理 HRANDFIELD key [count [WITHVALUES]]
 func (s *Server) cmdHRandField(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 || len(args) > 3 {
-		conn.WriteError("ERR wrong number of arguments for 'HRANDFIELD' command")
+		conn.WriteError(errWrongArgs("HRANDFIELD"))
 		return
 	}
 	withValues := len(args) == 3 && equalsIgnoreCase(args[2], "WITHVALUES")
@@ -327,7 +327,7 @@ func parseSubScan(args []string) (pattern string, errMsg string) {
 // cmdHScan 处理 HSCAN
 func (s *Server) cmdHScan(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HSCAN' command")
+		conn.WriteError(errWrongArgs("HSCAN"))
 		return
 	}
 	pattern, errMsg := parseSubScan(args[1:])
@@ -386,7 +386,7 @@ func (db *RedisDB) setAlgebra(op int, keys []string) (map[string]struct{}, strin
 // cmdSetAlgebra 处理 SINTER/SUNION/SDIFF
 func (s *Server) cmdSetAlgebra(conn redcon.Conn, db *RedisDB, op int, name string, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for '" + name + "' command")
+		conn.WriteError(errWrongArgs(name))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -406,7 +406,7 @@ func (s *Server) cmdSetAlgebra(conn redcon.Conn, db *RedisDB, op int, name strin
 // cmdSetAlgebraStore 处理 SINTERSTORE/SUNIONSTORE/SDIFFSTORE
 func (s *Server) cmdSetAlgebraStore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, op int, name string, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + name + "' command")
+		conn.WriteError(errWrongArgs(name))
 		return
 	}
 	dst := args[0]
@@ -440,7 +440,7 @@ func (s *Server) cmdSetAlgebraStore(conn redcon.Conn, tenant *TenantStore, db *R
 // 随机弹出的结果通过 effective 机制以 SREM 形式进入 AOF/复制流。
 func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 || len(args) > 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SPOP' command")
+		conn.WriteError(errWrongArgs("SPOP"))
 		return
 	}
 	count, hasCount := 1, false
@@ -522,7 +522,7 @@ func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdSRandMember 处理 SRANDMEMBER key [count]（只读）
 func (s *Server) cmdSRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 || len(args) > 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SRANDMEMBER' command")
+		conn.WriteError(errWrongArgs("SRANDMEMBER"))
 		return
 	}
 	count, hasCount := 1, false
@@ -566,7 +566,7 @@ func (s *Server) cmdSRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSMove 处理 SMOVE src dst member
 func (s *Server) cmdSMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'SMOVE' command")
+		conn.WriteError(errWrongArgs("SMOVE"))
 		return
 	}
 	src, dst, member := args[0], args[1], args[2]
@@ -616,7 +616,7 @@ func (s *Server) cmdSMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdSMIsMember 处理 SMISMEMBER key member...
 func (s *Server) cmdSMIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SMISMEMBER' command")
+		conn.WriteError(errWrongArgs("SMISMEMBER"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -642,7 +642,7 @@ func (s *Server) cmdSMIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSScan 处理 SSCAN
 func (s *Server) cmdSScan(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SSCAN' command")
+		conn.WriteError(errWrongArgs("SSCAN"))
 		return
 	}
 	pattern, errMsg := parseSubScan(args[1:])
@@ -674,7 +674,7 @@ func (s *Server) cmdSScan(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdZPop 处理 ZPOPMIN/ZPOPMAX key [count]
 func (s *Server) cmdZPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, reverse bool, name string, args []string) {
 	if len(args) < 1 || len(args) > 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + name + "' command")
+		conn.WriteError(errWrongArgs(name))
 		return
 	}
 	count := 1
@@ -724,7 +724,7 @@ func (s *Server) cmdZPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, rev
 // cmdZRemRangeByRank 处理 ZREMRANGEBYRANK key start stop
 func (s *Server) cmdZRemRangeByRank(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZREMRANGEBYRANK' command")
+		conn.WriteError(errWrongArgs("ZREMRANGEBYRANK"))
 		return
 	}
 	start, err1 := strconv.Atoi(args[1])
@@ -741,7 +741,7 @@ func (s *Server) cmdZRemRangeByRank(conn redcon.Conn, tenant *TenantStore, db *R
 // cmdZRemRangeByScore 处理 ZREMRANGEBYSCORE key min max
 func (s *Server) cmdZRemRangeByScore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZREMRANGEBYSCORE' command")
+		conn.WriteError(errWrongArgs("ZREMRANGEBYSCORE"))
 		return
 	}
 	lo, ok1 := parseScoreBound(args[1])
@@ -788,7 +788,7 @@ func (s *Server) zremRange(conn redcon.Conn, tenant *TenantStore, db *RedisDB, k
 // cmdZMScore 处理 ZMSCORE key member...
 func (s *Server) cmdZMScore(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'ZMSCORE' command")
+		conn.WriteError(errWrongArgs("ZMSCORE"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -816,7 +816,7 @@ func (s *Server) cmdZMScore(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdZRandMember 处理 ZRANDMEMBER key [count [WITHSCORES]]（只读）
 func (s *Server) cmdZRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 || len(args) > 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZRANDMEMBER' command")
+		conn.WriteError(errWrongArgs("ZRANDMEMBER"))
 		return
 	}
 	withScores := len(args) == 3 && equalsIgnoreCase(args[2], "WITHSCORES")
@@ -877,7 +877,7 @@ func (s *Server) cmdZRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdZScan 处理 ZSCAN
 func (s *Server) cmdZScan(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'ZSCAN' command")
+		conn.WriteError(errWrongArgs("ZSCAN"))
 		return
 	}
 	pattern, errMsg := parseSubScan(args[1:])

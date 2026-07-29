@@ -81,7 +81,7 @@ func formatGeoCoord(v float64) string {
 // cmdGeoAdd 处理 GEOADD key [NX|XX] [CH] lon lat member [lon lat member ...]
 func (s *Server) cmdGeoAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 4 {
-		conn.WriteError("ERR wrong number of arguments for 'GEOADD' command")
+		conn.WriteError(errWrongArgs("GEOADD"))
 		return
 	}
 	key := args[0]
@@ -189,6 +189,7 @@ func (s *Server) zaddInto(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 	}
 	tenant.usedBytes += newSize - oldSize
 
+	tenant.blocking.signalReady(db.index, key, added)
 	if ch {
 		conn.WriteInt(added + changed)
 		return
@@ -209,7 +210,7 @@ func geoMemberPos(z *SortedSet, member string) (lon, lat float64, ok bool) {
 // cmdGeoPos 处理 GEOPOS key member [member ...]
 func (s *Server) cmdGeoPos(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'GEOPOS' command")
+		conn.WriteError(errWrongArgs("GEOPOS"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -240,7 +241,7 @@ func (s *Server) cmdGeoPos(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdGeoHash 处理 GEOHASH key member [member ...]
 func (s *Server) cmdGeoHash(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'GEOHASH' command")
+		conn.WriteError(errWrongArgs("GEOHASH"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -268,7 +269,7 @@ func (s *Server) cmdGeoHash(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdGeoDist 处理 GEODIST key member1 member2 [unit]
 func (s *Server) cmdGeoDist(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 3 || len(args) > 4 {
-		conn.WriteError("ERR wrong number of arguments for 'GEODIST' command")
+		conn.WriteError(errWrongArgs("GEODIST"))
 		return
 	}
 	toMeters := 1.0
@@ -616,7 +617,7 @@ func (s *Server) storeGeoResults(conn redcon.Conn, tenant *TenantStore, db *Redi
 // <BYRADIUS r unit | BYBOX w h unit> [ASC|DESC] [COUNT n [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]
 func (s *Server) cmdGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 4 {
-		conn.WriteError("ERR wrong number of arguments for 'GEOSEARCH' command")
+		conn.WriteError(errWrongArgs("GEOSEARCH"))
 		return
 	}
 	spec, errMsg := parseGeoSearchArgs(args[1:], false, true)
@@ -630,7 +631,7 @@ func (s *Server) cmdGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 // cmdGeoSearchStore 处理 GEOSEARCHSTORE dest src ... [STOREDIST]
 func (s *Server) cmdGeoSearchStore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 5 {
-		conn.WriteError("ERR wrong number of arguments for 'GEOSEARCHSTORE' command")
+		conn.WriteError(errWrongArgs("GEOSEARCHSTORE"))
 		return
 	}
 	spec, errMsg := parseGeoSearchArgs(args[2:], true, true)
@@ -657,7 +658,7 @@ func (s *Server) cmdGeoRadius(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		minArgs = 3
 	}
 	if len(args) < minArgs {
-		conn.WriteError("ERR wrong number of arguments for '" + name + "' command")
+		conn.WriteError(errWrongArgs(name))
 		return
 	}
 

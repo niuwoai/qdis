@@ -62,7 +62,7 @@ func (db *RedisDB) releaseListIfEmpty(key string, list *List) {
 // push 是 LPUSH / RPUSH 的共同实现。
 func (s *Server) push(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, front bool, cmdName string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
+		conn.WriteError(errWrongArgs(cmdName))
 		return
 	}
 	key, values := args[0], args[1:]
@@ -109,7 +109,7 @@ func (s *Server) cmdRPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // pop 是 LPOP / RPOP 的共同实现，支持可选的 count 参数（Redis 6.2）。
 func (s *Server) pop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, front bool, cmdName string) {
 	if len(args) < 1 || len(args) > 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
+		conn.WriteError(errWrongArgs(cmdName))
 		return
 	}
 	key := args[0]
@@ -192,7 +192,7 @@ func (s *Server) cmdRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdLRange 处理 LRANGE 命令
 func (s *Server) cmdLRange(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'LRANGE' command")
+		conn.WriteError(errWrongArgs("LRANGE"))
 		return
 	}
 	start, err := strconv.Atoi(args[1])
@@ -223,7 +223,7 @@ func (s *Server) cmdLRange(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdLLen 处理 LLEN 命令
 func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'LLEN' command")
+		conn.WriteError(errWrongArgs("LLEN"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -239,7 +239,7 @@ func (s *Server) cmdLLen(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdLIndex 处理 LINDEX 命令
 func (s *Server) cmdLIndex(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'LINDEX' command")
+		conn.WriteError(errWrongArgs("LINDEX"))
 		return
 	}
 	idx, err := strconv.Atoi(args[1])
@@ -266,7 +266,7 @@ func (s *Server) cmdLIndex(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdLSet 处理 LSET 命令
 func (s *Server) cmdLSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'LSET' command")
+		conn.WriteError(errWrongArgs("LSET"))
 		return
 	}
 	idx, err := strconv.Atoi(args[1])
@@ -303,7 +303,7 @@ func (s *Server) cmdLSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdLTrim 处理 LTRIM 命令
 func (s *Server) cmdLTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'LTRIM' command")
+		conn.WriteError(errWrongArgs("LTRIM"))
 		return
 	}
 	start, err := strconv.Atoi(args[1])
@@ -345,7 +345,7 @@ func (s *Server) cmdLTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdLRem 处理 LREM 命令
 func (s *Server) cmdLRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'LREM' command")
+		conn.WriteError(errWrongArgs("LREM"))
 		return
 	}
 	count, err := strconv.Atoi(args[1])
@@ -371,7 +371,7 @@ func (s *Server) cmdLRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdLInsert 处理 LINSERT 命令
 func (s *Server) cmdLInsert(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 4 {
-		conn.WriteError("ERR wrong number of arguments for 'LINSERT' command")
+		conn.WriteError(errWrongArgs("LINSERT"))
 		return
 	}
 	var before bool
@@ -412,7 +412,7 @@ func (s *Server) cmdLInsert(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 // cmdLPos 处理 LPOS 命令
 func (s *Server) cmdLPos(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'LPOS' command")
+		conn.WriteError(errWrongArgs("LPOS"))
 		return
 	}
 	key, value := args[0], args[1]
@@ -494,7 +494,7 @@ func (s *Server) cmdLPos(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdRPopLPush 处理 RPOPLPUSH 命令
 func (s *Server) cmdRPopLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'RPOPLPUSH' command")
+		conn.WriteError(errWrongArgs("RPOPLPUSH"))
 		return
 	}
 	s.moveBetweenLists(conn, tenant, db, args[0], args[1], false, true)
@@ -514,7 +514,7 @@ func parseListSide(arg string) (bool, bool) {
 // cmdLMove 处理 LMOVE 命令
 func (s *Server) cmdLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 4 {
-		conn.WriteError("ERR wrong number of arguments for 'LMOVE' command")
+		conn.WriteError(errWrongArgs("LMOVE"))
 		return
 	}
 	fromFront, ok := parseListSide(args[2])

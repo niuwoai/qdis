@@ -23,7 +23,7 @@ import (
 // cmdEcho 处理 ECHO 命令
 func (s *Server) cmdEcho(conn redcon.Conn, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'ECHO' command")
+		conn.WriteError(errWrongArgs("ECHO"))
 		return
 	}
 	conn.WriteBulkString(args[0])
@@ -97,7 +97,7 @@ func (s *Server) cmdRole(conn redcon.Conn, args []string) {
 // cmdClient 处理 CLIENT 命令的子集。
 func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'CLIENT' command")
+		conn.WriteError(errWrongArgs("CLIENT"))
 		return
 	}
 	c := getConnCtx(conn)
@@ -115,7 +115,7 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 
 	case "SETNAME":
 		if len(args) != 2 {
-			conn.WriteError("ERR wrong number of arguments for 'CLIENT SETNAME'")
+			conn.WriteError(errWrongArgs("CLIENT|SETNAME"))
 			return
 		}
 		// Redis 不允许名字里带空格或换行，否则会破坏 CLIENT LIST 的格式
@@ -129,7 +129,7 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 	case "SETINFO":
 		// go-redis 等客户端在建连时上报库名与版本，仅作记录，回 OK 即可
 		if len(args) != 3 {
-			conn.WriteError("ERR wrong number of arguments for 'CLIENT SETINFO'")
+			conn.WriteError(errWrongArgs("CLIENT|SETINFO"))
 			return
 		}
 		switch strings.ToUpper(args[1]) {
@@ -147,8 +147,21 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 		// RESP3 下是 verbatim string（=，带 txt: 前缀）
 		writeVerbatim(conn, clientInfoLine(conn, c))
 
+	case "HELP":
+		writeSimpleHelp(conn, "CLIENT", []string{
+			"ID",
+			"    Return the ID of the current connection.",
+			"GETNAME",
+			"    Return the name of the current connection.",
+			"SETNAME <name>",
+			"    Assign the name <name> to the current connection.",
+			"SETINFO <option> <value>",
+			"    Set client meta attr. Options are: lib-name, lib-ver.",
+			"INFO",
+			"    Return information about the current client connection.",
+		})
 	default:
-		conn.WriteError("ERR Unknown CLIENT subcommand '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "CLIENT"))
 	}
 }
 
@@ -180,14 +193,14 @@ func clientInfoLine(conn redcon.Conn, c *connCtx) string {
 // 客户端以为改了参数，实际什么都没发生。因此明确报错。
 func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'CONFIG' command")
+		conn.WriteError(errWrongArgs("CONFIG"))
 		return
 	}
 
 	switch strings.ToUpper(args[0]) {
 	case "GET":
 		if len(args) < 2 {
-			conn.WriteError("ERR wrong number of arguments for 'CONFIG GET'")
+			conn.WriteError(errWrongArgs("CONFIG|GET"))
 			return
 		}
 		params := s.configParams(tenant)
@@ -213,8 +226,15 @@ func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string)
 	case "RESETSTAT":
 		conn.WriteString("OK")
 
+	case "HELP":
+		writeSimpleHelp(conn, "CONFIG", []string{
+			"GET <pattern>",
+			"    Return parameters matching the glob-like <pattern> and their values.",
+			"RESETSTAT",
+			"    Reset statistics reported by the INFO command.",
+		})
 	default:
-		conn.WriteError("ERR Unknown CONFIG subcommand '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "CONFIG"))
 	}
 }
 
@@ -273,8 +293,17 @@ func (s *Server) cmdCommand(conn redcon.Conn, args []string) {
 		// redis-cli 用它做补全提示，拿不到就退化成无提示，回空 map 即可
 		conn.WriteArray(0)
 
+	case "HELP":
+		writeSimpleHelp(conn, "COMMAND", []string{
+			"COUNT",
+			"    Return the total number of commands in this server.",
+			"INFO [<command-name> ...]",
+			"    Return details about the specified Redis commands.",
+			"DOCS [<command-name> ...]",
+			"    Return documentation details about multiple Redis commands.",
+		})
 	default:
-		conn.WriteError("ERR Unknown COMMAND subcommand '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "COMMAND"))
 	}
 }
 

@@ -84,7 +84,7 @@ func parseSetOptions(cmdName string, args []string) (setOptions, string) {
 // cmdSet 处理 SET 命令（含 EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET 选项）
 func (s *Server) cmdSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SET' command")
+		conn.WriteError(errWrongArgs("SET"))
 		return
 	}
 
@@ -181,7 +181,7 @@ func (s *Server) writeOldString(conn redcon.Conn, db *RedisDB, key string, isStr
 // cmdSetNX 处理 SETNX 命令：仅当 key 不存在时写入，返回 1/0
 func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SETNX' command")
+		conn.WriteError(errWrongArgs("SETNX"))
 		return
 	}
 
@@ -209,7 +209,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdSetEX 处理 SETEX / PSETEX 命令
 func (s *Server) cmdSetEX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, unit time.Duration, cmdName string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
+		conn.WriteError(errWrongArgs(cmdName))
 		return
 	}
 
@@ -230,7 +230,7 @@ func (s *Server) cmdSetEX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdGetSet 处理 GETSET 命令：返回旧值并写入新值，同时清除 TTL
 func (s *Server) cmdGetSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'GETSET' command")
+		conn.WriteError(errWrongArgs("GETSET"))
 		return
 	}
 	s.applySet(conn, tenant, db, args[0], args[1], setOptions{get: true})
@@ -239,7 +239,7 @@ func (s *Server) cmdGetSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdGet 处理 GET 命令
 func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'GET' command")
+		conn.WriteError(errWrongArgs("GET"))
 		return
 	}
 
@@ -273,7 +273,7 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 // cmdDel 处理 DEL 命令
 func (s *Server) cmdDel(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'DEL' command")
+		conn.WriteError(errWrongArgs("DEL"))
 		return
 	}
 	deleted := 0
@@ -334,7 +334,7 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 // cmdIncr 处理 INCR 命令
 func (s *Server) cmdIncr(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'INCR' command")
+		conn.WriteError(errWrongArgs("INCR"))
 		return
 	}
 	s.incrBy(conn, tenant, db, args[0], 1)
@@ -343,7 +343,7 @@ func (s *Server) cmdIncr(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdDecr 处理 DECR 命令
 func (s *Server) cmdDecr(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'DECR' command")
+		conn.WriteError(errWrongArgs("DECR"))
 		return
 	}
 	s.incrBy(conn, tenant, db, args[0], -1)
@@ -352,7 +352,7 @@ func (s *Server) cmdDecr(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdIncrBy 处理 INCRBY 命令
 func (s *Server) cmdIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'INCRBY' command")
+		conn.WriteError(errWrongArgs("INCRBY"))
 		return
 	}
 	incr, err := strconv.ParseInt(args[1], 10, 64)
@@ -366,7 +366,7 @@ func (s *Server) cmdIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdDecrBy 处理 DECRBY 命令
 func (s *Server) cmdDecrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'DECRBY' command")
+		conn.WriteError(errWrongArgs("DECRBY"))
 		return
 	}
 	decr, err := strconv.ParseInt(args[1], 10, 64)
@@ -385,7 +385,7 @@ func (s *Server) cmdDecrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdMGet 处理 MGET 命令
 func (s *Server) cmdMGet(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'MGET' command")
+		conn.WriteError(errWrongArgs("MGET"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -409,7 +409,7 @@ func (s *Server) cmdMGet(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdMSet 处理 MSET 命令
 func (s *Server) cmdMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 || len(args)%2 != 0 {
-		conn.WriteError("ERR wrong number of arguments for 'MSET' command")
+		conn.WriteError(errWrongArgs("MSET"))
 		return
 	}
 	tenant.mu.Lock()

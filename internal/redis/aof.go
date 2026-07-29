@@ -78,6 +78,18 @@ func recordEffect(conn redcon.Conn, cmd string, args []string) {
 	}
 }
 
+// effectNoop 是「这条写命令什么都没改，别往 AOF 里记」的标记。
+//
+// LMPOP 全空返回 nil 时需要它：命令本身声明为写命令，通用路径会照记不误，
+// 而原样记下 LMPOP 又违背「多键弹出必须固化成确定形式」的前提。
+// 命令名里不可能出现空格，拿它当标记不会与真命令撞车。
+const effectNoop = "-noop-"
+
+// suppressEffect 声明本次调用没有产生任何需要落盘的改动。
+func suppressEffect(conn redcon.Conn) {
+	recordEffect(conn, effectNoop, nil)
+}
+
 // nonBlockingConn 由「绝不能阻塞」的执行上下文实现。
 //
 // 事务靠连接上的 inMulti 标记判断，脚本没有连接上下文，必须自己表态：

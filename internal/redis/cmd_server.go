@@ -124,7 +124,7 @@ func humanBytes(n int64) string {
 // cmdInfo 处理 INFO [section]
 func (s *Server) cmdInfo(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) > 1 {
-		conn.WriteError("ERR wrong number of arguments for 'INFO' command")
+		conn.WriteError(errWrongArgs("INFO"))
 		return
 	}
 	want := ""
@@ -152,7 +152,7 @@ func (s *Server) cmdInfo(conn redcon.Conn, tenant *TenantStore, args []string) {
 // cmdDBSize 处理 DBSIZE 命令（返回当前 db 的 key 数量）
 func (s *Server) cmdDBSize(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 0 {
-		conn.WriteError("ERR wrong number of arguments for 'DBSIZE' command")
+		conn.WriteError(errWrongArgs("DBSIZE"))
 		return
 	}
 
@@ -165,7 +165,7 @@ func (s *Server) cmdDBSize(conn redcon.Conn, db *RedisDB, args []string) {
 // 脚本里用 TIME 决定写什么才不会导致主从分叉。
 func (s *Server) cmdTime(conn redcon.Conn, args []string) {
 	if len(args) != 0 {
-		conn.WriteError("ERR wrong number of arguments for 'TIME' command")
+		conn.WriteError(errWrongArgs("TIME"))
 		return
 	}
 	now := time.Now()

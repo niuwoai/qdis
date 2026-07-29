@@ -141,7 +141,7 @@ func decodeDump(raw string) (dumpPayload, bool) {
 // cmdDump 处理 DUMP key
 func (s *Server) cmdDump(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'DUMP' command")
+		conn.WriteError(errWrongArgs("DUMP"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -173,7 +173,7 @@ func (s *Server) cmdDump(conn redcon.Conn, db *RedisDB, args []string) {
 // RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME n] [FREQ n]
 func (s *Server) cmdRestore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'RESTORE' command")
+		conn.WriteError(errWrongArgs("RESTORE"))
 		return
 	}
 	key := args[0]

@@ -97,23 +97,45 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **连接**：PING, AUTH, QUIT, SELECT, ECHO, HELLO
 - **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS）
 - **事务**：MULTI, EXEC, DISCARD, WATCH, UNWATCH
-- **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET, APPEND, STRLEN, GETRANGE, SETRANGE, GETDEL, GETEX, INCRBYFLOAT, MSETNX
+- **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET, APPEND, STRLEN, GETRANGE, SETRANGE, SUBSTR, GETDEL, GETEX, INCRBYFLOAT, MSETNX, LCS
   - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
+  - `LCS` 求最长公共子序列（不是子串），支持 `LEN` / `IDX` / `MINMATCHLEN` / `WITHMATCHLEN`；
+    时间与空间都是 O(n*m)，两串长度之积超过 32M 时直接报错而不是把内存吃干
 - **键**：EXISTS, EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME, PERSIST, TTL, PTTL, KEYS, SCAN, TYPE, RENAME, RENAMENX, COPY, UNLINK, TOUCH, RANDOMKEY, FLUSHDB, FLUSHALL
   - `KEYS` / `SCAN` 支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、`[a-z]` 与反斜杠转义
   - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，按游标分批返回，需循环到游标为 `0`
-- **哈希**：HGET, HSET, HMGET, HMSET, HGETALL, HDEL, HINCRBY, HINCRBYFLOAT, HLEN, HKEYS, HVALS, HEXISTS, HSETNX, HRANDFIELD, HSCAN
-- **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
+- **哈希**：HGET, HSET, HMGET, HMSET, HGETALL, HDEL, HINCRBY, HINCRBYFLOAT, HLEN, HKEYS, HVALS, HEXISTS, HSETNX, HSTRLEN, HRANDFIELD, HSCAN
+- **列表**：LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP, LMPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
   - `LPOP` / `RPOP` 支持 count 参数
-- **阻塞命令**：BLPOP, BRPOP, BLMOVE, BRPOPLPUSH
-  - 超时支持小数秒，`0` 表示无限等待；`MULTI` 内退化为非阻塞版本
-- **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SINTER, SUNION, SDIFF, SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SPOP, SRANDMEMBER, SMOVE, SSCAN
-- **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZREM, ZCARD, ZSCORE, ZCOUNT, ZRANK, ZREVRANK, ZINCRBY
+  - `LMPOP numkeys key... LEFT|RIGHT [COUNT n]` 从第一个非空的 key 上弹出
+- **阻塞命令**：BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP, BZMPOP, BZPOPMIN, BZPOPMAX
+  - 超时支持小数秒，`0` 表示无限等待；`MULTI` 与脚本内退化为非阻塞版本
+  - `BZPOPMIN` / `BZPOPMAX` 回的是扁平的 `[key, member, score]` 三元组，
+    与 `BZMPOP` 的嵌套形态不同
+  - 写进 AOF/复制流的是**改写后的确定形式**（`BLMPOP` → `LPOP <实际的key> <实际条数>`）。
+    原样记录会让重放挑中另一个 key，或者在没数据时把重放线程挂死。
+    `test/aof_replay_test.rb` 打死进程后按 AOF 恢复，逐项比对状态
+- **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SINTER, SUNION, SDIFF, SINTERCARD, SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SPOP, SRANDMEMBER, SMOVE, SSCAN
+- **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
+  ZREVRANGEBYLEX, ZRANGESTORE, ZREM, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX,
+  ZCARD, ZSCORE, ZMSCORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK, ZINCRBY, ZRANDMEMBER,
+  ZPOPMIN, ZPOPMAX, ZMPOP, ZSCAN
   - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
   - 区间端点支持 `-inf`、`+inf` 与 `(` 开区间
-- **位图**：SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP
+  - 字典序区间（`BYLEX`）端点用 `[x` / `(x` / `-` / `+`，只在所有成员分值相同时有意义
+- **有序集合的集合运算**：ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD
+  - 支持 `WEIGHTS` / `AGGREGATE SUM|MIN|MAX` / `WITHSCORES`
+  - 遵循 Redis 的两处特例：权重为 `0` 乘无穷大得 `0`，`+inf` 与 `-inf` 相加得 `0`
+  - 源可以是集合（按分值 1 计），目标已存在时无论原类型一律覆盖
+- **位图**：SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO
   - 位图即普通 string，两套命令互通；`BITCOUNT` / `BITPOS` 支持 `BYTE|BIT` 单位与负数下标
   - `BITOP` 支持 `AND|OR|XOR|NOT`，短操作数尾部补零，结果为空时删除目标 key
+  - `BITFIELD` 把 string 当任意位宽整数数组读写：`GET|SET|INCRBY <type> <offset> [value]`
+    加 `OVERFLOW WRAP|SAT|FAIL`。无符号最多 `u63`（返回值是有符号 64 位，`u64` 装不下），
+    有符号最多 `i64`；偏移量带 `#` 前缀时以类型宽度为单位
+  - `OVERFLOW` 是**位置相关**的：只影响其后的操作，一条命令里可以多次切换；
+    `FAIL` 下溢出的那一项返回 nil，其余项照常执行
+  - `BITFIELD` 与 `SETBIT` 一样原地改值，保留 TTL
 - **HyperLogLog**：PFADD, PFCOUNT, PFMERGE
   - 2^14 寄存器，实测 5 万基数误差约 2%；存储格式为 qlite 私有，见「尚未支持」
 - **Stream**：XADD, XRANGE, XREVRANGE, XLEN, XREAD, XDEL, XTRIM, XSETID
@@ -135,6 +157,9 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
   - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
   - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
+  - 编译产物按 SHA 缓存复用，同一份脚本只解析编译一次；实测比未缓存时快 11~18 倍，
+    与真 Redis 的差距在 1.1~1.4 倍。剩下的差距来自 gopher-lua 解释器本身比 C Lua 慢，
+    这是纯 Go 部署的既定代价
 - **对象内省与转储**：OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP, DUMP, RESTORE
   - `OBJECT ENCODING` 返回 Redis 的编码名（listpack / hashtable / skiplist /
     intset / embstr / raw …），门限取 Redis 的默认配置。**但我们的内部结构
@@ -142,7 +167,7 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
     btree），这个字段表达的是「紧凑的小对象还是展开的大对象」这一层信息，
     不能用来推断实际内存布局
   - `DUMP` / `RESTORE` 的载荷格式是 qlite 私有的，见「尚未支持」
-- **服务器**：INFO, DBSIZE, TIME
+- **服务器**：INFO, DBSIZE, TIME, ROLE
 - **协议**：RESP2 与 RESP3（`HELLO 3` 协商）
   - RESP3 下 `HGETALL` / `CONFIG GET` / `XINFO STREAM` 是 map，`SMEMBERS` /
     `SUNION` / `SINTER` / `SDIFF` / `SPOP key count` 是 set，`ZSCORE` /
@@ -154,7 +179,6 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
-- 有序集合的阻塞命令：`BZPOPMIN` / `BZPOPMAX`
 - **`XREAD` / `XREADGROUP` 的 `BLOCK` 不阻塞**：参数被接受并校验，但立即返回。
   真正的阻塞需要接进 BLPOP 那套等待机制。明确说明好过静默忽略——
   调用方以为自己在等待、实际在空转轮询，是更难查的问题
@@ -249,6 +273,12 @@ ruby test/p0_regression_test.rb
 # 功能端到端：事务、WATCH、列表与有序集合命令
 ruby test/feature_test.rb
 
+# 差分测试：同样的命令分别发给真 Redis 与 qlite，逐字节比对（含错误文案）
+ruby test/compat_test.rb
+
+# AOF 重放：kill -9 打死进程后按 AOF 恢复，验证不确定命令已固化成确定形式
+ruby test/aof_replay_test.rb
+
 # 报告输出到 reports/*.{json,md}
 ```
 
@@ -260,6 +290,6 @@ go test -race ./...
 
 ## 版本
 
-当前版本：1.8.0-rc1
+当前版本：1.15.0-rc1
 
 详见 [CHANGELOG.md](CHANGELOG.md)

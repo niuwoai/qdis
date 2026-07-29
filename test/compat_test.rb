@@ -95,6 +95,13 @@ class CompatSuite
     check_object
     check_dump_restore
     check_resp3
+    check_zset_lex
+    check_zset_ops
+    check_misc_commands
+    check_mpop
+    check_bitfield
+    check_lcs
+    check_error_text
   ensure
     @q&.close
     @r&.close
@@ -488,6 +495,34 @@ class CompatSuite
     record(g, 'EVAL 语法错误的前缀一致',
            qv.to_s.start_with?(prefix) && rv.to_s.start_with?(prefix),
            rv.inspect, qv.inspect, '具体措辞取决于各自的 Lua 分析器，只比对前缀')
+    # 编译产物是缓存复用的，反复执行同一份源码必须每次都得到同样的结果，
+    # 而不是第一次对、之后拿到脏的解释器状态。语法错的脚本同样要每次都报错，
+    # 不能第一次报错、第二次因为缓存了个空 proto 就静默通过。
+    3.times do |i|
+      diff g, ['EVAL', 'return 42', '0'], note: "同一脚本第 #{i + 1} 次执行"
+    end
+    3.times do |i|
+      qv, rv = exec_both(['EVAL', 'this is not lua', '0'])
+      record(g, "语法错的脚本第 #{i + 1} 次仍报错",
+             qv.to_s.start_with?('ERROR: ERR') && rv.to_s.start_with?('ERROR: ERR'),
+             rv.inspect, qv.inspect)
+    end
+    # 脚本里带局部状态：复用解释器不能把上一次的值带过来
+    3.times do |i|
+      diff g, ['EVAL', 'local n = (n or 0) + 1 return n', '0'],
+           note: "局部变量不跨次累积（第 #{i + 1} 次）"
+    end
+
+    # SHA 执行走的是同一份缓存条目。两边都要先 LOAD，否则比的是
+    # 「qlite 有缓存 vs Redis 没有」，那只能测出 NOSCRIPT。
+    diff g, ['SCRIPT', 'LOAD', 'return 7'], note: '两边都加载，SHA 应相同'
+    sha = 'd2c7f0d6b7c50a1b0e6de9c1d10dcd1e0c0f9ecc'
+    qv, _rv = exec_both(['SCRIPT', 'LOAD', 'return 7'])
+    sha = qv.to_s if qv.to_s =~ /\A[0-9a-f]{40}\z/
+    diff g, ['EVALSHA', sha, '0'], note: 'SCRIPT LOAD 后 EVALSHA'
+    diff g, ['EVALSHA', sha, '0'], note: 'EVALSHA 重复执行（走编译缓存）'
+    diff g, ['EVALSHA', sha.upcase, '0'], note: 'SHA 大小写不敏感'
+
     diff g, ['EVAL', 'return 1', '-1'], note: 'numkeys 为负'
     diff g, ['EVAL', 'return 1', '5', 'k'], note: 'numkeys 超过实际参数个数'
     diff g, ['EVAL', 'x = 1 return x', '0'], note: '禁止创建全局变量'
@@ -603,8 +638,8 @@ class CompatSuite
     # ID 的数值序与字典序相反：10-1 必须排在 2-1 之后
     diff g, %w[XRANGE st 2 10], note: '10-1 数值上大于 2-1，按字符串比会排错'
     diff g, %w[XRANGE st 2-1 2-1]
-    diff g, %w[XRANGE st (1-1 +], note: '开区间起点'
-    diff g, %w[XRANGE st - (10-1], note: '开区间终点'
+    diff g, ['XRANGE', 'st', '(1-1', '+'], note: '开区间起点'
+    diff g, ['XRANGE', 'st', '-', '(10-1'], note: '开区间终点'
     diff g, %w[XRANGE st 1 1], note: '省略序号时起点补 0、终点补最大值'
     diff g, %w[XRANGE nosuchkey - +]
     diff g, %w[XRANGE st bad-id +], note: '非法 ID'
@@ -905,6 +940,442 @@ class CompatSuite
         record(g, "RESP#{proto} #{label}", q == r, r.inspect, q.inspect,
                '按原始字节比对，类型标记不能有差异')
       end
+    end
+  end
+
+  # 字典序区间的端点语法（[x / (x / - / +）与分值区间完全不同，
+  # 且只在成员分值相同时才有意义。这组把边界钉死。
+  def check_zset_lex
+    g = 'zset 字典序'
+    reset
+    seed %w[ZADD lex 0 a 0 b 0 c 0 d 0 e 0 f 0 g]
+
+    diff g, %w[ZRANGEBYLEX lex - +]
+    diff g, ['ZRANGEBYLEX', 'lex', '[b', '[d'], note: '闭区间'
+    diff g, ['ZRANGEBYLEX', 'lex', '(b', '(d'], note: '开区间'
+    diff g, ['ZRANGEBYLEX', 'lex', '[b', '(d'], note: '左闭右开'
+    diff g, ['ZRANGEBYLEX', 'lex', '-', '[c']
+    diff g, ['ZRANGEBYLEX', 'lex', '[c', '+']
+    diff g, %w[ZRANGEBYLEX lex + -], note: '上下界反了应返回空'
+    diff g, %w[ZRANGEBYLEX lex - + LIMIT 2 3]
+    diff g, %w[ZRANGEBYLEX lex - + LIMIT 2 -1], note: 'count 为负取到末尾'
+    diff g, %w[ZRANGEBYLEX lex - + LIMIT 100 3]
+    diff g, %w[ZRANGEBYLEX lex b d], note: '裸成员名不是合法端点'
+    diff g, %w[ZRANGEBYLEX nosuchkey - +]
+
+    diff g, %w[ZREVRANGEBYLEX lex + -], note: '倒序的参数顺序相反'
+    diff g, ['ZREVRANGEBYLEX', 'lex', '[d', '[b']
+    diff g, %w[ZREVRANGEBYLEX lex + - LIMIT 1 2]
+
+    diff g, %w[ZLEXCOUNT lex - +]
+    diff g, ['ZLEXCOUNT', 'lex', '[b', '[d']
+    diff g, ['ZLEXCOUNT', 'lex', '(a', '(g']
+    diff g, %w[ZLEXCOUNT nosuchkey - +]
+
+    diff g, ['ZREMRANGEBYLEX', 'lex', '[b', '[c']
+    diff g, %w[ZRANGEBYLEX lex - +]
+    diff g, %w[ZREMRANGEBYLEX lex - +]
+    diff g, %w[EXISTS lex], note: '删空后 key 应消失'
+
+    seed %w[SET notzset v]
+    diff g, %w[ZRANGEBYLEX notzset - +]
+  end
+
+  def check_zset_ops
+    g = 'zset 集合运算'
+    reset
+    seed %w[ZADD z1 1 a 2 b 3 c]
+    seed %w[ZADD z2 10 b 20 c 30 d]
+    seed %w[SADD s1 b c e]
+
+    %w[ZUNION ZINTER ZDIFF].each do |op|
+      diff g, [op, '2', 'z1', 'z2']
+      diff g, [op, '2', 'z1', 'z2', 'WITHSCORES']
+    end
+    diff g, %w[ZUNION 1 z1 WITHSCORES]
+    diff g, %w[ZUNION 3 z1 z2 s1 WITHSCORES], note: 'set 与 zset 混用'
+    diff g, %w[ZINTER 2 z1 s1 WITHSCORES]
+    diff g, %w[ZDIFF 2 z1 s1 WITHSCORES]
+
+    diff g, %w[ZUNION 2 z1 z2 WEIGHTS 2 3 WITHSCORES]
+    diff g, %w[ZUNION 2 z1 z2 AGGREGATE MIN WITHSCORES]
+    diff g, %w[ZUNION 2 z1 z2 AGGREGATE MAX WITHSCORES]
+    diff g, %w[ZINTER 2 z1 z2 WEIGHTS 2 3 AGGREGATE MIN WITHSCORES]
+    diff g, %w[ZUNION 2 z1 z2 WEIGHTS 0 0 WITHSCORES], note: '权重为 0'
+
+    # inf 参与运算：0 × inf 与 inf + (-inf) 在 Redis 里都定义为 0，而不是 NaN
+    seed %w[ZADD zinf inf a -inf b]
+    diff g, %w[ZUNION 2 zinf zinf AGGREGATE SUM WITHSCORES], note: 'inf 相加'
+    diff g, %w[ZUNION 1 zinf WEIGHTS 0 WITHSCORES], note: '0 乘以 inf'
+
+    diff g, %w[ZUNION 0 z1], note: 'numkeys 为 0'
+    diff g, %w[ZUNION 5 z1], note: 'numkeys 超过实际参数'
+    diff g, %w[ZDIFF 2 z1 z2 WEIGHTS 1 1], note: 'ZDIFF 不支持 WEIGHTS'
+
+    %w[ZUNIONSTORE ZINTERSTORE ZDIFFSTORE].each do |op|
+      diff g, [op, 'dst', '2', 'z1', 'z2']
+      diff g, %w[ZRANGE dst 0 -1 WITHSCORES]
+      diff g, %w[TYPE dst]
+    end
+    diff g, %w[ZUNIONSTORE dst 2 z1 z2 WEIGHTS 5 1 AGGREGATE MAX]
+    diff g, %w[ZRANGE dst 0 -1 WITHSCORES]
+    seed %w[SET pre x]
+    diff g, %w[ZINTERSTORE pre 2 z1 nosuchkey], note: '空结果应删除目标'
+    diff g, %w[EXISTS pre]
+
+    diff g, %w[ZINTERCARD 2 z1 z2]
+    diff g, %w[ZINTERCARD 2 z1 z2 LIMIT 1]
+    diff g, %w[ZINTERCARD 2 z1 z2 LIMIT 0], note: 'LIMIT 0 表示不限'
+    diff g, %w[ZINTERCARD 1 nosuchkey]
+    diff g, %w[ZINTERCARD 2 z1 z2 LIMIT -1]
+
+    # ZRANGESTORE 的三种取值方式
+    reset
+    seed %w[ZADD src 1 a 2 b 3 c 4 d]
+    diff g, %w[ZRANGESTORE d1 src 0 -1]
+    diff g, %w[ZRANGE d1 0 -1 WITHSCORES]
+    diff g, %w[ZRANGESTORE d2 src 1 2]
+    diff g, %w[ZRANGE d2 0 -1 WITHSCORES]
+    diff g, %w[ZRANGESTORE d3 src 2 3 BYSCORE]
+    diff g, %w[ZRANGE d3 0 -1 WITHSCORES]
+    diff g, ['ZRANGESTORE', 'd4', 'src', '(1', '+inf', 'BYSCORE', 'LIMIT', '1', '2']
+    diff g, %w[ZRANGE d4 0 -1 WITHSCORES]
+    diff g, %w[ZRANGESTORE d5 src 0 -1 REV]
+    diff g, %w[ZRANGE d5 0 -1 WITHSCORES]
+    seed %w[ZADD lx 0 a 0 b 0 c]
+    diff g, ['ZRANGESTORE', 'd6', 'lx', '[a', '[b', 'BYLEX']
+    diff g, %w[ZRANGE d6 0 -1 WITHSCORES]
+    diff g, %w[ZRANGESTORE d7 src 0 -1 LIMIT 0 1], note: 'LIMIT 需配合 BYSCORE/BYLEX'
+    diff g, %w[ZRANGESTORE d8 nosuchkey 0 -1]
+    diff g, %w[EXISTS d8]
+  end
+
+  def check_misc_commands
+    g = '补齐的小命令'
+    reset
+
+    diff g, %w[LPUSHX nolist a], note: 'key 不存在时不创建'
+    diff g, %w[EXISTS nolist]
+    seed %w[RPUSH l seed]
+    diff g, %w[LPUSHX l a b c]
+    diff g, %w[LRANGE l 0 -1], note: '多值 LPUSHX 会反序出现'
+    diff g, %w[RPUSHX l x y]
+    diff g, %w[LRANGE l 0 -1]
+    seed %w[SET notlist v]
+    diff g, %w[LPUSHX notlist a]
+
+    seed ['HSET', 'h', 'f', 'hello', 'f2', '']
+    diff g, %w[HSTRLEN h f]
+    diff g, %w[HSTRLEN h f2]
+    diff g, %w[HSTRLEN h nosuchfield]
+    diff g, %w[HSTRLEN nosuchkey f]
+    diff g, %w[HSTRLEN notlist f], note: '类型错误'
+
+    seed %w[SET str Hello_World]
+    diff g, %w[SUBSTR str 0 4]
+    diff g, %w[SUBSTR str -5 -1]
+    diff g, %w[SUBSTR str 0 -1]
+    diff g, %w[SUBSTR nosuchkey 0 -1]
+
+    seed %w[SADD sa a b c d]
+    seed %w[SADD sb b c d e]
+    seed %w[SADD sc c d e f]
+    diff g, %w[SINTERCARD 2 sa sb]
+    diff g, %w[SINTERCARD 3 sa sb sc]
+    diff g, %w[SINTERCARD 2 sa sb LIMIT 1]
+    diff g, %w[SINTERCARD 2 sa sb LIMIT 0], note: 'LIMIT 0 表示不限'
+    diff g, %w[SINTERCARD 1 nosuchkey]
+    diff g, %w[SINTERCARD 0 sa]
+    diff g, %w[SINTERCARD 2 sa sb LIMIT -1]
+
+    # MOVE 跨库：两侧都用 db0 → db1，再切回来核对
+    reset
+    seed %w[SET mv value1]
+    diff g, %w[MOVE mv 1]
+    diff g, %w[EXISTS mv], note: '源库应已不存在'
+    diff g, %w[MOVE nosuchkey 1]
+    diff g, %w[MOVE mv 0], note: '源库已无此 key'
+    [@q, @r].each { |c| c.call(%w[SELECT 1]) }
+    diff g, %w[GET mv], note: '目标库应有此 key'
+    diff g, %w[MOVE mv 1], note: '同库搬迁应报错'
+    [@q, @r].each { |c| c.call(%w[SET blocker taken]) }
+    diff g, %w[MOVE mv 0]
+    [@q, @r].each { |c| c.call(%w[SELECT 0]) }
+    seed %w[SET blocker exists]
+    [@q, @r].each { |c| c.call(%w[SELECT 1]) }
+    diff g, %w[MOVE blocker 0], note: '目标库已有同名 key 时不覆盖'
+    [@q, @r].each { |c| c.call(%w[SELECT 0]) }
+    diff g, %w[MOVE mv 99], note: '库号越界'
+  end
+
+  def check_mpop
+    g = '多键弹出'
+    reset
+    seed %w[RPUSH l1 a b c]
+    seed %w[RPUSH l2 x y z]
+
+    diff g, %w[LMPOP 2 nokey l1 LEFT]
+    diff g, %w[LRANGE l1 0 -1]
+    diff g, %w[LMPOP 2 l1 l2 LEFT COUNT 2]
+    diff g, %w[LRANGE l1 0 -1]
+    diff g, %w[LMPOP 2 l1 l2 RIGHT COUNT 10], note: 'count 超过长度取全部'
+    diff g, %w[EXISTS l1], note: '弹空后 key 应消失'
+    diff g, %w[LMPOP 2 l1 l2 LEFT], note: 'l1 已空，转向 l2'
+    diff g, %w[LMPOP 1 nokey LEFT], note: '全空返回 nil'
+    diff g, %w[LMPOP 0 l2 LEFT], note: 'numkeys 为 0'
+    diff g, %w[LMPOP 2 l2 LEFT], note: 'numkeys 与实际不符'
+    diff g, %w[LMPOP 1 l2 MIDDLE], note: '方向词非法'
+    diff g, %w[LMPOP 1 l2 LEFT COUNT 0], note: 'count 必须为正'
+    seed %w[SET notlist v]
+    diff g, %w[LMPOP 1 notlist LEFT]
+
+    reset
+    seed %w[ZADD z1 1 a 2 b 3 c]
+    seed %w[ZADD z2 10 x 20 y]
+    diff g, %w[ZMPOP 2 nokey z1 MIN]
+    diff g, %w[ZRANGE z1 0 -1 WITHSCORES]
+    diff g, %w[ZMPOP 2 z1 z2 MAX COUNT 2]
+    diff g, %w[ZRANGE z1 0 -1 WITHSCORES]
+    diff g, %w[ZMPOP 2 z1 z2 MIN COUNT 10]
+    diff g, %w[EXISTS z1]
+    diff g, %w[ZMPOP 2 z1 z2 MIN]
+    diff g, %w[ZMPOP 1 nokey MIN]
+    seed %w[SET notzset v]
+    diff g, %w[ZMPOP 1 notzset MIN]
+
+    # 阻塞版：有数据时立刻返回，形态必须与非阻塞版一致
+    reset
+    seed %w[RPUSH bl a b c]
+    seed %w[ZADD bz 1 m 2 n]
+    diff g, %w[BLMPOP 0 1 bl LEFT COUNT 2]
+    diff g, %w[LRANGE bl 0 -1]
+    diff g, %w[BZMPOP 0 1 bz MIN]
+    diff g, %w[ZRANGE bz 0 -1 WITHSCORES]
+    diff g, %w[BZPOPMIN bz 0], note: '扁平三元组，不是嵌套的'
+    diff g, %w[EXISTS bz]
+
+    # 没数据时：超时应返回 nil，且真的等到了超时
+    reset
+    %w[BLMPOP BZMPOP].each do |cmd|
+      qs = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      qv = invoke(@q, [cmd, '0.3', '1', 'nosuchkey', cmd == 'BLMPOP' ? 'LEFT' : 'MIN'])
+      qe = Process.clock_gettime(Process::CLOCK_MONOTONIC) - qs
+      rv = invoke(@r, [cmd, '0.3', '1', 'nosuchkey', cmd == 'BLMPOP' ? 'LEFT' : 'MIN'])
+      record(g, "#{cmd} 超时返回 nil 且确实等待了", qv == rv && qe >= 0.25,
+             "#{rv.inspect}，等待 >= 0.25s", "#{qv.inspect}，等待 #{qe.round(2)}s")
+    end
+    qs = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    qv = invoke(@q, %w[BZPOPMIN nosuchkey 0.3])
+    qe = Process.clock_gettime(Process::CLOCK_MONOTONIC) - qs
+    rv = invoke(@r, %w[BZPOPMIN nosuchkey 0.3])
+    record(g, 'BZPOPMIN 超时返回 nil 且确实等待了', qv == rv && qe >= 0.25,
+           "#{rv.inspect}，等待 >= 0.25s", "#{qv.inspect}，等待 #{qe.round(2)}s")
+  end
+
+  def check_bitfield
+    g = 'BITFIELD'
+    reset
+
+    diff g, %w[BITFIELD bf SET u8 #0 255]
+    diff g, %w[BITFIELD bf GET u8 #0]
+    diff g, %w[BITFIELD bf INCRBY u8 #0 10], note: '默认 WRAP 回绕'
+    diff g, %w[GET bf], note: '底层就是普通 string'
+    diff g, %w[STRLEN bf]
+
+    reset
+    diff g, %w[BITFIELD bf SET u8 #0 250 OVERFLOW SAT INCRBY u8 #0 10], note: 'SAT 夹到上界'
+    reset
+    diff g, %w[BITFIELD bf SET u8 #0 250 OVERFLOW FAIL INCRBY u8 #0 10], note: 'FAIL 该项返回 nil'
+    reset
+    diff g, %w[BITFIELD bf SET i8 0 -128 INCRBY i8 0 -1], note: '有符号下溢回绕'
+    reset
+    diff g, %w[BITFIELD bf SET i8 0 -128 OVERFLOW SAT INCRBY i8 0 -1]
+
+    # OVERFLOW 是位置相关的：只影响其后的操作
+    reset
+    diff g, ['BITFIELD', 'bf', 'SET', 'u8', '#0', '250', 'INCRBY', 'u8', '#0', '10',
+             'OVERFLOW', 'SAT', 'SET', 'u8', '#1', '250', 'INCRBY', 'u8', '#1', '10'],
+         note: 'OVERFLOW 分段切换'
+    reset
+    diff g, %w[BITFIELD bf INCRBY u8 #0 10 OVERFLOW SAT], note: 'OVERFLOW 在末尾对谁都不起作用'
+
+    # 偏移单位
+    reset
+    diff g, ['BITFIELD', 'bf', 'SET', 'u8', '#1', '7']
+    diff g, %w[BITFIELD bf GET u8 8]
+    diff g, ['BITFIELD', 'bf', 'GET', 'u8', '#1']
+    diff g, %w[BITFIELD bf GET u8 4], note: '跨字节边界读'
+    diff g, %w[BITFIELD nobf GET u16 100], note: '未初始化的位算 0'
+    diff g, %w[EXISTS nobf], note: '纯 GET 不该建 key'
+
+    # 各种位宽与边界值
+    reset
+    diff g, %w[BITFIELD bf SET u1 0 1 GET u1 0]
+    diff g, %w[BITFIELD bf SET i64 0 -9223372036854775808 GET i64 0]
+    diff g, %w[BITFIELD bf SET u63 0 9223372036854775807 GET u63 0]
+    diff g, %w[BITFIELD bf SET i64 0 9223372036854775807 INCRBY i64 0 1], note: 'i64 加法本身溢出'
+    diff g, %w[BITFIELD bf SET i64 0 9223372036854775807 OVERFLOW SAT INCRBY i64 0 1]
+    diff g, %w[BITFIELD bf SET i64 0 9223372036854775807 OVERFLOW FAIL INCRBY i64 0 1]
+    diff g, %w[BITFIELD bf SET u3 0 9], note: 'SET 的值本身超范围也走 OVERFLOW'
+    diff g, %w[BITFIELD bf OVERFLOW FAIL SET u3 0 9]
+
+    # 错误路径
+    diff g, %w[BITFIELD bf GET u64 0], note: 'u64 不支持'
+    diff g, %w[BITFIELD bf GET i65 0]
+    diff g, %w[BITFIELD bf GET x8 0]
+    diff g, %w[BITFIELD bf GET u0 0]
+    diff g, %w[BITFIELD bf GET u8 -1], note: '负偏移'
+    diff g, %w[BITFIELD bf GET u8]
+    diff g, %w[BITFIELD bf SET u8 0]
+    diff g, %w[BITFIELD bf SET u8 0 notanumber]
+    diff g, %w[BITFIELD bf OVERFLOW BOGUS GET u8 0]
+    diff g, %w[BITFIELD bf BOGUS u8 0]
+    diff g, %w[BITFIELD bf]
+    seed %w[RPUSH notstr a]
+    diff g, %w[BITFIELD notstr GET u8 0]
+    diff g, %w[BITFIELD notstr SET u8 0 1]
+
+    # BITFIELD_RO
+    diff g, %w[BITFIELD_RO bf GET u8 0]
+    diff g, %w[BITFIELD_RO bf GET u8 0 GET u8 8]
+    diff g, %w[BITFIELD_RO bf SET u8 0 1], note: '只读版拒绝 SET'
+    diff g, %w[BITFIELD_RO bf INCRBY u8 0 1]
+    diff g, %w[BITFIELD_RO bf OVERFLOW SAT GET u8 0], note: '只读版也拒绝 OVERFLOW'
+
+    # TTL 必须保住——位图常带过期
+    reset
+    seed %w[BITFIELD bf SET u8 0 1]
+    seed %w[EXPIRE bf 100]
+    seed %w[BITFIELD bf INCRBY u8 0 1]
+    qttl = invoke(@q, %w[TTL bf])
+    rttl = invoke(@r, %w[TTL bf])
+    record(g, 'BITFIELD 原地改值应保留 TTL', qttl.to_i.positive? && (qttl.to_i - rttl.to_i).abs <= 2,
+           "TTL≈#{rttl}", "TTL=#{qttl}")
+  end
+
+  def check_lcs
+    g = 'LCS'
+    reset
+    seed %w[MSET key1 ohmytext key2 mynewtext]
+
+    diff g, %w[LCS key1 key2]
+    diff g, %w[LCS key1 key2 LEN]
+    diff g, %w[LCS key1 key2 IDX]
+    diff g, %w[LCS key1 key2 IDX MINMATCHLEN 4]
+    diff g, %w[LCS key1 key2 IDX MINMATCHLEN 100], note: '全部被过滤，len 仍是完整长度'
+    diff g, %w[LCS key1 key2 IDX WITHMATCHLEN]
+    diff g, %w[LCS key1 key2 IDX MINMATCHLEN 4 WITHMATCHLEN]
+    diff g, %w[LCS key2 key1], note: '交换参数，坐标应对调'
+
+    # 边界
+    diff g, %w[LCS nokey1 nokey2]
+    diff g, %w[LCS nokey1 nokey2 LEN]
+    diff g, %w[LCS nokey1 nokey2 IDX]
+    diff g, %w[LCS key1 nokey2]
+    diff g, %w[LCS key1 key1], note: '自己与自己'
+    seed %w[MSET e1 '' same abcdef same2 abcdef]
+    diff g, %w[LCS same same2]
+    diff g, %w[LCS same same2 IDX]
+    seed %w[MSET d1 abc d2 xyz]
+    diff g, %w[LCS d1 d2], note: '毫无公共部分'
+    diff g, %w[LCS d1 d2 IDX]
+    seed %w[MSET r1 abcabcabc r2 cbacbacba]
+    diff g, %w[LCS r1 r2]
+    diff g, %w[LCS r1 r2 IDX WITHMATCHLEN]
+    seed ['SET', 'bin1', "a\x00b\xffc"]
+    seed ['SET', 'bin2', "x\x00b\xffy"]
+    diff g, %w[LCS bin1 bin2], note: '二进制安全'
+    diff g, %w[LCS bin1 bin2 IDX]
+
+    # 错误路径
+    diff g, %w[LCS key1 key2 LEN IDX], note: 'LEN 与 IDX 互斥'
+    diff g, %w[LCS key1 key2 BOGUS]
+    diff g, %w[LCS key1 key2 MINMATCHLEN]
+    diff g, %w[LCS key1 key2 MINMATCHLEN abc]
+    diff g, %w[LCS key1]
+    seed %w[RPUSH lst a]
+    diff g, %w[LCS lst key1]
+    diff g, %w[LCS key1 lst]
+  end
+
+  # check_error_text 盯错误文案本身。
+  #
+  # 这类分歧一直没被发现，是因为过去的用例都在探"行为"，很少故意把参数写错。
+  # 但真 Redis 的参数个数错误用的是**注册名**（一律小写，子命令用竖线分隔），
+  # 而客户端库里按错误串做分支的并不少见，差一个大小写就会漏判。
+  def check_error_text
+    g = '错误文案'
+    reset
+
+    %w[GET SET DEL HGET HSET LPUSH RPUSH LPOP SADD SREM ZADD ZSCORE
+       INCR EXPIRE TTL TYPE RENAME GETRANGE SETRANGE APPEND STRLEN
+       LRANGE LINSERT SMEMBERS SINTERCARD ZRANGE ZRANGEBYLEX ZINCRBY
+       XADD XLEN GEOADD GEODIST BITCOUNT BITPOS BITOP SETBIT GETBIT
+       BITFIELD_RO LCS LMPOP ZMPOP BLMPOP BZMPOP BZPOPMIN BZPOPMAX
+       PFADD PFCOUNT OBJECT DUMP RESTORE SORT COPY EVAL EVALSHA].each do |cmd|
+      diff g, [cmd], note: '参数个数错误应回小写注册名'
+    end
+
+    # 子命令形式：Redis 写作 'parent|sub'
+    diff g, %w[CLIENT SETNAME]
+    diff g, %w[CLIENT SETINFO]
+    diff g, %w[CONFIG GET]
+    diff g, %w[SCRIPT LOAD]
+    diff g, %w[SCRIPT EXISTS]
+    diff g, %w[XGROUP CREATE]
+    diff g, %w[XGROUP SETID]
+    diff g, %w[XGROUP CREATECONSUMER]
+    diff g, %w[XGROUP DELCONSUMER]
+    diff g, %w[XINFO CONSUMERS]
+    diff g, %w[OBJECT ENCODING]
+    diff g, %w[OBJECT REFCOUNT]
+
+    # 子命令的参数个数要在碰 key 之前判——否则会把「参数个数错误」报成「key 不存在」
+    seed %w[XADD st * f v]
+    seed %w[XGROUP CREATE st g 0]
+    diff g, %w[XGROUP DESTROY nokey], note: '应报参数个数，不是 key 不存在'
+    diff g, %w[XGROUP DESTROY nokey grp extra]
+    diff g, %w[XGROUP CREATECONSUMER nokey grp]
+    diff g, %w[XGROUP CREATECONSUMER nokey grp c extra]
+    diff g, %w[XINFO GROUPS nokey extra]
+    diff g, %w[XINFO CONSUMERS st g extra]
+    diff g, %w[XINFO GROUPS nokey], note: '参数个数对了才轮到 key 不存在'
+    diff g, %w[XINFO CONSUMERS st nogroup]
+
+    # 未知子命令是另一套文案，不要与参数个数错误混淆
+    diff g, %w[OBJECT BOGUS k]
+    diff g, %w[SCRIPT BOGUS]
+    diff g, %w[XGROUP BOGUS k g]
+    diff g, %w[XINFO BOGUS k]
+    diff g, %w[PUBSUB BOGUS]
+    diff g, %w[CONFIG BOGUS]
+    diff g, %w[CLIENT BOGUS]
+    diff g, %w[COMMAND BOGUS]
+
+    # 子命令名要**原样回显**，不能顺手大写。只测大写输入是发现不了的——
+    # 大写进大写出，看着一切正常。
+    diff g, %w[OBJECT bogus k]
+    diff g, %w[SCRIPT bogus]
+    diff g, %w[XGROUP bogus k g]
+    diff g, %w[XINFO bogus k]
+    diff g, %w[PUBSUB bogus]
+    diff g, %w[CONFIG bogus]
+    diff g, %w[CLIENT bogus]
+    diff g, %w[COMMAND bogus]
+    diff g, %w[PUBSUB MiXeD]
+    diff g, %w[CLIENT MiXeD]
+
+    # HELP 的存在性（内容各家不同，只比对「是不是数组、第一行的形状」）
+    %w[CLIENT CONFIG COMMAND PUBSUB OBJECT SCRIPT XGROUP XINFO].each do |parent|
+      qv = invoke(@q, [parent, 'HELP'])
+      rv = invoke(@r, [parent, 'HELP'])
+      both_array = qv.is_a?(Array) && rv.is_a?(Array)
+      head = "#{parent} <subcommand>"
+      record(g, "#{parent} HELP 返回数组且首行格式一致",
+             both_array && qv.first.to_s.start_with?(head) && rv.first.to_s.start_with?(head),
+             "数组，首行以 #{head.inspect} 开头",
+             both_array ? "数组，首行 #{qv.first.inspect}" : qv.inspect,
+             '具体条目各家不同，只比对结构')
     end
   end
 

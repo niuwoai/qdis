@@ -33,7 +33,7 @@ func parseBitOffset(arg string) (int64, bool) {
 // cmdSetBit 处理 SETBIT key offset value，返回该位的旧值。
 func (s *Server) cmdSetBit(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'SETBIT' command")
+		conn.WriteError(errWrongArgs("SETBIT"))
 		return
 	}
 	offset, ok := parseBitOffset(args[1])
@@ -96,7 +96,7 @@ func (s *Server) cmdSetBit(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdGetBit 处理 GETBIT key offset
 func (s *Server) cmdGetBit(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'GETBIT' command")
+		conn.WriteError(errWrongArgs("GETBIT"))
 		return
 	}
 	offset, ok := parseBitOffset(args[1])
@@ -151,7 +151,7 @@ func bitRange(start, end int64, size int64) (int64, int64, bool) {
 // cmdBitCount 处理 BITCOUNT key [start end [BYTE|BIT]]
 func (s *Server) cmdBitCount(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 && len(args) != 3 && len(args) != 4 {
-		conn.WriteError("ERR wrong number of arguments for 'BITCOUNT' command")
+		conn.WriteError(errWrongArgs("BITCOUNT"))
 		return
 	}
 	byBit := false
@@ -223,7 +223,7 @@ func countBits(s []byte) int {
 // cmdBitPos 处理 BITPOS key bit [start [end [BYTE|BIT]]]
 func (s *Server) cmdBitPos(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 || len(args) > 5 {
-		conn.WriteError("ERR wrong number of arguments for 'BITPOS' command")
+		conn.WriteError(errWrongArgs("BITPOS"))
 		return
 	}
 	target, err := strconv.Atoi(args[1])
@@ -309,7 +309,7 @@ func (s *Server) cmdBitPos(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdBitOp 处理 BITOP AND|OR|XOR|NOT destkey key [key ...]
 func (s *Server) cmdBitOp(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'BITOP' command")
+		conn.WriteError(errWrongArgs("BITOP"))
 		return
 	}
 	op := strings.ToUpper(args[0])

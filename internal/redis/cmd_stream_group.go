@@ -38,7 +38,7 @@ func requireGroup(conn redcon.Conn, db *RedisDB, key, group, suffix string) (*St
 // cmdXGroup 处理 XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER
 func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'XGROUP' command")
+		conn.WriteError(errWrongArgs("XGROUP"))
 		return
 	}
 	sub := args[0]
@@ -53,8 +53,11 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		})
 		return
 	}
-	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'XGROUP' command")
+	// 子命令名与它自己的参数个数要在碰 key 之前校验完。
+	// Redis 就是这个顺序：`XGROUP DESTROY k` 报的是参数个数错误，
+	// 而不是「key 不存在」——先查 key 会把这两类错误报反。
+	if errMsg := checkXGroupArity(sub, len(args)); errMsg != "" {
+		conn.WriteError(errMsg)
 		return
 	}
 	key, group := args[1], args[2]
@@ -86,7 +89,7 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		conn.WriteInt(1)
 	case equalsIgnoreCase(sub, "CREATECONSUMER"):
 		if len(args) != 4 {
-			conn.WriteError("ERR wrong number of arguments for 'XGROUP CREATECONSUMER' command")
+			conn.WriteError(errWrongArgs("XGROUP|CREATECONSUMER"))
 			return
 		}
 		_, g, ok := requireGroup(conn, db, key, group, "")
@@ -101,7 +104,7 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		conn.WriteInt(0)
 	case equalsIgnoreCase(sub, "DELCONSUMER"):
 		if len(args) != 4 {
-			conn.WriteError("ERR wrong number of arguments for 'XGROUP DELCONSUMER' command")
+			conn.WriteError(errWrongArgs("XGROUP|DELCONSUMER"))
 			return
 		}
 		_, g, ok := requireGroup(conn, db, key, group, "")
@@ -122,13 +125,13 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		delete(g.Consumers, args[3])
 		conn.WriteInt(pending)
 	default:
-		conn.WriteError("ERR Unknown XGROUP subcommand or wrong number of arguments for '" + sub + "'")
+		conn.WriteError(errUnknownSubcommand(sub, "XGROUP"))
 	}
 }
 
 func (s *Server) xgroupCreate(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key, group string, args []string) {
 	if len(args) < 4 {
-		conn.WriteError("ERR wrong number of arguments for 'XGROUP CREATE' command")
+		conn.WriteError(errWrongArgs("XGROUP|CREATE"))
 		return
 	}
 	mkStream := false
@@ -192,7 +195,7 @@ func (s *Server) xgroupCreate(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 
 func (s *Server) xgroupSetID(conn redcon.Conn, db *RedisDB, key, group string, args []string) {
 	if len(args) < 4 {
-		conn.WriteError("ERR wrong number of arguments for 'XGROUP SETID' command")
+		conn.WriteError(errWrongArgs("XGROUP|SETID"))
 		return
 	}
 	stream, g, ok := requireGroup(conn, db, key, group, "")
@@ -376,7 +379,7 @@ func (s *Server) cmdXReadGroup(conn redcon.Conn, tenant *TenantStore, db *RedisD
 // cmdXAck 处理 XACK key group id [id ...]
 func (s *Server) cmdXAck(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'XACK' command")
+		conn.WriteError(errWrongArgs("XACK"))
 		return
 	}
 	ids := make([]StreamID, 0, len(args)-2)
@@ -420,7 +423,7 @@ func (s *Server) cmdXAck(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // XPending key group [IDLE ms] start end count [consumer] → 明细形式
 func (s *Server) cmdXPending(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'XPENDING' command")
+		conn.WriteError(errWrongArgs("XPENDING"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -534,7 +537,7 @@ func writeXPendingSummary(conn redcon.Conn, g *StreamGroup) {
 //	[RETRYCOUNT n] [FORCE] [JUSTID]
 func (s *Server) cmdXClaim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 5 {
-		conn.WriteError("ERR wrong number of arguments for 'XCLAIM' command")
+		conn.WriteError(errWrongArgs("XCLAIM"))
 		return
 	}
 	minIdle, err := strconv.ParseInt(args[3], 10, 64)
@@ -657,7 +660,7 @@ func (s *Server) cmdXClaim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // XAUTOCLAIM key group consumer min-idle-time start [COUNT n] [JUSTID]
 func (s *Server) cmdXAutoClaim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 5 {
-		conn.WriteError("ERR wrong number of arguments for 'XAUTOCLAIM' command")
+		conn.WriteError(errWrongArgs("XAUTOCLAIM"))
 		return
 	}
 	minIdle, err := strconv.ParseInt(args[3], 10, 64)
@@ -756,7 +759,7 @@ func (s *Server) cmdXAutoClaim(conn redcon.Conn, tenant *TenantStore, db *RedisD
 // cmdXInfo 处理 XINFO STREAM|GROUPS|CONSUMERS
 func (s *Server) cmdXInfo(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'XINFO' command")
+		conn.WriteError(errWrongArgs("XINFO"))
 		return
 	}
 	if equalsIgnoreCase(args[0], "HELP") {
@@ -767,8 +770,9 @@ func (s *Server) cmdXInfo(conn redcon.Conn, db *RedisDB, args []string) {
 		})
 		return
 	}
-	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'XINFO' command")
+	// 同 XGROUP：先认子命令与参数个数，再查 key
+	if errMsg := checkXInfoArity(args[0], len(args)); errMsg != "" {
+		conn.WriteError(errMsg)
 		return
 	}
 
@@ -798,7 +802,7 @@ func (s *Server) cmdXInfo(conn redcon.Conn, db *RedisDB, args []string) {
 		}
 	case equalsIgnoreCase(args[0], "CONSUMERS"):
 		if len(args) != 3 {
-			conn.WriteError("ERR wrong number of arguments for 'XINFO CONSUMERS' command")
+			conn.WriteError(errWrongArgs("XINFO|CONSUMERS"))
 			return
 		}
 		g, has := stream.group(args[2])
@@ -822,7 +826,7 @@ func (s *Server) cmdXInfo(conn redcon.Conn, db *RedisDB, args []string) {
 			conn.WriteInt64(now - c.ActiveTime)
 		}
 	default:
-		conn.WriteError("ERR Unknown XINFO subcommand or wrong number of arguments for '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "XINFO"))
 	}
 }
 
@@ -910,4 +914,49 @@ func writeSimpleHelp(conn redcon.Conn, cmd string, lines []string) {
 		conn.WriteBulkString(l)
 	}
 	conn.WriteBulkString("HELP")
+}
+
+// checkXGroupArity 校验 XGROUP 子命令名与参数个数。args 计入子命令本身。
+// 返回空串表示通过。
+func checkXGroupArity(sub string, n int) string {
+	switch {
+	case equalsIgnoreCase(sub, "CREATE"), equalsIgnoreCase(sub, "SETID"):
+		// CREATE key group id [MKSTREAM] [ENTRIESREAD n]
+		if n < 4 {
+			return errWrongArgs("XGROUP|" + sub)
+		}
+	case equalsIgnoreCase(sub, "DESTROY"):
+		if n != 3 {
+			return errWrongArgs("XGROUP|" + sub)
+		}
+	case equalsIgnoreCase(sub, "CREATECONSUMER"), equalsIgnoreCase(sub, "DELCONSUMER"):
+		if n != 4 {
+			return errWrongArgs("XGROUP|" + sub)
+		}
+	default:
+		return errUnknownSubcommand(sub, "XGROUP")
+	}
+	return ""
+}
+
+// checkXInfoArity 校验 XINFO 子命令名与参数个数。
+func checkXInfoArity(sub string, n int) string {
+	switch {
+	case equalsIgnoreCase(sub, "STREAM"):
+		// STREAM key [FULL [COUNT n]]
+		if n < 2 {
+			return errWrongArgs("XINFO|" + sub)
+		}
+	case equalsIgnoreCase(sub, "GROUPS"):
+		if n != 2 {
+			return errWrongArgs("XINFO|" + sub)
+		}
+	case equalsIgnoreCase(sub, "CONSUMERS"):
+		if n != 3 {
+			return errWrongArgs("XINFO|" + sub)
+		}
+	default:
+		return errUnknownSubcommand(sub, "XINFO")
+	}
+	return ""
 }

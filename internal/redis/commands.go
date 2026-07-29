@@ -62,6 +62,27 @@ func allButLastKey(args []string) []string {
 	return args[:len(args)-1]
 }
 
+// numkeysKeys 用于 ZUNION / SINTERCARD 这类首参是 key 个数的命令。
+func numkeysKeys(args []string) []string {
+	if len(args) < 2 {
+		return nil
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n <= 0 || n > len(args)-1 {
+		return nil
+	}
+	return args[1 : 1+n]
+}
+
+// storeAndNumkeysKeys 用于 ZUNIONSTORE 这类「目标 + key 个数 + 若干 key」的命令。
+func storeAndNumkeysKeys(args []string) []string {
+	if len(args) < 3 {
+		return nil
+	}
+	src := numkeysKeys(args[1:])
+	return append([]string{args[0]}, src...)
+}
+
 // secondArgKey 用于 XGROUP / XINFO 这类首参是子命令、次参才是 key 的命令。
 func secondArgKey(args []string) []string {
 	if len(args) < 2 {
@@ -311,6 +332,42 @@ var commandTable = map[string]commandSpec{
 	"EVAL_RO":    {minArgs: 2, maxArgs: -1, keys: evalKeys},
 	"EVALSHA_RO": {minArgs: 2, maxArgs: -1, keys: evalKeys},
 	"SCRIPT":     {minArgs: 1, maxArgs: -1},
+
+	// 有序集合的字典序范围与集合运算。
+	// 非 STORE 版是读命令，STORE 版才是写——标错会让从节点拒掉合法的读命令。
+	"ZRANGEBYLEX":    {minArgs: 3, maxArgs: 6, keys: firstArgKey},
+	"ZREVRANGEBYLEX": {minArgs: 3, maxArgs: 6, keys: firstArgKey},
+	"ZLEXCOUNT":      {minArgs: 3, maxArgs: 3, keys: firstArgKey},
+	"ZREMRANGEBYLEX": {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
+	"ZUNION":         {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
+	"ZINTER":         {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
+	"ZDIFF":          {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
+	"ZINTERCARD":     {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
+	"ZUNIONSTORE":    {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys},
+	"ZINTERSTORE":    {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys},
+	"ZDIFFSTORE":     {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys},
+	"ZRANGESTORE":    {minArgs: 4, maxArgs: -1, write: true, keys: firstTwoKeys},
+
+	// 位域与最长公共子序列
+	"BITFIELD":    {minArgs: 1, maxArgs: -1, write: true, keys: firstArgKey},
+	"BITFIELD_RO": {minArgs: 1, maxArgs: -1, keys: firstArgKey},
+	"LCS":         {minArgs: 2, maxArgs: -1, keys: firstTwoKeys},
+
+	// 多键弹出与 zset 阻塞弹出。阻塞版由自己管理锁，走 isBlockingCommand 那条路
+	"LMPOP":    {minArgs: 3, maxArgs: -1, write: true, keys: numkeysKeys},
+	"ZMPOP":    {minArgs: 3, maxArgs: -1, write: true, keys: numkeysKeys},
+	"BLMPOP":   {minArgs: 4, maxArgs: -1, write: true},
+	"BZMPOP":   {minArgs: 4, maxArgs: -1, write: true},
+	"BZPOPMIN": {minArgs: 2, maxArgs: -1, write: true, keys: allButLastKey},
+	"BZPOPMAX": {minArgs: 2, maxArgs: -1, write: true, keys: allButLastKey},
+
+	// 补齐的小命令
+	"LPUSHX":     {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"RPUSHX":     {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"HSTRLEN":    {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"SUBSTR":     {minArgs: 3, maxArgs: 3, keys: firstArgKey},
+	"SINTERCARD": {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
+	"MOVE":       {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
 
 	// 对象内省与转储
 	"OBJECT":  {minArgs: 1, maxArgs: 2, keys: secondArgKey},

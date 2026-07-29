@@ -36,7 +36,7 @@ func (s *Server) applyExpireAt(conn redcon.Conn, db *RedisDB, key string, at tim
 // cmdPExpire 处理 PEXPIRE（毫秒相对）
 func (s *Server) cmdPExpire(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'PEXPIRE' command")
+		conn.WriteError(errWrongArgs("PEXPIRE"))
 		return
 	}
 	ms, err := strconv.ParseInt(args[1], 10, 64)
@@ -50,7 +50,7 @@ func (s *Server) cmdPExpire(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdExpireAt 处理 EXPIREAT（秒级绝对）
 func (s *Server) cmdExpireAt(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'EXPIREAT' command")
+		conn.WriteError(errWrongArgs("EXPIREAT"))
 		return
 	}
 	sec, err := strconv.ParseInt(args[1], 10, 64)
@@ -64,7 +64,7 @@ func (s *Server) cmdExpireAt(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdPExpireAt 处理 PEXPIREAT（毫秒级绝对）
 func (s *Server) cmdPExpireAt(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'PEXPIREAT' command")
+		conn.WriteError(errWrongArgs("PEXPIREAT"))
 		return
 	}
 	ms, err := strconv.ParseInt(args[1], 10, 64)
@@ -78,7 +78,7 @@ func (s *Server) cmdPExpireAt(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdPersist 处理 PERSIST：移除 TTL，返回是否真的移除了
 func (s *Server) cmdPersist(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PERSIST' command")
+		conn.WriteError(errWrongArgs("PERSIST"))
 		return
 	}
 	key := args[0]
@@ -112,7 +112,7 @@ func expireTimeReply(conn redcon.Conn, db *RedisDB, key string, toUnit func(nano
 // cmdExpireTime 处理 EXPIRETIME（返回过期时刻的 Unix 秒）
 func (s *Server) cmdExpireTime(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'EXPIRETIME' command")
+		conn.WriteError(errWrongArgs("EXPIRETIME"))
 		return
 	}
 	expireTimeReply(conn, db, args[0], func(n int64) int64 { return n / int64(time.Second) })
@@ -121,7 +121,7 @@ func (s *Server) cmdExpireTime(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdPExpireTime 处理 PEXPIRETIME（返回过期时刻的 Unix 毫秒）
 func (s *Server) cmdPExpireTime(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PEXPIRETIME' command")
+		conn.WriteError(errWrongArgs("PEXPIRETIME"))
 		return
 	}
 	expireTimeReply(conn, db, args[0], func(n int64) int64 { return n / int64(time.Millisecond) })
@@ -155,7 +155,7 @@ func (db *RedisDB) renameEntryUnsafe(src, dst string) {
 // cmdRename 处理 RENAME
 func (s *Server) cmdRename(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'RENAME' command")
+		conn.WriteError(errWrongArgs("RENAME"))
 		return
 	}
 	tenant.mu.Lock()
@@ -172,7 +172,7 @@ func (s *Server) cmdRename(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdRenameNX 处理 RENAMENX：目标已存在则不动，返回 0
 func (s *Server) cmdRenameNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'RENAMENX' command")
+		conn.WriteError(errWrongArgs("RENAMENX"))
 		return
 	}
 	tenant.mu.Lock()
@@ -270,7 +270,7 @@ func cloneValue(e *entry) (str string, obj any) {
 // cmdCopy 处理 COPY src dst [REPLACE]。不支持跨库 DB 选项。
 func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'COPY' command")
+		conn.WriteError(errWrongArgs("COPY"))
 		return
 	}
 	replace := false
@@ -323,7 +323,7 @@ func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdTouch 处理 TOUCH：更新访问时间，返回存在的 key 数
 func (s *Server) cmdTouch(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'TOUCH' command")
+		conn.WriteError(errWrongArgs("TOUCH"))
 		return
 	}
 	tenant.mu.Lock()
@@ -345,7 +345,7 @@ func (s *Server) cmdTouch(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdRandomKey 处理 RANDOMKEY：随机返回一个未过期的 key
 func (s *Server) cmdRandomKey(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 0 {
-		conn.WriteError("ERR wrong number of arguments for 'RANDOMKEY' command")
+		conn.WriteError(errWrongArgs("RANDOMKEY"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -387,7 +387,7 @@ func (db *RedisDB) flushDBUnsafe() int {
 // cmdFlushDB 处理 FLUSHDB（仅当前逻辑库）
 func (s *Server) cmdFlushDB(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) > 1 {
-		conn.WriteError("ERR wrong number of arguments for 'FLUSHDB' command")
+		conn.WriteError(errWrongArgs("FLUSHDB"))
 		return
 	}
 	tenant.mu.Lock()
@@ -401,7 +401,7 @@ func (s *Server) cmdFlushDB(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 // cmdFlushAll 处理 FLUSHALL（该租户全部 16 个逻辑库）
 func (s *Server) cmdFlushAll(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) > 1 {
-		conn.WriteError("ERR wrong number of arguments for 'FLUSHALL' command")
+		conn.WriteError(errWrongArgs("FLUSHALL"))
 		return
 	}
 	tenant.mu.Lock()

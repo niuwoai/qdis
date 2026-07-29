@@ -7,7 +7,7 @@ import (
 // cmdSAdd 处理 SADD 命令
 func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SADD' command")
+		conn.WriteError(errWrongArgs("SADD"))
 		return
 	}
 
@@ -60,7 +60,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdSRem 处理 SREM 命令
 func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SREM' command")
+		conn.WriteError(errWrongArgs("SREM"))
 		return
 	}
 
@@ -106,7 +106,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdSMembers 处理 SMEMBERS 命令
 func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SMEMBERS' command")
+		conn.WriteError(errWrongArgs("SMEMBERS"))
 		return
 	}
 
@@ -148,7 +148,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSIsMember 处理 SISMEMBER 命令
 func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SISMEMBER' command")
+		conn.WriteError(errWrongArgs("SISMEMBER"))
 		return
 	}
 
@@ -186,7 +186,7 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSCard 处理 SCARD 命令
 func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SCARD' command")
+		conn.WriteError(errWrongArgs("SCARD"))
 		return
 	}
 

@@ -202,7 +202,7 @@ type sortEntry struct {
 
 func (s *Server) cmdSort(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SORT' command")
+		conn.WriteError(errWrongArgs("SORT"))
 		return
 	}
 	spec, errMsg := parseSortArgs(args)
@@ -216,7 +216,7 @@ func (s *Server) cmdSort(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdSortRO 处理 SORT_RO：与 SORT 相同但禁止 STORE，因而可以在从节点上执行。
 func (s *Server) cmdSortRO(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SORT_RO' command")
+		conn.WriteError(errWrongArgs("SORT_RO"))
 		return
 	}
 	spec, errMsg := parseSortArgs(args)

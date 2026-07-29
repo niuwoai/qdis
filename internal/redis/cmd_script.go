@@ -17,7 +17,7 @@ import (
 // parseEvalArgs 解析 EVAL/EVALSHA 共同的 `script numkeys key... arg...` 形态。
 func parseEvalArgs(conn redcon.Conn, name string, args []string) (keys, argv []string, ok bool) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + name + "' command")
+		conn.WriteError(errWrongArgs(name))
 		return nil, nil, false
 	}
 	numKeys, err := strconv.Atoi(args[1])
@@ -46,10 +46,11 @@ func (s *Server) cmdEval(conn redcon.Conn, tenant *TenantStore, db *RedisDB, dbI
 	if !ok {
 		return
 	}
-	body := args[0]
-	// 与 Redis 一致：EVAL 执行过的脚本自动进缓存，之后可以直接 EVALSHA
-	sha := tenant.scripts.put(body)
-	s.execScript(conn, tenant, db, dbIndex, body, sha, keys, argv, readOnly)
+	// 与 Redis 一致：EVAL 执行过的脚本自动进缓存，之后可以直接 EVALSHA。
+	// 编译产物挂在缓存条目上，同一份源码第二次 EVAL 就不用再解析编译了。
+	sha := tenant.scripts.put(args[0])
+	script, _ := tenant.scripts.entry(sha)
+	s.execScript(conn, tenant, db, dbIndex, script, sha, keys, argv, readOnly)
 }
 
 // cmdEvalSha 处理 EVALSHA / EVALSHA_RO。
@@ -62,17 +63,17 @@ func (s *Server) cmdEvalSha(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	if !ok {
 		return
 	}
-	body, found := tenant.scripts.get(args[0])
+	script, found := tenant.scripts.entry(args[0])
 	if !found {
 		// NOSCRIPT 前缀是约定：客户端库据此回落到 EVAL 重新加载脚本
 		conn.WriteError("NOSCRIPT No matching script. Please use EVAL.")
 		return
 	}
-	s.execScript(conn, tenant, db, dbIndex, body, strings.ToLower(args[0]), keys, argv, readOnly)
+	s.execScript(conn, tenant, db, dbIndex, script, strings.ToLower(args[0]), keys, argv, readOnly)
 }
 
 func (s *Server) execScript(conn redcon.Conn, tenant *TenantStore, db *RedisDB, dbIndex int,
-	body, sha string, keys, argv []string, readOnly bool) {
+	script *cachedScript, sha string, keys, argv []string, readOnly bool) {
 
 	ctx := &luaCallCtx{
 		server:   s,
@@ -82,27 +83,27 @@ func (s *Server) execScript(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		readOnly: readOnly,
 	}
 	runWithRuntime(ctx, func(rt *luaRuntime) {
-		rt.runScript(conn, body, sha, keys, argv)
+		rt.runScript(conn, script, sha, keys, argv)
 	})
 }
 
 // cmdScript 处理 SCRIPT LOAD|EXISTS|FLUSH。
 func (s *Server) cmdScript(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SCRIPT' command")
+		conn.WriteError(errWrongArgs("SCRIPT"))
 		return
 	}
 	switch {
 	case equalsIgnoreCase(args[0], "LOAD"):
 		if len(args) != 2 {
-			conn.WriteError("ERR wrong number of arguments for 'script|load' command")
+			conn.WriteError(errWrongArgs("script|load"))
 			return
 		}
 		conn.WriteBulkString(tenant.scripts.put(args[1]))
 
 	case equalsIgnoreCase(args[0], "EXISTS"):
 		if len(args) < 2 {
-			conn.WriteError("ERR wrong number of arguments for 'script|exists' command")
+			conn.WriteError(errWrongArgs("script|exists"))
 			return
 		}
 		conn.WriteArray(len(args) - 1)
@@ -142,7 +143,7 @@ func (s *Server) cmdScript(conn redcon.Conn, tenant *TenantStore, args []string)
 		}
 
 	default:
-		conn.WriteError("ERR unknown subcommand '" + args[0] + "'. Try SCRIPT HELP.")
+		conn.WriteError(errUnknownSubcommand(args[0], "SCRIPT"))
 	}
 }
 

@@ -47,7 +47,7 @@ func (s *Server) mutateString(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 // 这里直接在原 buffer 上 append，靠 Go 的容量倍增拿到摊还 O(1)。
 func (s *Server) cmdAppend(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'APPEND' command")
+		conn.WriteError(errWrongArgs("APPEND"))
 		return
 	}
 	key, suffix := args[0], args[1]
@@ -75,7 +75,7 @@ func (s *Server) cmdAppend(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdStrLen 处理 STRLEN
 func (s *Server) cmdStrLen(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'STRLEN' command")
+		conn.WriteError(errWrongArgs("STRLEN"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -115,7 +115,7 @@ func rangeIndexes(length, start, end int) (int, int) {
 // cmdGetRange 处理 GETRANGE（闭区间，支持负下标）
 func (s *Server) cmdGetRange(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'GETRANGE' command")
+		conn.WriteError(errWrongArgs("GETRANGE"))
 		return
 	}
 	start, err1 := strconv.Atoi(args[1])
@@ -142,7 +142,7 @@ func (s *Server) cmdGetRange(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSetRange 处理 SETRANGE：偏移写入，不足处补零字节
 func (s *Server) cmdSetRange(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'SETRANGE' command")
+		conn.WriteError(errWrongArgs("SETRANGE"))
 		return
 	}
 	offset, err := strconv.Atoi(args[1])
@@ -168,7 +168,7 @@ func (s *Server) cmdSetRange(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 // cmdGetDel 处理 GETDEL：读出并删除
 func (s *Server) cmdGetDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'GETDEL' command")
+		conn.WriteError(errWrongArgs("GETDEL"))
 		return
 	}
 	tenant.mu.Lock()
@@ -190,7 +190,7 @@ func (s *Server) cmdGetDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdGetEx 处理 GETEX key [EX s|PX ms|EXAT ts|PXAT ms|PERSIST]
 func (s *Server) cmdGetEx(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'GETEX' command")
+		conn.WriteError(errWrongArgs("GETEX"))
 		return
 	}
 	var expireAt time.Time
@@ -256,7 +256,7 @@ func (s *Server) cmdGetEx(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdIncrByFloat 处理 INCRBYFLOAT
 func (s *Server) cmdIncrByFloat(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'INCRBYFLOAT' command")
+		conn.WriteError(errWrongArgs("INCRBYFLOAT"))
 		return
 	}
 	delta, err := strconv.ParseFloat(args[1], 64)
@@ -282,7 +282,7 @@ func (s *Server) cmdIncrByFloat(conn redcon.Conn, tenant *TenantStore, db *Redis
 // cmdMSetNX 处理 MSETNX：任一 key 已存在则整体不写
 func (s *Server) cmdMSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 || len(args)%2 != 0 {
-		conn.WriteError("ERR wrong number of arguments for 'MSETNX' command")
+		conn.WriteError(errWrongArgs("MSETNX"))
 		return
 	}
 	tenant.mu.Lock()

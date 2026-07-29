@@ -108,7 +108,7 @@ func loadHLL(conn redcon.Conn, db *RedisDB, key string) ([]byte, bool, bool) {
 // cmdPFAdd 处理 PFADD key [element ...]，返回基数估算是否可能发生了变化。
 func (s *Server) cmdPFAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PFADD' command")
+		conn.WriteError(errWrongArgs("PFADD"))
 		return
 	}
 	key := args[0]
@@ -174,7 +174,7 @@ func (s *Server) cmdPFAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdPFCount 处理 PFCOUNT key [key ...]。多 key 时先合并再估算。
 func (s *Server) cmdPFCount(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PFCOUNT' command")
+		conn.WriteError(errWrongArgs("PFCOUNT"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -207,7 +207,7 @@ func (s *Server) cmdPFCount(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdPFMerge 处理 PFMERGE destkey [sourcekey ...]
 func (s *Server) cmdPFMerge(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PFMERGE' command")
+		conn.WriteError(errWrongArgs("PFMERGE"))
 		return
 	}
 	dst := args[0]

@@ -2,6 +2,103 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.0-rc1] - 2026-07-29
+
+### Added
+- **补齐 29 个数据类命令**，命令表从 175 条增至 204 条。分四组落地，每组都用
+  差分测试（同样的命令分别发给真 Redis 7.2.5 与 qlite，逐字节比对）验收：
+
+  - **字典序范围与零散命令**：`ZRANGEBYLEX` / `ZREVRANGEBYLEX` / `ZLEXCOUNT` /
+    `ZREMRANGEBYLEX`、`SUBSTR`、`HSTRLEN`、`LPUSHX` / `RPUSHX`、`SINTERCARD`、`MOVE`
+  - **有序集合的集合运算**：`ZUNION` / `ZINTER` / `ZDIFF` 及其 `*STORE` 形式、
+    `ZINTERCARD`、`ZRANGESTORE`，支持 `WEIGHTS` / `AGGREGATE` / `WITHSCORES`
+  - **多键与阻塞弹出**：`LMPOP` / `ZMPOP` / `BLMPOP` / `BZMPOP` / `BZPOPMIN` / `BZPOPMAX`
+  - **位域与最长公共子序列**：`BITFIELD` / `BITFIELD_RO` / `LCS`
+
+- **`BITFIELD`**。`OVERFLOW WRAP|SAT|FAIL` 是位置相关的——只影响其后的操作，
+  一条命令里可以多次切换，放在末尾则对谁都不起作用。`FAIL` 下溢出的那一项
+  返回 nil，其余项照常执行，不是整条命令失败。无符号最多 `u63`：返回值是
+  有符号 64 位整数，`u64` 装不下。与 `SETBIT` 一样原地改值，保留 TTL。
+
+- **`LCS`** 求最长公共子序列。`IDX` 报的是匹配段，从字符串末尾往前生成，
+  所以结果天然倒序；`MINMATCHLEN` 只过滤列出的段，不影响 `len` 字段。
+  O(n*m) 的时间与空间，两串长度之积超过 32M 直接报错而不是把内存吃干；
+  DP 跑在租户锁之外，不会因为一次大 `LCS` 卡住整个租户。
+
+- **`test/aof_replay_test.rb`**：打死进程（`kill -9`）后按 AOF 恢复，
+  逐项比对状态，并直接检查 AOF 内容里不含 `LMPOP` / `BZPOPMIN` / `SPOP`
+  这类结果不确定的命令名。与 `persistence_test.rb` 是两回事——那边测的是
+  优雅停机后按 RDB 快照恢复，走不到重放这条路。
+
+### Fixed
+- **`LMPOP` / `ZMPOP` 曾被重复记进 AOF**：既记了改写后的确定形式，又被通用
+  写路径原样记了一遍。重放时那条原样的 `LMPOP` 会再弹一次，且未必弹中同一个
+  key——实测重启后 `l2` 从 `["z","w"]` 变成空、`z1` 少一个成员。
+
+  根因是效果改写机制只能「替换」不能「取消」。补上 `effectNoop` 标记后，
+  没弹出任何东西的调用不再留下记录，弹出了的则只留改写后的那一条。
+
+- **参数个数错误的命令名大小写**。真 Redis 用的是注册名，一律小写，子命令
+  写作 `parent|sub`（竖线，不是空格）；我们内部到处用大写，173 处全对不上。
+  客户端库里按错误串做分支的并不少见，差一个大小写就会漏判。统一收口到
+  `errWrongArgs`，未知子命令文案同样对齐（`ERR unknown subcommand 'x'. Try P HELP.`）。
+
+  这类分歧一直没被发现，是因为过去的用例都在探「行为」，很少故意把参数写错。
+  差分测试新增 `check_error_text` 专门盯它。
+
+- **`PUBSUB` 的未知子命令错误把子命令名大写了**。Redis 是原样回显，
+  `PUBSUB bogus` 该回 `'bogus'`。只测大写输入是发现不了的——大写进大写出，
+  看着一切正常；差分测试补上了小写与混合大小写的用例。
+
+- **补上 `CLIENT` / `CONFIG` / `COMMAND` / `PUBSUB` 的 `HELP` 子命令**。
+  `OBJECT` / `SCRIPT` / `XGROUP` / `XINFO` 早就有，这四个漏了。
+
+- **`XGROUP` / `XINFO` 先查 key 再认子命令**，把「参数个数错误」报成了
+  「key 不存在」。`XGROUP DESTROY nokey` 在真 Redis 上报的是前者。
+  子命令名与其参数个数现在都在碰 key 之前校验完。
+
+### Performance
+- **EVAL 快了 11~18 倍**，与真 Redis 的差距从 3~7 倍收窄到 **1.1~1.4 倍**。
+  三处改动，每一处都是先 pprof 定位再动手，改完再量：
+
+  | 脚本 | 原始 | 现在 | 提速 |
+  |---|---:|---:|---:|
+  | `return 1` | 94.8µs | 6.4µs | 14.7x |
+  | 拼接 KEYS/ARGV | 99.4µs | 8.9µs | 11.1x |
+  | 限流器（1 次 `redis.call`） | 157.0µs | 8.7µs | 18.0x |
+  | 稍长的脚本 | 263.3µs | 20.8µs | 12.7x |
+
+  1. **缓存编译产物**。此前每次 `EVAL` 都要重新 `LoadString`，连 `EVALSHA`
+     也不例外——SHA 只省了网络传输，没省编译。实测这一项占空脚本执行时间的
+     **63%**（parse 30% + compile 32%）。`*lua.FunctionProto` 编译完只读，
+     可以安全地被多个解释器共享，每次执行用 `NewFunctionFromProto` 绑定即可。
+
+  2. **KEYS/ARGV 不再按默认容量建表**。gopher-lua 的 `NewTable()` 无条件
+     预分配一个 32 槽切片**和**一个 32 桶 map，两个表每条 `EVAL` 各付一次，
+     哪怕 KEYS/ARGV 是空的。改用 `CreateTable(len(items), 0)` 按需分配——
+     这两个表纯粹是数组，字符串 map 一次都用不上。占了 39%。
+
+  3. **归还解释器时不再无条件清 KEYS/ARGV**。每次执行开头都会重新赋值，
+     清理的唯一作用是别让池里的解释器攥着一份大入参，所以改成只在入参
+     超过 64 项时才清。那两次全局表写入占了近两成。
+
+  剩下的差距主要是 gopher-lua 的解释器本身比 C Lua 慢，这是纯 Go 部署的
+  既定代价。`context.WithTimeout` 每次建一个定时器还占约 10%，但那是死循环
+  脚本不会永久占住租户锁的保证，不打算省。
+
+- 新增 `internal/redis/bench_script_test.go`：脚本执行基准，脚本刻意写得短，
+  这样量到的是每次调用的固定开销而不是脚本本身。以及三个盯着这次改动的用例：
+  编译产物跨解释器共享时的并发安全（配合 `-race`）、语法错的脚本每次都要
+  报错（缓存了失败结果，不能第二次拿着 nil proto 去 panic）、以及
+  `TestScriptArgsDoNotLeakBetweenRuns`——不清 KEYS/ARGV 之后，入参绝不能
+  串到下一个脚本；把赋值挪进条件分支这个变异会让它变红。
+
+### Changed
+- 测试用服务端的 stdout/stderr 不再丢进 `/dev/null`，改为落到
+  `/tmp/qlite-test-server.log`。此前服务端 panic 在测试里只表现为一串
+  「Connection refused」，堆栈无处可寻——这次排查 `errWrongArgs` 的无限递归
+  就卡在这上面。
+
 ## [1.14.0-rc2] - 2026-07-29
 
 ### Fixed

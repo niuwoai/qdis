@@ -9,7 +9,7 @@ import (
 // cmdHGet 处理 HGET 命令
 func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HGET' command")
+		conn.WriteError(errWrongArgs("HGET"))
 		return
 	}
 	key := args[0]
@@ -45,7 +45,7 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHSet 处理 HSET 命令
 func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 || len(args)%2 != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HSET' command")
+		conn.WriteError(errWrongArgs("HSET"))
 		return
 	}
 	key := args[0]
@@ -99,7 +99,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdHGetAll 处理 HGETALL 命令
 func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HGETALL' command")
+		conn.WriteError(errWrongArgs("HGETALL"))
 		return
 	}
 	key := args[0]
@@ -133,7 +133,7 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHDel 处理 HDEL 命令
 func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HDEL' command")
+		conn.WriteError(errWrongArgs("HDEL"))
 		return
 	}
 	key := args[0]
@@ -176,7 +176,7 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdHIncrBy 处理 HINCRBY 命令
 func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'HINCRBY' command")
+		conn.WriteError(errWrongArgs("HINCRBY"))
 		return
 	}
 	key := args[0]

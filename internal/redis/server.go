@@ -532,6 +532,9 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 			// 先落本命令触发的淘汰 DEL，再落命令本身：从节点按序应用后
 			// 恰好有空间容纳本次写入，也不会替换掉主节点未淘汰的 key
 			s.appendEvictions(tenant)
+			if tracked.effCmd == effectNoop {
+				return
+			}
 			aofCmd, aofArgs := normalizeForAOF(command, args)
 			if tracked.effCmd != "" {
 				aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
@@ -949,6 +952,68 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdDBSize(conn, db, args)
 	case "TIME":
 		s.cmdTime(conn, args)
+
+	// 有序集合的字典序范围与集合运算
+	case "ZRANGEBYLEX":
+		s.cmdZRangeByLex(conn, db, args, false)
+	case "ZREVRANGEBYLEX":
+		s.cmdZRangeByLex(conn, db, args, true)
+	case "ZLEXCOUNT":
+		s.cmdZLexCount(conn, db, args)
+	case "ZREMRANGEBYLEX":
+		s.cmdZRemRangeByLex(conn, tenant, db, args)
+	case "ZUNION":
+		s.cmdZSetOp(conn, db, zsetOpUnion, "ZUNION", args)
+	case "ZINTER":
+		s.cmdZSetOp(conn, db, zsetOpInter, "ZINTER", args)
+	case "ZDIFF":
+		s.cmdZSetOp(conn, db, zsetOpDiff, "ZDIFF", args)
+	case "ZINTERCARD":
+		s.cmdZInterCard(conn, db, args)
+	case "ZUNIONSTORE":
+		s.cmdZSetOpStore(conn, tenant, db, zsetOpUnion, "ZUNIONSTORE", args)
+	case "ZINTERSTORE":
+		s.cmdZSetOpStore(conn, tenant, db, zsetOpInter, "ZINTERSTORE", args)
+	case "ZDIFFSTORE":
+		s.cmdZSetOpStore(conn, tenant, db, zsetOpDiff, "ZDIFFSTORE", args)
+	case "ZRANGESTORE":
+		s.cmdZRangeStore(conn, tenant, db, args)
+
+	// 位域与最长公共子序列
+	case "BITFIELD":
+		s.cmdBitField(conn, tenant, db, args, false)
+	case "BITFIELD_RO":
+		s.cmdBitField(conn, tenant, db, args, true)
+	case "LCS":
+		s.cmdLCS(conn, tenant, db, args)
+
+	// 多键弹出与 zset 阻塞弹出
+	case "LMPOP":
+		s.cmdMPop(conn, tenant, db, args, false)
+	case "ZMPOP":
+		s.cmdMPop(conn, tenant, db, args, true)
+	case "BLMPOP":
+		s.cmdBMPop(conn, tenant, db, args, false)
+	case "BZMPOP":
+		s.cmdBMPop(conn, tenant, db, args, true)
+	case "BZPOPMIN":
+		s.cmdBZPop(conn, tenant, db, args, true)
+	case "BZPOPMAX":
+		s.cmdBZPop(conn, tenant, db, args, false)
+
+	// 补齐的小命令
+	case "LPUSHX":
+		s.cmdPushX(conn, tenant, db, args, true)
+	case "RPUSHX":
+		s.cmdPushX(conn, tenant, db, args, false)
+	case "HSTRLEN":
+		s.cmdHStrLen(conn, db, args)
+	case "SUBSTR":
+		s.cmdSubstr(conn, db, args)
+	case "SINTERCARD":
+		s.cmdSInterCard(conn, db, args)
+	case "MOVE":
+		s.cmdMove(conn, tenant, db, args)
 
 	// 对象内省与转储
 	case "OBJECT":

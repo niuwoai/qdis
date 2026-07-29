@@ -136,7 +136,7 @@ func (s *Server) cmdBRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // blockingPop 是 BLPOP / BRPOP 的共同实现。
 func (s *Server) blockingPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, front bool, cmdName string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
+		conn.WriteError(errWrongArgs(cmdName))
 		return
 	}
 	keys := args[:len(args)-1]
@@ -166,7 +166,7 @@ func (s *Server) blockingPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 // cmdBLMove 处理 BLMOVE 命令
 func (s *Server) cmdBLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 5 {
-		conn.WriteError("ERR wrong number of arguments for 'BLMOVE' command")
+		conn.WriteError(errWrongArgs("BLMOVE"))
 		return
 	}
 	fromFront, ok := parseListSide(args[2])
@@ -185,7 +185,7 @@ func (s *Server) cmdBLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdBRPopLPush 处理 BRPOPLPUSH 命令（等价于 BLMOVE src dst RIGHT LEFT）
 func (s *Server) cmdBRPopLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'BRPOPLPUSH' command")
+		conn.WriteError(errWrongArgs("BRPOPLPUSH"))
 		return
 	}
 	s.blockingMove(conn, tenant, db, args[0], args[1], false, true, args[2])
@@ -457,7 +457,8 @@ func writeNullArray(conn redcon.Conn) {
 // isBlockingCommand 报告命令是否可能阻塞。
 func isBlockingCommand(cmd string) bool {
 	switch cmd {
-	case "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH":
+	case "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH",
+		"BLMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX":
 		return true
 	}
 	return false

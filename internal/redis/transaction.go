@@ -180,7 +180,7 @@ func (s *Server) queueCommand(conn redcon.Conn, tx *txState, command string, arg
 	}
 	if !spec.checkArity(len(args)) {
 		tx.queueErr = true
-		conn.WriteError("ERR wrong number of arguments for '" + command + "' command")
+		conn.WriteError(errWrongArgs(command))
 		return
 	}
 	// 订阅相关命令会改变连接自身的模式，放进事务里没有意义也不安全
@@ -227,7 +227,7 @@ func (s *Server) cmdWatch(conn redcon.Conn, tenant *TenantStore, tx *txState, db
 		return
 	}
 	if len(args) == 0 {
-		conn.WriteError("ERR wrong number of arguments for 'WATCH' command")
+		conn.WriteError(errWrongArgs("WATCH"))
 		return
 	}
 	tenant.watch.watch(tx, dbIndex, args)
@@ -297,7 +297,7 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 		return
 	}
 
-	if s.aof != nil && isPersistentWriteCommand(qc.name, qc.args) {
+	if s.aof != nil && isPersistentWriteCommand(qc.name, qc.args) && tracked.effCmd != effectNoop {
 		s.appendEvictions(tenant)
 		aofCmd, aofArgs := normalizeForAOF(qc.name, qc.args)
 		if tracked.effCmd != "" {

@@ -11,7 +11,7 @@ import (
 // cmdExists 处理 EXISTS 命令
 func (s *Server) cmdExists(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'EXISTS' command")
+		conn.WriteError(errWrongArgs("EXISTS"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -32,7 +32,7 @@ func (s *Server) cmdExists(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdExpire 处理 EXPIRE 命令
 func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'EXPIRE' command")
+		conn.WriteError(errWrongArgs("EXPIRE"))
 		return
 	}
 	key := args[0]
@@ -59,7 +59,7 @@ func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdTTL 处理 TTL 命令
 func (s *Server) cmdTTL(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'TTL' command")
+		conn.WriteError(errWrongArgs("TTL"))
 		return
 	}
 	key := args[0]
@@ -87,7 +87,7 @@ func (s *Server) cmdTTL(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdPTTL 处理 PTTL 命令
 func (s *Server) cmdPTTL(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PTTL' command")
+		conn.WriteError(errWrongArgs("PTTL"))
 		return
 	}
 	key := args[0]
@@ -113,7 +113,7 @@ func (s *Server) cmdPTTL(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdKeys 处理 KEYS 命令
 func (s *Server) cmdKeys(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'KEYS' command")
+		conn.WriteError(errWrongArgs("KEYS"))
 		return
 	}
 	pattern := args[0]
@@ -182,7 +182,7 @@ func parseScanOptions(args []string) (scanOptions, string) {
 // 因此返回的数组可能为空但游标非 0，客户端必须循环到游标为 0 才算结束。
 func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SCAN' command")
+		conn.WriteError(errWrongArgs("SCAN"))
 		return
 	}
 	cursor, err := strconv.ParseUint(args[0], 10, 64)
@@ -239,7 +239,7 @@ func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdType 处理 TYPE 命令
 func (s *Server) cmdType(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'TYPE' command")
+		conn.WriteError(errWrongArgs("TYPE"))
 		return
 	}
 	key := args[0]

@@ -142,7 +142,7 @@ func objectEncodingUnsafe(db *RedisDB, key string) (string, bool) {
 // cmdObject 处理 OBJECT 子命令。
 func (s *Server) cmdObject(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'OBJECT' command")
+		conn.WriteError(errWrongArgs("OBJECT"))
 		return
 	}
 	sub := args[0]
@@ -163,12 +163,12 @@ func (s *Server) cmdObject(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 	known := equalsIgnoreCase(sub, "ENCODING") || equalsIgnoreCase(sub, "REFCOUNT") ||
 		equalsIgnoreCase(sub, "IDLETIME") || equalsIgnoreCase(sub, "FREQ")
 	if !known {
-		conn.WriteError("ERR unknown subcommand '" + sub + "'. Try OBJECT HELP.")
+		conn.WriteError(errUnknownSubcommand(sub, "OBJECT"))
 		return
 	}
 	if len(args) != 2 {
 		// Redis 的参数个数报错精确到子命令，形如 'object|encoding'
-		conn.WriteError("ERR wrong number of arguments for 'object|" + lowerASCII(sub) + "' command")
+		conn.WriteError(errWrongArgs("OBJECT|" + sub))
 		return
 	}
 	key := args[1]
@@ -234,4 +234,18 @@ func lruIdleSeconds(entryClock uint32) uint32 {
 	}
 	// 时钟单位是 0.1 秒
 	return (now - entryClock) / 10
+}
+
+// errWrongArgs 生成参数个数错误。
+//
+// Redis 用的是**注册名**，一律小写；子命令写成 `parent|sub`（竖线，不是空格）。
+// 我们内部到处用大写命令名，直接拼进去会与真 Redis 差一个大小写——
+// 客户端库里按错误串做分支的并不少见，所以统一在这里转小写。
+func errWrongArgs(name string) string {
+	return "ERR wrong number of arguments for '" + lowerASCII(name) + "' command"
+}
+
+// errUnknownSubcommand 生成未知子命令错误。父命令名大写，子命令原样回显。
+func errUnknownSubcommand(sub, parent string) string {
+	return "ERR unknown subcommand '" + sub + "'. Try " + parent + " HELP."
 }

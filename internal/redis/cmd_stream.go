@@ -115,7 +115,7 @@ func trimStream(st *Stream, spec streamTrimSpec) (int, int64) {
 // cmdXAdd 处理 XADD key [NOMKSTREAM] [MAXLEN|MINID [=|~] n [LIMIT c]] <*|id> field value ...
 func (s *Server) cmdXAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 4 {
-		conn.WriteError("ERR wrong number of arguments for 'XADD' command")
+		conn.WriteError(errWrongArgs("XADD"))
 		return
 	}
 	key := args[0]
@@ -148,7 +148,7 @@ optLoop:
 	optEnd := i
 	fields := args[i+1:]
 	if len(fields) == 0 || len(fields)%2 != 0 {
-		conn.WriteError("ERR wrong number of arguments for 'XADD' command")
+		conn.WriteError(errWrongArgs("XADD"))
 		return
 	}
 
@@ -279,7 +279,7 @@ func (s *Server) cmdXRange(conn redcon.Conn, db *RedisDB, args []string, reverse
 		name = "XREVRANGE"
 	}
 	if len(args) != 3 && len(args) != 5 {
-		conn.WriteError("ERR wrong number of arguments for '" + name + "' command")
+		conn.WriteError(errWrongArgs(name))
 		return
 	}
 	// XREVRANGE 的参数顺序是 end start，与 XRANGE 相反
@@ -331,7 +331,7 @@ func (s *Server) cmdXRange(conn redcon.Conn, db *RedisDB, args []string, reverse
 // cmdXLen 处理 XLEN
 func (s *Server) cmdXLen(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'XLEN' command")
+		conn.WriteError(errWrongArgs("XLEN"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -355,7 +355,7 @@ func (s *Server) cmdXLen(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdXDel 处理 XDEL key id [id ...]
 func (s *Server) cmdXDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'XDEL' command")
+		conn.WriteError(errWrongArgs("XDEL"))
 		return
 	}
 	ids := make([]StreamID, 0, len(args)-1)
@@ -403,7 +403,7 @@ func (s *Server) cmdXDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdXTrim 处理 XTRIM key MAXLEN|MINID [=|~] threshold [LIMIT n]
 func (s *Server) cmdXTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'XTRIM' command")
+		conn.WriteError(errWrongArgs("XTRIM"))
 		return
 	}
 	if !equalsIgnoreCase(args[1], "MAXLEN") && !equalsIgnoreCase(args[1], "MINID") {
@@ -440,7 +440,7 @@ func (s *Server) cmdXTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // cmdXSetID 处理 XSETID key id [ENTRIESADDED n] [MAXDELETEDID id]
 func (s *Server) cmdXSetID(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'XSETID' command")
+		conn.WriteError(errWrongArgs("XSETID"))
 		return
 	}
 	id, ok := parseExactStreamID(args[1])

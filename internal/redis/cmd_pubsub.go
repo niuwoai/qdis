@@ -9,7 +9,7 @@ import (
 // cmdSubscribe 处理 SUBSCRIBE 命令
 func (s *Server) cmdSubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SUBSCRIBE' command")
+		conn.WriteError(errWrongArgs("SUBSCRIBE"))
 		return
 	}
 	sub := getSubscriber(conn)
@@ -27,7 +27,7 @@ func (s *Server) cmdSubscribe(conn redcon.Conn, tenant *TenantStore, args []stri
 // cmdPSubscribe 处理 PSUBSCRIBE 命令
 func (s *Server) cmdPSubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PSUBSCRIBE' command")
+		conn.WriteError(errWrongArgs("PSUBSCRIBE"))
 		return
 	}
 	sub := getSubscriber(conn)
@@ -111,7 +111,7 @@ func writeEmptyUnsubConfirm(conn redcon.Conn, kind string) {
 // cmdPublish 处理 PUBLISH 命令
 func (s *Server) cmdPublish(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'PUBLISH' command")
+		conn.WriteError(errWrongArgs("PUBLISH"))
 		return
 	}
 	conn.WriteInt(s.pubSub.Publish(getInstanceID(conn), args[0], args[1]))
@@ -120,7 +120,7 @@ func (s *Server) cmdPublish(conn redcon.Conn, tenant *TenantStore, args []string
 // cmdPubsub 处理 PUBSUB 子命令
 func (s *Server) cmdPubsub(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PUBSUB' command")
+		conn.WriteError(errWrongArgs("PUBSUB"))
 		return
 	}
 	instanceID := getInstanceID(conn)
@@ -146,7 +146,17 @@ func (s *Server) cmdPubsub(conn redcon.Conn, tenant *TenantStore, args []string)
 		}
 	case "NUMPAT":
 		conn.WriteInt(s.pubSub.NumPat(instanceID))
+	case "HELP":
+		writeSimpleHelp(conn, "PUBSUB", []string{
+			"CHANNELS [<pattern>]",
+			"    Return the currently active channels matching a <pattern> (default: '*').",
+			"NUMPAT",
+			"    Return number of subscriptions to patterns.",
+			"NUMSUB [<channel> ...]",
+			"    Return the number of subscribers for the specified channels, excluding",
+			"    pattern subscriptions(default: no channels).",
+		})
 	default:
-		conn.WriteError("ERR unknown subcommand '" + subCmd + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "PUBSUB"))
 	}
 }
