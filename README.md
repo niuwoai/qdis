@@ -7,7 +7,7 @@
 - ✅ 多租户隔离：每个 Redis 实例独立 keyspace
 - ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）
 - ✅ REST 控制 API：创建、删除、查询租户
-- ✅ RDB 持久化：JSON 格式快照
+- ✅ RDB 持久化：v2 二进制流快照（兼容读取 v1 JSON）
 - ✅ RESP 协议：兼容标准 Redis 客户端
 
 ## 快速开始
@@ -50,6 +50,7 @@ export PERSISTENCE_INTERVAL=5
 | REPLICA_OF | - | 非空即以从节点启动，值为主节点控制 API 地址（如 http://10.0.0.1:16380）|
 | MASTER_TOKEN | 同 CONTROL_TOKEN | 从节点访问主节点控制 API 的 token |
 | GO_MEMORY_LIMIT_BYTES | 0（不设置） | 进程级 Go 软内存上限，见「内存计量与容量规划」 |
+| GOGC | 100（Go 默认） | GC 目标百分比；50 属于内存优先压测档，2GB 实测会显著降低 RSS，但吞吐与 P99 代价较大，不建议未经压测直接用于生产 |
 
 安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
 NAT/负载均衡之后」的常见部署，直接暴露公网时应调低。详见
@@ -116,6 +117,7 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
     原样记录会让重放挑中另一个 key，或者在没数据时把重放线程挂死。
     `test/aof_replay_test.rb` 打死进程后按 AOF 恢复，逐项比对状态
 - **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SINTER, SUNION, SDIFF, SINTERCARD, SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SPOP, SRANDMEMBER, SMOVE, SSCAN
+  - `SINTERCARD` 直接从最小集合统计交集，不物化结果；`LIMIT` 命中后立即停止
 - **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
   ZREVRANGEBYLEX, ZRANGESTORE, ZREM, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX,
   ZCARD, ZSCORE, ZMSCORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK, ZINCRBY, ZRANDMEMBER,
@@ -157,9 +159,10 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
   - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
   - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
-  - 编译产物按 SHA 缓存复用，同一份脚本只解析编译一次；实测比未缓存时快 11~18 倍，
-    与真 Redis 的差距在 1.1~1.4 倍。剩下的差距来自 gopher-lua 解释器本身比 C Lua 慢，
-    这是纯 Go 部署的既定代价
+  - 编译产物按 SHA 缓存复用，同一份脚本只解析编译一次。实测端到端比缓存前快 4~6.7 倍，
+    与真 Redis 的差距从慢 7.6~10.8 倍收窄到慢 1.6~1.9 倍（`redis-benchmark -P 16`，
+    暴露纯服务端 CPU）；普通不带流水线的用法下往返时延占主导，只慢约 1.25 倍。
+    剩下的差距来自 gopher-lua 解释器本身比 C Lua 慢，这是纯 Go 部署的既定代价
 - **对象内省与转储**：OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP, DUMP, RESTORE
   - `OBJECT ENCODING` 返回 Redis 的编码名（listpack / hashtable / skiplist /
     intset / embstr / raw …），门限取 Redis 的默认配置。**但我们的内部结构
@@ -199,6 +202,10 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   一致，但值本身是 qlite 私有的序列化。要互通就得把 Redis 整套 RDB 值编码
   实现一遍，而我们的内部结构本来就不同。同实例、qlite 集群内的搬迁不受影响，
   跨到真 Redis 需按业务重建。
+- **v2 RDB 已按原始字节保存任意 Redis 字符串**：key/value、集合成员及
+  Stream 内嵌字段都不经过 UTF-8 转码，并以 CRC64 检查完整性。旧 v1 JSON
+  快照仍可读取并在下次保存时迁移；但旧文件里已经被 JSON 替换掉的非法 UTF-8
+  字节无法事后还原。
 - **`SMEMBERS` / `HGETALL` 的返回顺序与 Redis 不同**：Redis 的小集合走 listpack
   恰好保持插入序，我们用 Go map 是随机序。Redis 文档把这两者的顺序定义为
   「未指定」，依赖它本来就不安全，但从 Redis 迁移过来时值得留意。
@@ -237,6 +244,19 @@ export GO_MEMORY_LIMIT_BYTES=2147483648
 
 设了之后，Go 运行时会在接近上限时加大回收力度（内存压力转成 CPU 开销），
 而不是等着被 OOM killer 杀掉。
+
+rc6 完整报告补充了 256B、50 连接、2 客户端线程的 P=16 对拍：QLite
+SET/GET 为 1,109,385/1,175,641 req/s，分别达到 Redis 7.2.5 的
+116.8%/105.9%。这里 P=16 表示每连接的 Pipeline 深度，不是 16 个线程。
+
+同机 95 万个 3-byte key 对拍中，QLite RSS 增量为 151.14MiB，
+Redis 7.2.5 为 105.30MiB，放大率已由 rc4 的 1.88x 收敛至 1.435x
+（rc3 为 2.98x）。970,000 × 2KiB 原始二进制值的 RDB v2 重载耗时由
+12.983 秒降到 2.627 秒，峰值 RSS 由 3.91GiB 降到 2.04GiB；dump 峰值
+只比稳态高 169.36MiB。P=1 长跑仍为 Redis 的 62.8%/67.5%，是下一轮明确
+目标。完整参数、延迟与重载结果可通过
+[`test/perf_optimization_test.rb`](test/perf_optimization_test.rb) 复跑，或查看
+[`reports/perf-optimization-1.15.0-rc6.md`](reports/perf-optimization-1.15.0-rc6.md)。
 
 ## REST API
 
@@ -286,10 +306,13 @@ Go 单元测试：
 
 ```bash
 go test -race ./...
+
+# 交集计数性能回归（旧物化路径与只计数路径同机对比）
+go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 ```
 
 ## 版本
 
-当前版本：1.15.0-rc1
+当前版本：1.15.0-rc6
 
 详见 [CHANGELOG.md](CHANGELOG.md)

@@ -61,10 +61,12 @@ func parseZSetOpArgs(cmdName string, args []string, allowWeights, allowWithScore
 		return spec, errMsgSyntax
 	}
 	spec.keys = args[1 : 1+numKeys]
-	// 默认权重全为 1
-	spec.weights = make([]float64, numKeys)
-	for i := range spec.weights {
-		spec.weights[i] = 1
+	if allowWeights {
+		// 只有 ZUNION/ZINTER 需要权重。ZDIFF/ZINTERCARD 不分配这块切片。
+		spec.weights = make([]float64, numKeys)
+		for i := range spec.weights {
+			spec.weights[i] = 1
+		}
 	}
 
 	for i := 1 + numKeys; i < len(args); i++ {
@@ -320,16 +322,115 @@ func (s *Server) cmdZInterCard(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	result, e := zsetAlgebra(db, zsetOpInter, spec)
+	n, e := db.zinterCard(spec.keys, spec.limit)
 	if e != "" {
 		conn.WriteError(e)
 		return
 	}
-	n := len(result)
-	if spec.limit > 0 && n > spec.limit {
-		n = spec.limit
-	}
 	conn.WriteInt(n)
+}
+
+// zinterCard 直接统计 set/zset 交集大小，不把各输入转换成 map[member]score，
+// 也不物化交集结果。ZINTERCARD 不返回分值，构造那些中间对象纯属白忙。
+//
+// 做法与 SINTERCARD 相同：选成员最少的源遍历，对其余源做 O(1) 成员查询；
+// LIMIT 命中后立即停止。所有源必须先完成类型校验，不能因为前面遇到空 key
+// 就漏掉后面的 WRONGTYPE。
+func (db *RedisDB) zinterCard(keys []string, limit int) (int, string) {
+	var inlineSources [8]zinterCardSource
+	sources := inlineSources[:0]
+	if len(keys) <= len(inlineSources) {
+		sources = inlineSources[:len(keys)]
+	} else {
+		sources = make([]zinterCardSource, len(keys))
+	}
+	hasEmpty := false
+	for i, key := range keys {
+		e, exists := db.entries[key]
+		if !exists || db.keyExpiredNowUnsafe(key) {
+			hasEmpty = true
+			continue
+		}
+		switch e.valueType() {
+		case TypeSet:
+			sources[i].set = e.obj.(map[string]struct{})
+		case TypeZSet:
+			sources[i].zset = e.obj.(*SortedSet)
+		default:
+			return 0, ErrMsgWrongType
+		}
+		if sources[i].len() == 0 {
+			hasEmpty = true
+		}
+	}
+	if len(sources) == 0 || hasEmpty {
+		return 0, ""
+	}
+
+	smallest := 0
+	for i := 1; i < len(sources); i++ {
+		if sources[i].len() < sources[smallest].len() {
+			smallest = i
+		}
+	}
+
+	return countZInterSources(sources, smallest, limit), ""
+}
+
+type zinterCardSource struct {
+	set  map[string]struct{}
+	zset *SortedSet
+}
+
+func (s zinterCardSource) len() int {
+	if s.set != nil {
+		return len(s.set)
+	}
+	return s.zset.Len()
+}
+
+func (s zinterCardSource) contains(member string) bool {
+	if s.set != nil {
+		_, exists := s.set[member]
+		return exists
+	}
+	_, exists := s.zset.Score(member)
+	return exists
+}
+
+func countZInterSources(sources []zinterCardSource, smallest, limit int) int {
+	count := 0
+	if sources[smallest].set != nil {
+		for member := range sources[smallest].set {
+			if !zinterMemberInAllSources(sources, smallest, member) {
+				continue
+			}
+			count++
+			if limit > 0 && count >= limit {
+				return count
+			}
+		}
+		return count
+	}
+	for member := range sources[smallest].zset.dict {
+		if !zinterMemberInAllSources(sources, smallest, member) {
+			continue
+		}
+		count++
+		if limit > 0 && count >= limit {
+			return count
+		}
+	}
+	return count
+}
+
+func zinterMemberInAllSources(sources []zinterCardSource, smallest int, member string) bool {
+	for i := range sources {
+		if i != smallest && !sources[i].contains(member) {
+			return false
+		}
+	}
+	return true
 }
 
 // cmdZRangeStore 处理 ZRANGESTORE dst src min max [BYSCORE|BYLEX] [REV] [LIMIT o c]

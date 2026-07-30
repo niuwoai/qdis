@@ -233,10 +233,11 @@ func TestEvictionKeepsIndexesConsistent(t *testing.T) {
 	if len(db.order) != len(db.entries) {
 		t.Fatalf("索引长度不一致：entries=%d order=%d", len(db.entries), len(db.order))
 	}
-	for pos, key := range db.order {
+	for pos := range db.order {
+		key := db.orderKeyUnsafe(pos)
 		e, ok := db.entries[key]
-		if ok && int(e.pos) != pos {
-			t.Fatalf("key %s 的反向索引错位：order 下标 %d，entry.pos %d", key, pos, e.pos)
+		if ok && e.position() != pos {
+			t.Fatalf("key %s 的反向索引错位：order 下标 %d，entry.position %d", key, pos, e.position())
 		}
 		if !ok {
 			t.Fatalf("索引里残留已淘汰的 key: %s", key)

@@ -86,7 +86,7 @@ func (s *Server) cmdPersist(conn redcon.Conn, db *RedisDB, args []string) {
 	defer db.tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(key)
 	e, exists := db.entries[key]
-	if !exists || e.expireAt == 0 {
+	if !exists || !e.hasTTL() {
 		conn.WriteInt(0)
 		return
 	}
@@ -102,10 +102,10 @@ func expireTimeReply(conn redcon.Conn, db *RedisDB, key string, toUnit func(nano
 	switch {
 	case !exists:
 		conn.WriteInt(-2)
-	case e.expireAt == 0:
+	case !e.hasTTL():
 		conn.WriteInt(-1)
 	default:
-		conn.WriteInt64(toUnit(e.expireAt))
+		conn.WriteInt64(toUnit(db.ttlKeys[key]))
 	}
 }
 
@@ -139,12 +139,13 @@ func (db *RedisDB) renameEntryUnsafe(src, dst string) {
 	}
 	e := db.entries[src]
 	delete(db.entries, src)
-	if e.expireAt != 0 {
+	if e.hasTTL() {
+		expireAt := db.ttlKeys[src]
 		delete(db.ttlKeys, src)
-		db.ttlKeys[dst] = struct{}{}
+		db.ttlKeys[dst] = expireAt
 	}
 	// 迭代索引换名：下标不变，只改 order 里的名字
-	db.order[e.pos] = dst
+	db.setOrderKeyUnsafe(e.position(), dst)
 	db.entries[dst] = e
 	db.tenant.usedBytes += keyBaseSize(dst) - keyBaseSize(src)
 	if db.tenant.usedBytes < 0 {
@@ -194,7 +195,7 @@ func (s *Server) cmdRenameNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 // cloneValue 深拷贝一个条目的值。COPY 必须深拷贝：
 // 两个 key 共享同一个容器指针的话，改一个会污染另一个。
 func cloneValue(e *entry) (str string, obj any) {
-	switch e.typ {
+	switch e.valueType() {
 	case TypeString:
 		// 必须复制：两个 entry 共享一块 buffer 时，各自 append 会写到同一个
 		// 下标上互相踩掉（见 entry.buf 的不变式第 2 条）
@@ -294,6 +295,10 @@ func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteInt(0)
 		return
 	}
+	expireAt := int64(0)
+	if e.hasTTL() {
+		expireAt = db.ttlKeys[src]
+	}
 	if _, dstExists := db.entries[dst]; dstExists && !replace {
 		conn.WriteInt(0)
 		return
@@ -310,12 +315,14 @@ func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		db.deleteKeyUnsafe(dst)
 	}
 	str, obj := cloneValue(e)
-	ne := db.setKeyTypeUnsafe(dst, e.typ)
+	ne := db.setKeyTypeUnsafe(dst, e.valueType())
 	ne.buf, ne.obj = exactBytes(str), obj
 	// 值的成本记账（setKeyTypeUnsafe 只记了 key 固定成本）
 	tenant.usedBytes += newSize - keyBaseSize(dst)
-	if e.expireAt != 0 {
-		db.setTTLUnsafe(dst, time.Unix(0, e.expireAt))
+	if expireAt != 0 {
+		// newSize 已含 TTL 固定成本，这里只恢复索引与标志，不能再重复收费。
+		ne.setHasTTL(true)
+		db.ttlKeys[dst] = expireAt
 	}
 	conn.WriteInt(1)
 }
@@ -358,7 +365,7 @@ func (s *Server) cmdRandomKey(conn redcon.Conn, db *RedisDB, args []string) {
 	now := time.Now().UnixNano()
 	// 抽样跳过已过期的 key；连续命中过期视作运气不好，放弃而不是 O(N) 扫描
 	for i := 0; i < 16; i++ {
-		key := db.order[rand.Intn(total)]
+		key := db.orderKeyUnsafe(rand.Intn(total))
 		if !db.isKeyExpiredUnsafe(key, now) {
 			conn.WriteBulkString(key)
 			return
@@ -375,8 +382,11 @@ func (db *RedisDB) flushDBUnsafe() int {
 		freed += db.estimateEntryMemoryUnsafe(key, e)
 	}
 	db.entries = make(map[string]*entry)
-	db.ttlKeys = make(map[string]struct{})
+	db.ttlKeys = make(map[string]int64)
 	db.order = nil
+	db.orderKeyLens = nil
+	db.longOrderKeyLens = nil
+	db.tinyValues = nil
 	db.tenant.usedBytes -= freed
 	if db.tenant.usedBytes < 0 {
 		db.tenant.usedBytes = 0

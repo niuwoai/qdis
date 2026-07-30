@@ -56,7 +56,7 @@ func objectEncodingUnsafe(db *RedisDB, key string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	switch e.typ {
+	switch e.valueType() {
 	case TypeString:
 		switch {
 		case isIntegerString(string(e.buf)):

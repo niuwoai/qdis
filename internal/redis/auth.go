@@ -15,7 +15,6 @@ type connCtx struct {
 	subscribed    bool        // 是否处于 Pub/Sub 订阅模式
 	remoteAddr    string      // 用于安全模块（连接关闭时减计数）
 	selectedDB    int         // 当前选中的数据库 0-15
-	responseMu    sync.Mutex  // 确保同一连接上的响应按命令顺序发送（redcon 多线程）
 	sub           *subscriber // 非 nil 表示连接已被订阅循环接管
 	tx            *txState    // 事务状态，首次用到 MULTI/WATCH 时创建
 	id            int         // 连接序号，供 CLIENT ID / HELLO 返回

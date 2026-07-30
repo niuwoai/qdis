@@ -71,6 +71,9 @@ type TenantStore struct {
 
 // NewTenantStore 创建新的租户存储
 func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) *TenantStore {
+	// TenantStore 也可在包外单独构造；同步一次限流时钟，避免没有 manager
+	// collector 的短生命周期用法从零秒窗口起步。
+	startRateClock()
 	ts := &TenantStore{
 		InstanceID: instanceID,
 		Password:   password,
@@ -202,18 +205,37 @@ type TenantManager struct {
 	mu      sync.RWMutex
 	tenants map[string]*TenantStore
 
+	// tenantIndex 是只读快照，供每条 Redis 命令的租户查找使用。
+	// 租户增删/恢复属于低频控制面操作，发布时复制一次 map；数据面因此
+	// 只做 atomic load + map lookup，不再让所有连接争抢同一把 RWMutex。
+	tenantIndex atomic.Pointer[tenantIndex]
+
 	collector *expirationCollector
 }
+
+type tenantIndex map[string]*TenantStore
 
 // NewTenantManager 创建租户管理器并启动全局过期回收器。
 // 调用方应在退出前调用 Close 停止回收 goroutine。
 func NewTenantManager() *TenantManager {
+	startRateClock()
 	tm := &TenantManager{
 		tenants: make(map[string]*TenantStore),
 	}
+	tm.publishTenantIndexUnsafe()
 	tm.collector = newExpirationCollector(tm)
 	tm.collector.start()
 	return tm
+}
+
+// publishTenantIndexUnsafe 发布当前租户表的不可变副本。调用方必须持有 tm.mu
+// 写锁，或像构造函数一样尚未把 tm 暴露给其他 goroutine。
+func (tm *TenantManager) publishTenantIndexUnsafe() {
+	index := make(tenantIndex, len(tm.tenants))
+	for id, tenant := range tm.tenants {
+		index[id] = tenant
+	}
+	tm.tenantIndex.Store(&index)
 }
 
 // Close 停止后台过期回收，供进程退出时调用。
@@ -233,15 +255,17 @@ func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit i
 	}
 
 	tm.tenants[instanceID] = NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	tm.publishTenantIndexUnsafe()
 	return nil
 }
 
 // GetTenant 获取租户
 func (tm *TenantManager) GetTenant(instanceID string) (*TenantStore, error) {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-
-	tenant, exists := tm.tenants[instanceID]
+	index := tm.tenantIndex.Load()
+	if index == nil {
+		return nil, ErrTenantNotFound
+	}
+	tenant, exists := (*index)[instanceID]
 	if !exists {
 		return nil, ErrTenantNotFound
 	}
@@ -257,6 +281,7 @@ func (tm *TenantManager) DeleteTenant(instanceID string) error {
 		return ErrTenantNotFound
 	}
 	delete(tm.tenants, instanceID)
+	tm.publishTenantIndexUnsafe()
 	return nil
 }
 
@@ -306,6 +331,7 @@ func (tm *TenantManager) SetTenant(tenant *TenantStore) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	tm.tenants[tenant.InstanceID] = tenant
+	tm.publishTenantIndexUnsafe()
 }
 
 // Lock 锁定租户（用于持久化）

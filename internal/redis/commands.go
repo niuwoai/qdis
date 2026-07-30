@@ -396,6 +396,27 @@ var commandNames = func() map[string]string {
 // ——因此它可以被 AOF、事务队列等任何地方长期持有。
 // 返回 ok=false 表示不是已知命令，调用方自行走分配路径拿大写名用于报错。
 func canonicalCommand(raw []byte) (string, bool) {
+	// 官方基准与绝大多数业务流量都由 GET/SET 构成。先按字节匹配这两条，
+	// 避免为了三个字节构造栈缓冲并做一次哈希表查询。
+	if len(raw) == 3 {
+		a, b, c := raw[0], raw[1], raw[2]
+		if 'a' <= a && a <= 'z' {
+			a -= 'a' - 'A'
+		}
+		if 'a' <= b && b <= 'z' {
+			b -= 'a' - 'A'
+		}
+		if 'a' <= c && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		switch {
+		case a == 'G' && b == 'E' && c == 'T':
+			return "GET", true
+		case a == 'S' && b == 'E' && c == 'T':
+			return "SET", true
+		}
+	}
+
 	// 最长的已知命令是 PUNSUBSCRIBE（12 字节），24 足够并留出余量
 	if len(raw) == 0 || len(raw) > 24 {
 		return "", false

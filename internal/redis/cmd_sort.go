@@ -128,7 +128,7 @@ func (db *RedisDB) sortSourceUnsafe(conn redcon.Conn, key string) (items []strin
 	if !exists || db.keyExpiredNowUnsafe(key) {
 		return nil, false, true
 	}
-	switch e.typ {
+	switch e.valueType() {
 	case TypeList:
 		l, _ := db.listVal(key)
 		return l.ToSlice(), false, true
@@ -186,7 +186,7 @@ func (db *RedisDB) lookupPatternUnsafe(pattern, element string) (string, bool) {
 		return v, has
 	}
 	// 非 hash 模式只认 string；对 list/set 等类型 Redis 也是当作查不到
-	if e, exists := db.entries[key]; !exists || e.typ != TypeString {
+	if e, exists := db.entries[key]; !exists || e.valueType() != TypeString {
 		return "", false
 	}
 	return db.stringVal(key)

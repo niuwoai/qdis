@@ -208,12 +208,12 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 
 	for i := 0; i < evictionSampleSize; i++ {
 		pos := rand.Intn(total)
-		key := db.order[pos]
+		key := db.orderKeyUnsafe(pos)
 		e, ok := db.entries[key]
 		if !ok {
 			continue
 		}
-		if policy.volatileOnly() && e.expireAt == 0 {
+		if policy.volatileOnly() && !e.hasTTL() {
 			continue
 		}
 
@@ -224,7 +224,7 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 			score = int64(e.lru)
 		case EvictVolatileTTL:
 			// 越早过期越该淘汰
-			score = e.expireAt
+			score = db.ttlKeys[key]
 		default: // random 系列
 			score = int64(rand.Int31())
 		}

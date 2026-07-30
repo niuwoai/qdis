@@ -29,22 +29,75 @@ type entry struct {
 	//     （SET/SETRANGE/SETBIT/INCR/BITOP/PFADD…）一律换一块新 buffer，
 	//     只有 APPEND 允许在原 buffer 上向后追加。append 只写 len 之后的位置，
 	//     因此更早读到的切片覆盖的那段永远是它当时看到的内容。
-	//  2. 一块 buffer 只能被一个 entry 引用。COPY/RESTORE 这类会产生第二个
-	//     entry 的操作必须复制——否则两个 entry 各自 append 会写到同一个
-	//     下标上，互相踩掉对方的数据。
+	//  2. 有剩余容量的可增长 buffer 只能被一个 entry 引用。通过 SET 写入的
+	//     小值若 cap==len，则允许多个 entry 共享这块只读初始值；第一次 APPEND
+	//     必然重新分配并脱离共享 backing。COPY/RESTORE 仍复制，避免把未来新增
+	//     的非 append 写路径建立在隐含共享规则上。
 	//
 	// 破坏任一条都会造成「读出来的值悄悄变了」这类最难查的 bug，
 	// TestStringBufferAliasing 专门盯这两条。
 	buf []byte
 	obj any // 集合类容器：map[string]string / *List / map[string]struct{} / *SortedSet / *Stream
 
-	expireAt int64  // 过期时刻 UnixNano；0 表示无 TTL
-	pos      int32  // 在 order 切片中的下标（SCAN 游标与淘汰抽样用）
-	lru      uint32 // 最近访问时钟（LRU 淘汰用）
+	// meta 把 order 下标、值类型与 TTL 标志压在一个 uint32 内：
+	//   bits  0..27: order 下标（单 DB 最多约 2.68 亿 key）
+	//   bits 28..30: valueType
+	//   bit       31: 是否存在 TTL
+	//
+	// 过期时刻本身放在 ttlKeys 的 value 中；这张索引本来就只为 TTL key
+	// 存在。这样默认 key 不再为永远为零的 expireAt 支付 8 字节，entry 从
+	// 64B 降到 48B，同时保留完整的 32 位 LRU 时钟和类型安全的 obj。
+	meta uint32
+	lru  uint32 // 最近访问时钟（LRU 淘汰与 OBJECT IDLETIME 用）
+}
 
-	// typ 保留字符串形式而非枚举：值必然是 TypeXxx 常量之一（interned），
-	// 相等比较走指针快路径，而 TYPE 命令、持久化、30 处调用点无需转换。
-	typ string
+const (
+	entryPositionBits = 28
+	entryPositionMask = uint32(1<<entryPositionBits - 1)
+	entryTypeShift    = entryPositionBits
+	entryTypeMask     = uint32(0x7 << entryTypeShift)
+	entryHasTTLMask   = uint32(1 << 31)
+)
+
+func newEntry(position int, typ valueType, lru uint32) *entry {
+	e := &entry{lru: lru}
+	e.setPosition(position)
+	e.setType(typ)
+	return e
+}
+
+func (e *entry) position() int {
+	return int(e.meta & entryPositionMask)
+}
+
+func (e *entry) setPosition(position int) {
+	if position < 0 || uint64(position) > uint64(entryPositionMask) {
+		panic("redis: per-DB key count exceeds compact entry position limit")
+	}
+	e.meta = e.meta&^entryPositionMask | uint32(position)
+}
+
+func (e *entry) valueType() valueType {
+	return valueType((e.meta & entryTypeMask) >> entryTypeShift)
+}
+
+func (e *entry) setType(typ valueType) {
+	if typ > valueType(entryTypeMask>>entryTypeShift) {
+		panic("redis: invalid compact entry value type")
+	}
+	e.meta = e.meta&^entryTypeMask | uint32(typ)<<entryTypeShift
+}
+
+func (e *entry) hasTTL() bool {
+	return e.meta&entryHasTTLMask != 0
+}
+
+func (e *entry) setHasTTL(hasTTL bool) {
+	if hasTTL {
+		e.meta |= entryHasTTLMask
+		return
+	}
+	e.meta &^= entryHasTTLMask
 }
 
 // RedisDB 单个逻辑数据库（keyspace）
@@ -52,15 +105,26 @@ type RedisDB struct {
 	tenant *TenantStore
 	index  int // 所属逻辑库编号 0-15
 
-	// entries 是唯一的 keyspace 存储；order 与之配套，保存 key 的迭代顺序
-	//（游标即下标），entry.pos 是反向索引，删除靠尾元素填洞保持 O(1)。
+	// entries 是唯一的 keyspace 存储；order 与之配套，保存 key backing 的
+	// 指针，orderKeyLens 保存常见短 key 的长度。相比 []string 的 16 B/槽，
+	// 两条紧凑切片合计约 9 B/key；长度超过 254 B 才进入稀疏 side map。
+	// entry.position() 是反向索引，删除靠尾元素填洞保持 O(1)。
 	entries map[string]*entry
-	order   []string
+	order   []*byte
 
-	// ttlKeys 是带 TTL 条目的索引，仅供后台过期回收器抽样使用——
+	orderKeyLens     []uint8
+	longOrderKeyLens map[int]int
+
+	// ttlKeys 保存带 TTL 条目的绝对过期时刻（UnixNano），并供后台过期
+	// 回收器抽样使用——
 	// 没有它，低 TTL 密度的 keyspace 每轮抽样都要 O(N) 扫过全部条目。
 	// 只在 TTL 状态转换时维护（Redis 的独立 expires 字典同理）。
-	ttlKeys map[string]struct{}
+	ttlKeys map[string]int64
+
+	// tinyValues 对高重复的小字符串值做有界 canonicalization。缓存里的字符串
+	// 只通过 cap==len 的只读切片交给 entry；APPEND 第一次写时必然 copy-on-write。
+	// 它按逻辑库隔离且有硬上限，不会跨租户共享或无界保留用户数据。
+	tinyValues map[string]string
 }
 
 // newRedisDB 创建新的逻辑数据库
@@ -69,7 +133,7 @@ func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 		tenant:  tenant,
 		index:   index,
 		entries: make(map[string]*entry),
-		ttlKeys: make(map[string]struct{}),
+		ttlKeys: make(map[string]int64),
 	}
 }
 
@@ -80,7 +144,7 @@ func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 // stringVal 返回值的**副本**。需要长期持有、放进结果集合、或存进另一个 entry
 // 的场合用它——拿走的是一份独立的字符串，不受后续 APPEND 影响。
 func (db *RedisDB) stringVal(key string) (string, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeString {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeString {
 		return string(e.buf), true
 	}
 	return "", false
@@ -93,42 +157,42 @@ func (db *RedisDB) stringVal(key string) (string, bool) {
 // entry 的值——见 entry.buf 上的不变式第 2 条。
 // 大值上这个零拷贝很关键：BITCOUNT 扫一个 512MB 的位图不该先复制一遍。
 func (db *RedisDB) stringBytes(key string) ([]byte, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeString {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeString {
 		return e.buf, true
 	}
 	return nil, false
 }
 
 func (db *RedisDB) hashVal(key string) (map[string]string, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeHash {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeHash {
 		return e.obj.(map[string]string), true
 	}
 	return nil, false
 }
 
 func (db *RedisDB) listVal(key string) (*List, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeList {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeList {
 		return e.obj.(*List), true
 	}
 	return nil, false
 }
 
 func (db *RedisDB) setVal(key string) (map[string]struct{}, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeSet {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeSet {
 		return e.obj.(map[string]struct{}), true
 	}
 	return nil, false
 }
 
 func (db *RedisDB) zsetVal(key string) (*SortedSet, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeZSet {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeZSet {
 		return e.obj.(*SortedSet), true
 	}
 	return nil, false
 }
 
 func (db *RedisDB) streamVal(key string) (*Stream, bool) {
-	if e, ok := db.entries[key]; ok && e.typ == TypeStream {
+	if e, ok := db.entries[key]; ok && e.valueType() == TypeStream {
 		return e.obj.(*Stream), true
 	}
 	return nil, false
@@ -154,14 +218,17 @@ func (db *RedisDB) DeleteKey(key string) bool {
 // 调用方必须已持有 tenant 锁。
 func (db *RedisDB) keyExpiredNowUnsafe(key string) bool {
 	e, ok := db.entries[key]
-	return ok && e.expireAt != 0 && time.Now().UnixNano() > e.expireAt
+	if !ok || !e.hasTTL() {
+		return false
+	}
+	return time.Now().UnixNano() > db.ttlKeys[key]
 }
 
 // isKeyExpiredUnsafe 检查键是否过期，调用方必须已持有 tenant 锁。
 // 批量遍历场景用它共享一次取时；单 key 场景请用 keyExpiredNowUnsafe。
 func (db *RedisDB) isKeyExpiredUnsafe(key string, nowNano int64) bool {
 	e, ok := db.entries[key]
-	return ok && e.expireAt != 0 && nowNano > e.expireAt
+	return ok && e.hasTTL() && nowNano > db.ttlKeys[key]
 }
 
 // estimateEntryMemoryUnsafe 估算一个条目的完整内存占用，
@@ -170,11 +237,11 @@ func (db *RedisDB) isKeyExpiredUnsafe(key string, nowNano int64) bool {
 // 调用方必须已持有 tenant 锁。
 func (db *RedisDB) estimateEntryMemoryUnsafe(key string, e *entry) int64 {
 	size := keyBaseSize(key)
-	if e.expireAt != 0 {
+	if e.hasTTL() {
 		size += ttlOverheadBytes
 	}
 
-	switch e.typ {
+	switch e.valueType() {
 	case TypeString:
 		size += stringBufSize(e.buf)
 	case TypeHash:
@@ -209,7 +276,7 @@ func (db *RedisDB) deleteKeyUnsafe(key string) bool {
 	}
 	freedBytes := db.estimateEntryMemoryUnsafe(key, e)
 	delete(db.entries, key)
-	if e.expireAt != 0 {
+	if e.hasTTL() {
 		delete(db.ttlKeys, key)
 	}
 	db.unlinkKeyOrderUnsafe(e)
@@ -232,8 +299,8 @@ func (db *RedisDB) cleanExpiredKeysUnsafe() {
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
 	now := time.Now().UnixNano()
-	for key, e := range db.entries {
-		if e.expireAt != 0 && now > e.expireAt {
+	for key, expireAt := range db.ttlKeys {
+		if now > expireAt {
 			db.deleteKeyUnsafe(key)
 		}
 	}
@@ -241,15 +308,14 @@ func (db *RedisDB) cleanExpiredKeysUnsafe() {
 
 // ── 持久化访问器 ─────────────────────────────────────────────────
 //
-// RDB 代码仍按「按类型分表」的旧格式工作，这里在边界上做合成与还原，
-// 让存储层重构完全不触碰持久化实现。合成在 Dump 时各做一次分配，
-// 快照本来就是低频重操作，这点开销无关紧要。
+// RDB 的加载格式仍按「按类型分表」工作，这里在边界上做合成与还原；
+// Dump 则通过 VisitForPersistence 逐条访问并流式编码，避免完整物化。
 // 调用方需持有 tenant 锁。
 
 func (db *RedisDB) GetKeys() map[string]string {
 	m := make(map[string]string, len(db.entries))
 	for k, e := range db.entries {
-		m[k] = e.typ
+		m[k] = e.valueType().String()
 	}
 	return m
 }
@@ -257,7 +323,7 @@ func (db *RedisDB) GetKeys() map[string]string {
 func (db *RedisDB) GetStringKeys() map[string]string {
 	m := make(map[string]string)
 	for k, e := range db.entries {
-		if e.typ == TypeString {
+		if e.valueType() == TypeString {
 			m[k] = string(e.buf)
 		}
 	}
@@ -267,7 +333,7 @@ func (db *RedisDB) GetStringKeys() map[string]string {
 func (db *RedisDB) GetHashKeys() map[string]map[string]string {
 	m := make(map[string]map[string]string)
 	for k, e := range db.entries {
-		if e.typ == TypeHash {
+		if e.valueType() == TypeHash {
 			m[k] = e.obj.(map[string]string)
 		}
 	}
@@ -277,7 +343,7 @@ func (db *RedisDB) GetHashKeys() map[string]map[string]string {
 func (db *RedisDB) GetListKeys() map[string]*List {
 	m := make(map[string]*List)
 	for k, e := range db.entries {
-		if e.typ == TypeList {
+		if e.valueType() == TypeList {
 			m[k] = e.obj.(*List)
 		}
 	}
@@ -287,7 +353,7 @@ func (db *RedisDB) GetListKeys() map[string]*List {
 func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} {
 	m := make(map[string]map[string]struct{})
 	for k, e := range db.entries {
-		if e.typ == TypeSet {
+		if e.valueType() == TypeSet {
 			m[k] = e.obj.(map[string]struct{})
 		}
 	}
@@ -297,7 +363,7 @@ func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} {
 func (db *RedisDB) GetSortedsetKeys() map[string]*SortedSet {
 	m := make(map[string]*SortedSet)
 	for k, e := range db.entries {
-		if e.typ == TypeZSet {
+		if e.valueType() == TypeZSet {
 			m[k] = e.obj.(*SortedSet)
 		}
 	}
@@ -307,7 +373,7 @@ func (db *RedisDB) GetSortedsetKeys() map[string]*SortedSet {
 func (db *RedisDB) GetStreamKeys() map[string]*Stream {
 	m := make(map[string]*Stream)
 	for k, e := range db.entries {
-		if e.typ == TypeStream {
+		if e.valueType() == TypeStream {
 			m[k] = e.obj.(*Stream)
 		}
 	}
@@ -315,39 +381,185 @@ func (db *RedisDB) GetStreamKeys() map[string]*Stream {
 }
 
 func (db *RedisDB) GetTTL() map[string]time.Time {
-	m := make(map[string]time.Time)
-	for k, e := range db.entries {
-		if e.expireAt != 0 {
-			m[k] = time.Unix(0, e.expireAt)
-		}
+	m := make(map[string]time.Time, len(db.ttlKeys))
+	for key, expireAt := range db.ttlKeys {
+		m[key] = time.Unix(0, expireAt)
 	}
 	return m
+}
+
+// PersistenceEntry 是流式快照访问器暴露的只读条目视图。
+//
+// VisitForPersistence 的调用方必须在回调返回前复制 Hash/List/Set/ZSet/Stream
+// 这类可变容器；StringBytes 遵守 entry.buf 的不可变前缀约定，可以由快照在
+// 释放租户读锁后继续引用。这样 RDB 不必再把大字符串 keyspace 深拷贝一遍。
+type PersistenceEntry struct {
+	Key              string
+	Type             string
+	StringBytes      []byte
+	Hash             map[string]string
+	List             *List
+	Set              map[string]struct{}
+	ZSet             *SortedSet
+	Stream           *Stream
+	ExpireAtUnixNano int64
+}
+
+// VisitForPersistence 在已持有租户锁的前提下遍历数据库。
+//
+// 它只负责暴露 entry 的当前视图，不分配按类型的临时 map。可变容器只在回调
+// 期间有效；StringBytes 的生命周期见 PersistenceEntry 注释。
+func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) {
+	for key, e := range db.entries {
+		expireAt := int64(0)
+		if e.hasTTL() {
+			expireAt = db.ttlKeys[key]
+		}
+		item := PersistenceEntry{
+			Key:              key,
+			Type:             e.valueType().String(),
+			ExpireAtUnixNano: expireAt,
+		}
+		switch e.valueType() {
+		case TypeString:
+			item.StringBytes = e.buf
+		case TypeHash:
+			item.Hash = e.obj.(map[string]string)
+		case TypeList:
+			item.List = e.obj.(*List)
+		case TypeSet:
+			item.Set = e.obj.(map[string]struct{})
+		case TypeZSet:
+			item.ZSet = e.obj.(*SortedSet)
+		case TypeStream:
+			item.Stream = e.obj.(*Stream)
+		}
+		visit(item)
+	}
+}
+
+// ResetForPersistence 清空当前逻辑库，并按预期 key 数预分配最终 keyspace。
+//
+// 仅供持久化恢复使用，调用方必须持有 tenant 写锁。与旧的 SetKeys 不同，
+// 它不要求先物化一张 key->type 临时表；流式解码器可以随后逐条调用
+// LoadEntryForPersistence，把峰值临时内存限制在当前一条记录内。
+func (db *RedisDB) ResetForPersistence(expectedKeys int) {
+	for key, e := range db.entries {
+		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e)
+	}
+	if db.tenant.usedBytes < 0 {
+		db.tenant.usedBytes = 0
+	}
+	if expectedKeys < 0 {
+		expectedKeys = 0
+	}
+	db.entries = make(map[string]*entry, expectedKeys)
+	db.order = make([]*byte, 0, expectedKeys)
+	db.orderKeyLens = make([]uint8, 0, expectedKeys)
+	db.longOrderKeyLens = nil
+	db.ttlKeys = make(map[string]int64)
+	db.tinyValues = nil
+}
+
+// LoadEntryForPersistence 把一条已经解码的记录直接挂入最终 keyspace。
+//
+// StringBytes 的所有权会移交给数据库，调用方不得再修改；集合对象同理。
+// 返回 false 表示类型无效、值缺失或 key 重复。调用方必须持有 tenant 写锁。
+func (db *RedisDB) LoadEntryForPersistence(item PersistenceEntry) bool {
+	if _, exists := db.entries[item.Key]; exists {
+		return false
+	}
+	typ := parseValueType(item.Type)
+	if typ == typeNone {
+		return false
+	}
+
+	e := newEntry(len(db.order), typ, currentLRUClock())
+	switch typ {
+	case TypeString:
+		e.buf = db.canonicalTinyBytesUnsafe(item.StringBytes)
+	case TypeHash:
+		if item.Hash == nil {
+			return false
+		}
+		e.obj = item.Hash
+	case TypeList:
+		if item.List == nil {
+			return false
+		}
+		e.obj = item.List
+	case TypeSet:
+		if item.Set == nil {
+			return false
+		}
+		e.obj = item.Set
+	case TypeZSet:
+		if item.ZSet == nil {
+			return false
+		}
+		e.obj = item.ZSet
+	case TypeStream:
+		if item.Stream == nil {
+			return false
+		}
+		e.obj = item.Stream
+	}
+	if item.ExpireAtUnixNano > 0 {
+		e.setHasTTL(true)
+		db.ttlKeys[item.Key] = item.ExpireAtUnixNano
+	}
+	db.entries[item.Key] = e
+	db.appendOrderKeyUnsafe(item.Key)
+	db.tenant.usedBytes += db.estimateEntryMemoryUnsafe(item.Key, e)
+	return true
+}
+
+// SetTTLForPersistence 为已经恢复的 key 补挂绝对过期时刻。
+//
+// 旧 JSON 快照把 TTL 与值分开存放，流式解析时需要在值加载后再设置 TTL。
+// 返回 false 表示 key 不存在。调用方必须持有 tenant 写锁。
+func (db *RedisDB) SetTTLForPersistence(key string, expireAtUnixNano int64) bool {
+	e, exists := db.entries[key]
+	if !exists {
+		return false
+	}
+	if !e.hasTTL() {
+		e.setHasTTL(true)
+		db.tenant.usedBytes += ttlOverheadBytes
+	}
+	db.ttlKeys[key] = expireAtUnixNano
+	return true
 }
 
 // SetKeys 按类型表重建整个 keyspace（持久化恢复的第一步，必须先于各值
 // 访问器调用——它创建全部条目，后续 Set* 只负责把值挂上去）。
 func (db *RedisDB) SetKeys(keys map[string]string) {
 	db.entries = make(map[string]*entry, len(keys))
-	db.order = make([]string, 0, len(keys))
-	db.ttlKeys = make(map[string]struct{})
+	db.order = make([]*byte, 0, len(keys))
+	db.orderKeyLens = make([]uint8, 0, len(keys))
+	db.longOrderKeyLens = nil
+	db.ttlKeys = make(map[string]int64)
+	db.tinyValues = nil
 	now := currentLRUClock()
 	for k, typ := range keys {
-		db.entries[k] = &entry{typ: typ, pos: int32(len(db.order)), lru: now}
-		db.order = append(db.order, k)
+		db.entries[k] = newEntry(len(db.order), parseValueType(typ), now)
+		db.appendOrderKeyUnsafe(k)
 	}
 }
 
 // attachLoaded 把恢复出来的值挂到已有条目上；条目缺失说明快照的类型表
 // 与值表不一致，静默跳过（与旧实现对不一致快照的容忍度一致）。
-func (db *RedisDB) attachLoaded(key, typ string, set func(e *entry)) {
-	if e, ok := db.entries[key]; ok && e.typ == typ {
+func (db *RedisDB) attachLoaded(key string, typ valueType, set func(e *entry)) {
+	if e, ok := db.entries[key]; ok && e.valueType() == typ {
 		set(e)
 	}
 }
 
 func (db *RedisDB) SetStringKeys(m map[string]string) {
 	for k, v := range m {
-		db.attachLoaded(k, TypeString, func(e *entry) { e.buf = exactBytes(v) })
+		db.attachLoaded(k, TypeString, func(e *entry) {
+			e.buf = exactBytes(db.canonicalTinyValueUnsafe(v))
+		})
 	}
 }
 
@@ -384,8 +596,8 @@ func (db *RedisDB) SetStreamKeys(m map[string]*Stream) {
 func (db *RedisDB) SetTTL(m map[string]time.Time) {
 	for k, at := range m {
 		if e, ok := db.entries[k]; ok {
-			e.expireAt = at.UnixNano()
-			db.ttlKeys[k] = struct{}{}
+			e.setHasTTL(true)
+			db.ttlKeys[k] = at.UnixNano()
 		}
 	}
 }

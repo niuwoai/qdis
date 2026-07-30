@@ -57,6 +57,21 @@ func BenchmarkDispatchSET(b *testing.B) {
 	}
 }
 
+// BenchmarkDispatchSETSameKey 对齐 redis-benchmark 未指定 -r 时的 SET：
+// 每条连接持续覆盖同一个 key。它能暴露 dispatch 是否在每次覆盖时仍复制 key。
+func BenchmarkDispatchSETSameKey(b *testing.B) {
+	s, setCmds, _ := newDispatchBench(b)
+	conn := newDispatchConn()
+	cmd := setCmds[0]
+	s.dispatch(conn, cmd)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.dispatch(conn, cmd)
+	}
+}
+
 func BenchmarkDispatchGET(b *testing.B) {
 	s, setCmds, getCmds := newDispatchBench(b)
 	conn := newDispatchConn()

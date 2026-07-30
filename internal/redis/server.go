@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/tidwall/redcon"
 
@@ -259,10 +260,19 @@ func (s *Server) Stop() error {
 // handleCommand 是 redcon 读循环的入口。
 // 被接管的订阅连接不走这里，而是由 runSubscriberLoop 直接调用 dispatch。
 func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
-	c := getConnCtx(conn)
-	c.responseMu.Lock()
-	defer c.responseMu.Unlock()
 	s.dispatch(conn, cmd)
+}
+
+// transientString 把 redcon 当前读缓冲中的参数借成只读字符串。
+//
+// 只能用于本次 dispatch 内立即消费、绝不会保存参数的命令。redcon 在同一连接
+// 上串行调用 handler，且下一轮网络读取发生在 handler 返回之后，因此 GET 的
+// 查表期间底层字节稳定。写命令、事务入队和 AOF 路径仍必须复制。
+func transientString(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(raw), len(raw))
 }
 
 // touchAccessed 更新命令涉及的 key 的最近访问时间。
@@ -351,7 +361,8 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 
 	// 参数切片按连接复用。先清掉上一条命令的残留引用——否则 scratch 会把
 	// 早已无用的字符串一直钉在内存里。redcon 的 Args 指向会被复用的读缓冲，
-	// 值本身必须逐个拷成 string，这部分分配不可省（要进存储）。
+	// 会进入事务/AOF/值存储的参数必须复制。GET 的全部参数和普通 SET 的 key
+	// 只在本次 dispatch 内消费，可以借用；SET 新 key 在 applySet 入 map 前复制。
 	buf := cctx.argsBuf
 	if cap(buf) > 256 {
 		buf = nil // 偶发的超大 MSET 不该让这条连接永久占着大缓冲
@@ -360,8 +371,14 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		buf[i] = ""
 	}
 	args := buf[:0]
-	for _, a := range cmd.Args[1:] {
-		args = append(args, string(a))
+	borrowReadArgs := command == "GET" && (cctx.tx == nil || !cctx.tx.inMulti)
+	borrowSetKey := command == "SET" && (cctx.tx == nil || !cctx.tx.inMulti)
+	for i, a := range cmd.Args[1:] {
+		if borrowReadArgs || (borrowSetKey && i == 0) {
+			args = append(args, transientString(a))
+		} else {
+			args = append(args, string(a))
+		}
 	}
 	cctx.argsBuf = args
 

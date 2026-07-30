@@ -173,7 +173,7 @@ func (s *Server) cmdLCS(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 		if !ok {
 			continue
 		}
-		if e.typ != TypeString {
+		if e.valueType() != TypeString {
 			tenant.mu.RUnlock()
 			// 与 Redis 一致：这里不是 WRONGTYPE，而是一句专属提示
 			conn.WriteError("ERR The specified keys must contain string values")

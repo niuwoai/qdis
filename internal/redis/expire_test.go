@@ -44,6 +44,30 @@ func TestRateCounterUnlimited(t *testing.T) {
 	}
 }
 
+func TestRateCounterStaleCallerCannotMoveWindowBackward(t *testing.T) {
+	var rc rateCounter
+	rc.state.Store(packRateState(101, 2))
+
+	if !rc.allow(5, 100) {
+		t.Fatal("跨窗口被抢占的请求仍应计入较新的窗口并放行")
+	}
+	if got := rc.current(101); got != 3 {
+		t.Fatalf("新窗口计数应为 3，实际 %d", got)
+	}
+	if got := rc.current(100); got != 0 {
+		t.Fatalf("旧调用方不应把窗口倒拨，旧窗口计数实际为 %d", got)
+	}
+
+	// 验证 uint32 秒钟回绕：0 是 MaxUint32 后的下一窗口。
+	rc.state.Store(packRateState(0, 1))
+	if !rc.allow(5, ^uint32(0)) {
+		t.Fatal("回绕后的新窗口不应被旧调用方倒拨")
+	}
+	if got := rc.current(0); got != 2 {
+		t.Fatalf("回绕后窗口计数应为 2，实际 %d", got)
+	}
+}
+
 // TestRateCounterConcurrentExactCount 验证并发下计数既不多也不少：
 // 上限 N 时恰好放行 N 次。用锁实现时这是显然的，换成 CAS 后必须显式验证。
 func TestRateCounterConcurrentExactCount(t *testing.T) {
@@ -74,6 +98,9 @@ func TestRateCounterConcurrentExactCount(t *testing.T) {
 	}
 	if total != limit {
 		t.Fatalf("并发下应恰好放行 %d 次，实际 %d 次", limit, total)
+	}
+	if got := rc.current(7); got != limit {
+		t.Fatalf("并发拒绝回滚后窗口计数应为 %d，实际 %d", limit, got)
 	}
 }
 

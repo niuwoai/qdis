@@ -121,9 +121,9 @@ func (db *RedisDB) collectExpiredRound() (sampled, expired int) {
 	nowNano := time.Now().UnixNano()
 	// Go 的 map 遍历起点是随机的，直接截断前 N 个即可视作随机抽样
 	victims := make([]string, 0, expireSampleSize)
-	for key := range db.ttlKeys {
+	for key, expireAt := range db.ttlKeys {
 		sampled++
-		if e, ok := db.entries[key]; ok && e.expireAt != 0 && nowNano > e.expireAt {
+		if e, ok := db.entries[key]; ok && e.hasTTL() && nowNano > expireAt {
 			victims = append(victims, key)
 		}
 		if sampled >= expireSampleSize {

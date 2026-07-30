@@ -70,11 +70,11 @@ func (s *Server) cmdTTL(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteInt(-2)
 		return
 	}
-	if e.expireAt == 0 {
+	if !e.hasTTL() {
 		conn.WriteInt(-1)
 		return
 	}
-	remaining := e.expireAt - time.Now().UnixNano()
+	remaining := db.ttlKeys[key] - time.Now().UnixNano()
 	if remaining <= 0 {
 		conn.WriteInt(-2)
 		return
@@ -98,11 +98,11 @@ func (s *Server) cmdPTTL(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteInt(-2)
 		return
 	}
-	if e.expireAt == 0 {
+	if !e.hasTTL() {
 		conn.WriteInt(-1)
 		return
 	}
-	remaining := e.expireAt - time.Now().UnixNano()
+	remaining := db.ttlKeys[key] - time.Now().UnixNano()
 	if remaining <= 0 {
 		conn.WriteInt(-2)
 		return
@@ -209,12 +209,12 @@ func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 	now := time.Now().UnixNano()
 	keys := make([]string, 0, opts.count)
 	for examined := 0; pos < total && examined < opts.count; examined++ {
-		key := db.order[pos]
+		key := db.orderKeyUnsafe(pos)
 		pos++
 		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
-		if opts.typeName != "" && db.entries[key].typ != opts.typeName {
+		if opts.typeName != "" && db.entries[key].valueType().String() != opts.typeName {
 			continue
 		}
 		if !matchGlobPattern(opts.pattern, key) {
@@ -257,5 +257,5 @@ func (s *Server) cmdType(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteString("none")
 		return
 	}
-	conn.WriteString(e.typ)
+	conn.WriteString(e.valueType().String())
 }

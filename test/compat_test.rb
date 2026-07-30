@@ -1028,6 +1028,9 @@ class CompatSuite
     diff g, %w[ZINTERCARD 2 z1 z2 LIMIT 0], note: 'LIMIT 0 表示不限'
     diff g, %w[ZINTERCARD 1 nosuchkey]
     diff g, %w[ZINTERCARD 2 z1 z2 LIMIT -1]
+    seed %w[SET notzset value]
+    diff g, %w[ZINTERCARD 2 nosuchkey notzset],
+         note: '空 key 不能掩盖后续 WRONGTYPE'
 
     # ZRANGESTORE 的三种取值方式
     reset
@@ -1087,6 +1090,19 @@ class CompatSuite
     diff g, %w[SINTERCARD 1 nosuchkey]
     diff g, %w[SINTERCARD 0 sa]
     diff g, %w[SINTERCARD 2 sa sb LIMIT -1]
+    # 只数不建集合、且到 LIMIT 就收手，结果必须与「先求交集再截断」完全一致。
+    # 这几条覆盖 LIMIT 小于/等于/大于交集大小三种情形。
+    diff g, %w[SINTERCARD 2 sa sb LIMIT 2]
+    diff g, %w[SINTERCARD 2 sa sb LIMIT 3]
+    diff g, %w[SINTERCARD 2 sa sb LIMIT 100]
+    diff g, %w[SINTERCARD 3 sa sb nosuchkey], note: '任一为空则交集为空'
+    diff g, %w[SINTERCARD 3 nosuchkey sa sb], note: '空集在最前也一样'
+    diff g, %w[SINTERCARD 2 sc sa], note: '换参数顺序结果不变'
+    seed %w[SET notaset v]
+    diff g, %w[SINTERCARD 2 sa notaset]
+    diff g, %w[SINTERCARD 2 notaset sa], note: '类型错误要先于空集判定'
+    diff g, %w[SINTERCARD 2 nosuchkey notaset],
+         note: '空 key 不能掩盖后续 WRONGTYPE'
 
     # MOVE 跨库：两侧都用 db0 → db1，再切回来核对
     reset

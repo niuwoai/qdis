@@ -3,6 +3,7 @@ package redis
 import (
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -349,14 +350,10 @@ func (s *Server) cmdSInterCard(conn redcon.Conn, db *RedisDB, args []string) {
 
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	result, errMsg := db.setAlgebra(0, keys) // 0 = 交集
+	n, errMsg := db.interCard(keys, limit)
 	if errMsg != "" {
 		conn.WriteError(errMsg)
 		return
-	}
-	n := len(result)
-	if limit > 0 && n > limit {
-		n = limit
 	}
 	conn.WriteInt(n)
 }
@@ -400,16 +397,18 @@ func (s *Server) cmdMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	// 直接把值搬过去，不做深拷贝——原 entry 随即被删除，
 	// 不会出现两个 entry 共享同一块 buffer 的情况（见 entry.buf 不变式第 2 条）
-	buf, obj, typ, expireAt := e.buf, e.obj, e.typ, e.expireAt
+	buf, obj, typ := e.buf, e.obj, e.valueType()
+	expireAt := int64(0)
+	if e.hasTTL() {
+		expireAt = db.ttlKeys[key]
+	}
 	db.deleteKeyUnsafe(key)
 
 	ne := dst.setKeyTypeUnsafe(key, typ)
 	ne.buf, ne.obj = buf, obj
 	dst.tenant.usedBytes += dst.estimateEntryMemoryUnsafe(key, ne) - keyBaseSize(key)
 	if expireAt != 0 {
-		dst.entries[key].expireAt = expireAt
-		dst.ttlKeys[key] = struct{}{}
-		dst.tenant.usedBytes += ttlOverheadBytes
+		dst.setTTLUnsafe(key, time.Unix(0, expireAt))
 	}
 	conn.WriteInt(1)
 }
@@ -422,7 +421,7 @@ func zsetOrSetMembers(db *RedisDB, key string) (map[string]float64, bool) {
 	if !exists || db.keyExpiredNowUnsafe(key) {
 		return map[string]float64{}, true
 	}
-	switch e.typ {
+	switch e.valueType() {
 	case TypeZSet:
 		return e.obj.(*SortedSet).ToMap(), true
 	case TypeSet:
@@ -445,4 +444,71 @@ func sortedMemberNames(m map[string]float64) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// interCard 只数交集的大小，不把交集本身建出来。
+//
+// SINTERCARD 的全部意义就在这里：调用方只要个数。走 setAlgebra 会先物化整个
+// 交集再取 len——两个 200 元素的集合就要 13KB 和 13 次分配，而且 LIMIT 完全
+// 失去意义（Redis 数够了就停）。
+//
+// 做法是拿最小的那个集合去探其余集合：交集不可能大于最小的那个，
+// 循环次数因此由最小集合决定，而不是由第一个参数决定。
+//
+// limit 为 0 表示不限。调用方需已持有 tenant 读锁。
+func (db *RedisDB) interCard(keys []string, limit int) (int, string) {
+	var inlineSets [8]map[string]struct{}
+	sets := inlineSets[:0]
+	if len(keys) <= len(inlineSets) {
+		sets = inlineSets[:len(keys)]
+	} else {
+		sets = make([]map[string]struct{}, len(keys))
+	}
+	hasEmpty := false
+	for i, key := range keys {
+		if db.wrongTypeUnsafe(key, TypeSet) {
+			return 0, ErrMsgWrongType
+		}
+		if !db.keyExpiredNowUnsafe(key) {
+			sets[i], _ = db.setVal(key)
+		}
+		if len(sets[i]) == 0 {
+			hasEmpty = true
+		}
+	}
+	// 类型必须全部校验完才能因空集短路。否则 [空 key, 错误类型 key]
+	// 会错误地返回 0，而 Redis 会返回 WRONGTYPE。
+	if len(sets) == 0 || hasEmpty {
+		return 0, ""
+	}
+
+	smallest := 0
+	for i, s := range sets {
+		if len(s) < len(sets[smallest]) {
+			smallest = i
+		}
+	}
+
+	count := 0
+	for m := range sets[smallest] {
+		inAll := true
+		for i, s := range sets {
+			if i == smallest {
+				continue
+			}
+			if _, ok := s[m]; !ok {
+				inAll = false
+				break
+			}
+		}
+		if !inAll {
+			continue
+		}
+		count++
+		// 数够了就走人，这正是 LIMIT 的用途
+		if limit > 0 && count >= limit {
+			return count, ""
+		}
+	}
+	return count, ""
 }

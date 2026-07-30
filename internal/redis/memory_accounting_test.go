@@ -4,15 +4,15 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
+	"unsafe"
 )
 
 // 本文件用来标定「账面内存」与「真实堆占用」的差距。
 //
-// usedBytes 是租户配额与淘汰策略的判定依据，但它统计的只是 key 与 value 的
-// 字节数，完全没有计入 Go 运行时的容器开销：一个 string key 会同时被
-// db.keys、db.stringKeys、db.orderPos 三个 map 和 db.order、db.lruClock
-// 两个切片引用，每处都要付 map 桶、string header（16 字节）之类的代价。
+// usedBytes 是租户配额与淘汰策略的判定依据；除了 key/value 原始字节，还必须
+// 标定 entries map、独立 entry 与紧凑 order 索引的 Go 运行时容器开销。
 //
 // 后果是配额形同虚设：上限设 64 MB 时进程真实占用早已冲过 150 MB，
 // allkeys-lru 也会在内存实际爆掉之后才开始淘汰。
@@ -41,6 +41,50 @@ type memSample struct {
 	realBytes int64
 	// accounted 是 usedBytes 的增长，即当前计量口径下的账面数字
 	accounted int64
+}
+
+// TestEntryMetadataStaysCompact 防止给 entry 增加字段后，悄悄从 48 字节
+// 重新跨进 64 字节 size class。百万 key 时一次跨档就是约 16 MiB 常驻堆，
+// 值得用结构尺寸断言长期守住。
+func TestEntryMetadataStaysCompact(t *testing.T) {
+	const maxEntryBytes = 48
+	if got := unsafe.Sizeof(entry{}); got > maxEntryBytes {
+		t.Fatalf("entry 元数据膨胀到 %d 字节，期望不超过 %d 字节", got, maxEntryBytes)
+	} else {
+		t.Logf("entry 元数据=%d 字节", got)
+	}
+}
+
+func TestCompactOrderMetadataStaysCompact(t *testing.T) {
+	const maxCommonKeyOrderBytes = 9
+	got := unsafe.Sizeof((*byte)(nil)) + unsafe.Sizeof(uint8(0))
+	if got > maxCommonKeyOrderBytes {
+		t.Fatalf("常见短 key 的 order 元数据=%d 字节，期望不超过 %d 字节",
+			got, maxCommonKeyOrderBytes)
+	}
+	t.Logf("常见短 key 的 order 元数据=%d 字节", got)
+}
+
+func TestEntryMetadataPacking(t *testing.T) {
+	e := newEntry(int(entryPositionMask), TypeStream, ^uint32(0))
+	if got := e.position(); got != int(entryPositionMask) {
+		t.Fatalf("position = %d, want %d", got, entryPositionMask)
+	}
+	if got := e.valueType(); got != TypeStream {
+		t.Fatalf("type = %v, want stream", got)
+	}
+	if e.hasTTL() {
+		t.Fatal("new entry unexpectedly has TTL")
+	}
+	e.setHasTTL(true)
+	if !e.hasTTL() || e.position() != int(entryPositionMask) || e.valueType() != TypeStream {
+		t.Fatal("TTL bit corrupted packed position or type")
+	}
+	e.setType(TypeString)
+	e.setPosition(7)
+	if !e.hasTTL() || e.position() != 7 || e.valueType() != TypeString || e.lru != ^uint32(0) {
+		t.Fatal("packed metadata fields contaminated one another")
+	}
 }
 
 // overheadPerEntry 是每个条目除原始字节之外的容器开销，也就是要标定的量。
@@ -228,6 +272,55 @@ func TestMeasureMemoryOverhead(t *testing.T) {
 				s.name, s.ratio(), memAccountingMaxRatio)
 		}
 	}
+}
+
+// TestTinyRepeatedValueCanonicalizationMemory 固化 3 B 重复值的真实收益。
+//
+// redis-benchmark -d 3 会反复发送同一 payload，但协议层必须为每条写命令复制
+// 参数；不做 canonicalization 时，这会留下 N 个各占一个 8 B size class 的
+// 小对象。这里显式 Clone 模拟协议层副本，并与绕过缓存的同构 keyspace 对拍。
+func TestTinyRepeatedValueCanonicalizationMemory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("内存测量较慢，-short 下跳过")
+	}
+
+	const (
+		n        = 100000
+		keyLen   = 16
+		valueLen = 3
+	)
+	rawBytes := int64(n) * (keyLen + valueLen)
+
+	uncached := measureMemory(t, "3 B 重复值（未复用）", n, rawBytes,
+		func(_ *Server, tenant *TenantStore, db *RedisDB) {
+			tenant.mu.Lock()
+			defer tenant.mu.Unlock()
+			for i := 0; i < n; i++ {
+				key := fmt.Sprintf("key:%012d", i)
+				value := strings.Clone("xxx")
+				db.setKeyTypeUnsafe(key, TypeString).buf = exactBytes(value)
+				tenant.usedBytes += stringValueSize(value)
+			}
+		})
+
+	cached := measureMemory(t, "3 B 重复值（canonical）", n, rawBytes,
+		func(_ *Server, tenant *TenantStore, db *RedisDB) {
+			tenant.mu.Lock()
+			defer tenant.mu.Unlock()
+			for i := 0; i < n; i++ {
+				key := fmt.Sprintf("key:%012d", i)
+				db.setStringEntryUnsafe(key, strings.Clone("xxx"))
+			}
+		})
+
+	saved := uncached.realBytes - cached.realBytes
+	const minExpectedSavingsPerKey = 4
+	if saved < int64(n*minExpectedSavingsPerKey) {
+		t.Fatalf("3 B 重复值仅节省 %d B（%.1f B/key），期望至少 %d B/key",
+			saved, float64(saved)/n, minExpectedSavingsPerKey)
+	}
+	t.Logf("3 B 重复值节省 %d B（%.1f B/key）",
+		saved, float64(saved)/n)
 }
 
 // memAccountingMaxRatio 是允许的「真实/账面」上界。

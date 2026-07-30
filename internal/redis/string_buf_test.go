@@ -103,7 +103,7 @@ func min(a, b int) int {
 	return b
 }
 
-// 不变式 2：一块 buffer 只能被一个 entry 引用。
+// 不变式 2：有剩余容量的 buffer 只能被一个 entry 引用。
 // COPY 出来的两份各自 APPEND，绝不能互相踩到对方的字节。
 func TestStringBufferAliasingCopyThenAppendBothSides(t *testing.T) {
 	s, tenant, db := newTestServer(t)
@@ -123,6 +123,101 @@ func TestStringBufferAliasingCopyThenAppendBothSides(t *testing.T) {
 	}
 	if dstVal != "base-BBB" {
 		t.Fatalf("dst 被 src 的追加踩到了：%q", dstVal)
+	}
+}
+
+// SET 写入的高重复小值可以共享 cap==len 的只读初始 backing；APPEND 必须在
+// 第一次写时重新分配，不能改到其他 key 或更早借出的切片。
+func TestTinyStringValueSharingIsCopyOnWrite(t *testing.T) {
+	s, tenant, db := newTestServer(t)
+	first := strings.Clone("abc")
+	second := strings.Clone("abc")
+
+	run(s, tenant, db, "SET", "left", first)
+	run(s, tenant, db, "SET", "right", second)
+
+	tenant.mu.RLock()
+	leftBefore, _ := db.stringBytes("left")
+	rightBefore, _ := db.stringBytes("right")
+	leftPtr := unsafe.SliceData(leftBefore)
+	rightPtr := unsafe.SliceData(rightBefore)
+	tenant.mu.RUnlock()
+	if leftPtr != rightPtr {
+		t.Fatal("重复小值应复用同一块只读 backing")
+	}
+	if cap(leftBefore) != len(leftBefore) || cap(rightBefore) != len(rightBefore) {
+		t.Fatal("共享 backing 必须满足 cap==len，才能保证 APPEND 写时复制")
+	}
+
+	run(s, tenant, db, "APPEND", "left", "-changed")
+	if got, _ := run(s, tenant, db, "GET", "left"); got != "abc-changed" {
+		t.Fatalf("APPEND 后 left=%q", got)
+	}
+	if got, _ := run(s, tenant, db, "GET", "right"); got != "abc" {
+		t.Fatalf("APPEND 污染了共享值，right=%q", got)
+	}
+	if string(leftBefore) != "abc" || string(rightBefore) != "abc" {
+		t.Fatalf("APPEND 改动了更早借出的切片：left=%q right=%q", leftBefore, rightBefore)
+	}
+
+	tenant.mu.RLock()
+	leftAfter, _ := db.stringBytes("left")
+	rightAfter, _ := db.stringBytes("right")
+	tenant.mu.RUnlock()
+	if unsafe.SliceData(leftAfter) == unsafe.SliceData(rightAfter) {
+		t.Fatal("APPEND 后写入方应脱离共享 backing")
+	}
+}
+
+func TestTinyStringValueCacheIsBoundedAndFlushable(t *testing.T) {
+	s, tenant, db := newTestServer(t)
+	const extraValues = 64
+	for i := 0; i < tinyValueCacheLimit+extraValues; i++ {
+		key := "key-" + strconv.Itoa(i)
+		value := strings.Clone("v" + strconv.FormatInt(int64(i), 16))
+		if len(value) > tinyValueMaxBytes {
+			t.Fatalf("测试值意外超过 tiny 上限：%q", value)
+		}
+		run(s, tenant, db, "SET", key, value)
+	}
+
+	tenant.mu.RLock()
+	cacheEntries := len(db.tinyValues)
+	tenant.mu.RUnlock()
+	if cacheEntries != tinyValueCacheLimit {
+		t.Fatalf("tiny value cache=%d，期望硬上限 %d", cacheEntries, tinyValueCacheLimit)
+	}
+
+	run(s, tenant, db, "FLUSHDB")
+	tenant.mu.RLock()
+	cacheEntries = len(db.tinyValues)
+	tenant.mu.RUnlock()
+	if cacheEntries != 0 {
+		t.Fatalf("FLUSHDB 后 tiny value cache 仍保留 %d 项", cacheEntries)
+	}
+}
+
+func TestTinyStringBytesCanonicalizationTightensCapacity(t *testing.T) {
+	_, tenant, db := newTestServer(t)
+	first := make([]byte, 3, 32)
+	second := make([]byte, 3, 64)
+	copy(first, "rdb")
+	copy(second, "rdb")
+
+	tenant.mu.Lock()
+	canonicalFirst := db.canonicalTinyBytesUnsafe(first)
+	canonicalSecond := db.canonicalTinyBytesUnsafe(second)
+	tenant.mu.Unlock()
+
+	if cap(canonicalFirst) != len(canonicalFirst) || cap(canonicalSecond) != len(canonicalSecond) {
+		t.Fatalf("恢复后共享值容量未收紧：first=%d/%d second=%d/%d",
+			len(canonicalFirst), cap(canonicalFirst), len(canonicalSecond), cap(canonicalSecond))
+	}
+	if unsafe.SliceData(canonicalFirst) != unsafe.SliceData(canonicalSecond) {
+		t.Fatal("RDB 恢复的重复小值没有复用 canonical backing")
+	}
+	if unsafe.SliceData(canonicalSecond) == unsafe.SliceData(second) {
+		t.Fatal("缓存命中后仍引用本条解码产生的临时 buffer")
 	}
 }
 

@@ -60,8 +60,8 @@ type dumpStreamEntry struct {
 
 // buildDumpPayload 把一个 entry 转成可序列化的形态。
 func buildDumpPayload(e *entry) (dumpPayload, bool) {
-	p := dumpPayload{Type: e.typ}
-	switch e.typ {
+	p := dumpPayload{Type: e.valueType().String()}
+	switch e.valueType() {
 	case TypeString:
 		p.Str = string(e.buf)
 	case TypeList:
@@ -236,10 +236,11 @@ func (s *Server) cmdRestore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		return
 	}
 
-	if p.Type == TypeString {
+	typ := parseValueType(p.Type)
+	if typ == TypeString {
 		db.setStringEntryUnsafe(key, p.Str)
 	} else {
-		db.setKeyTypeUnsafe(key, p.Type).obj = obj
+		db.setKeyTypeUnsafe(key, typ).obj = obj
 		tenant.usedBytes += tenant.EstimateMemory(key, obj) - keyBaseSize(key)
 	}
 
@@ -255,7 +256,7 @@ func (s *Server) cmdRestore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 
 // restoreValue 把载荷还原成内部容器。
 func restoreValue(p dumpPayload) (any, string) {
-	switch p.Type {
+	switch parseValueType(p.Type) {
 	case TypeString:
 		return p.Str, ""
 	case TypeList:

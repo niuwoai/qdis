@@ -2,6 +2,147 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.0-rc6] - 2026-07-30
+
+### Added
+- 性能回归脚本新增独立的 256B、P=16 阶段：默认使用 50 个连接、2 个
+  `redis-benchmark` 客户端线程，对 QLite 与 Redis 7.2.5 分别执行
+  500 万次 SET 和 GET。JSON 使用 `p16_256byte_pipeline` 独立记录，
+  Markdown 明确区分 Pipeline 深度、连接数与客户端线程数。
+- `PERF_PHASES=p16` 可单独复跑该阶段；也可通过 `PERF_BASELINE_REPORT`
+  合并既有 P=1、大 keyspace 与 RDB 结果，生成带来源标记的完整报告。
+
+### Performance
+- 同机正式对拍使用 256B value、50 个连接、2 个客户端线程、每命令
+  500 万请求。P=16 时 QLite SET/GET 为 1,109,385/1,175,641 req/s，
+  Redis 7.2.5 为 950,029/1,110,124 req/s，QLite 分别达到
+  116.8%/105.9%。
+- P=16 的 QLite SET/GET P99 为 2.207ms/1.359ms，Redis 为
+  1.711ms/1.471ms；SET 吞吐领先但尾延迟仍高 29.0%，GET 则同时领先
+  吞吐并降低约 7.6% P99。
+
+## [1.15.0-rc5] - 2026-07-30
+
+### Performance
+- **RDB v2 改为可校验的二进制记录流，并把启动恢复改成逐条装载**。key/value、
+  hash 字段、集合成员和 Stream 内嵌字符串均按原始字节编码；加载时直接写入
+  最终 keyspace，不再同时保留整文件缓冲、完整解码对象树和最终数据库。
+  1 万 key × 256B 的加载微基准约 21～30ms、4.07MB 分配。
+- **key 迭代索引由 16B/string 槽压缩为 8B 指针 + 1B 长度**，超过 254B 的
+  key 才使用稀疏长度表；`SCAN`、`RANDOMKEY`、淘汰与 O(1) 尾填洞共用紧凑
+  访问器。10 万 string key 的强制 GC 存活堆由 rc4 的约 14.98MB 降至
+  14.19MB，固定容器开销约 93.9B/key。
+- **高重复短值做有界驻留**。每个逻辑库最多缓存 256 种、最长 16B 的只读
+  初始值，APPEND 首次写入时 copy-on-write；重复 3B 值的 10 万 key 测试
+  节省约 15.9B/key，唯一值 workload 的额外常驻量被限制在几 KiB。
+- 租户数据面查找改为控制面发布的不可变原子快照，QPS/TPS 当前秒计数由
+  CAS 重试循环改为原子加快速路径；普通 `SET` 覆盖已有 key 时借用本帧 key，
+  不再产生短命的 key 字符串分配。
+- 同机完整复测中，双方均写入 949,879 个 3-byte key：QLite RSS 增量从
+  rc4 的 197.11MiB 降至 151.14MiB，Redis 为 105.30MiB，放大率由
+  1.88x 收敛至 1.435x；P=16 SET/GET 为 85.64 万/148.66 万 req/s，
+  分别达到 Redis 7.2.5 的 98.7%/141.5%。
+- 970,000 × 2KiB 原始二进制值复测中，v2 快照为 1.88GiB，dump 峰值仅比
+  2.08GiB 稳态 RSS 高 169.36MiB；逐条恢复 2.627 秒可用，峰值 RSS
+  2.04GiB。相对 rc4 JSON 恢复的 12.983 秒和 3.91GiB，分别改善
+  4.94 倍和 47.8%，且任意非 UTF-8 样本校验通过。
+- 256B、50 客户端、500 万请求的 P=1 长跑中，QLite SET/GET 为
+  121,930/140,659 req/s，达到同轮 Redis 的 62.8%/67.5%。原子租户索引与
+  限速计数的微基准收益尚未稳定转化为端到端吞吐，协议循环仍是后续优化项。
+
+### Fixed
+- RDB v2 使用绝对纳秒过期时刻，停机时间不会延长短 TTL；加载时已经过期的
+  条目直接跳过。
+- RDB v2 末尾 CRC64 在任何租户安装前完成校验，损坏主快照可回退 `.bak`，
+  两份均损坏时保持现有内存数据不变。
+- v1 JSON 快照继续兼容读取，并在下一次保存时自动迁移为 v2。
+
+## [1.15.0-rc4] - 2026-07-30
+
+### Performance
+- **小 key 元数据再缩 25%**。将迭代位置、值类型和 TTL 标志压入一个
+  `uint32`，过期时刻移到现有 TTL 索引；`entry` 从 64 字节降到 48 字节，
+  不使用 `unsafe.Pointer` 多态布局。10 万 string key 强制 GC 的存活堆由
+  约 16.60MB 降到 14.98MB，约节省 16B/key；租户内存计量同步重新标定。
+- **RDB 保存改为有界流式编码**。按租户收集和释放快照，字符串值复用不可变
+  buffer，并以 32KiB 块直接进行 JSON 转义；每个 value 不再调用
+  `json.Marshal` 生成临时编码缓冲，也不再生成完整字符串副本和完整 JSON
+  缓冲。`.tmp fsync → .bak fsync → rename → 目录 fsync` 的原子语义及旧快照
+  格式保持兼容。970,000 × 2KiB 数据下，Go heap 峰值从 rc3 的 5.492GiB
+  降至 2.19GiB，RSS 峰值 2.26GiB，快照 2.445 秒完成并通过重载校验。
+- **无 Pipeline 协议循环减掉常驻分配**。本地固定 redcon v1.6.2 热路径补丁，
+  复用命令/参数/标记 scratch，直接读取连接缓冲，RESP 帧不再整包复制；跨
+  4KiB 边界时前移未消费尾部并复用容量。Apple M2 单核微基准中，RESP
+  GET/SET 解帧约 28ns/34ns、均为 0B/0 alloc；完整 GET 派发约 91ns、
+  0B/0 alloc。
+- GET/SET 命令名增加 ASCII 快速识别，GET 参数在同步只读周期内借用读缓冲；
+  QPS/TPS 秒级窗口使用进程级 100ms 缓存时钟，移除 redcon 单连接串行模型下
+  的重复响应锁。完整 SET 派发约 198ns、71B/2 alloc。
+- 同机端到端复测：256B、50 客户端、2 客户端线程、500 万请求、P=1 时，
+  QLite SET/GET 为 151,387/152,541 req/s，达到 Redis 7.2.5 的
+  67.4%/68.7%；约 95 万个 3-byte key 的 RSS 增量为 Redis 的 1.88x，
+  低于 rc3 的 2.98x。
+
+### Fixed
+- `COPY` 在源 key 带 TTL 时不再重复计入 TTL 固定成本，并确保替换目标前先
+  保存源过期时刻。
+- RDB 保存会直接跳过已经到期但尚未被惰性回收的条目，避免其在重启后复活为
+  永久 key。
+
+## [1.15.0-rc3] - 2026-07-29
+
+### Performance
+- **压缩百万级 key 的固定元数据**。`entry` 不再为每个 key 保存 16 字节的
+  Redis 类型字符串，改为 1 字节内部类型码；协议响应与 RDB/DUMP 格式仍在边界
+  转换为标准 `string/hash/list/set/zset/stream` 名称，不改变兼容行为。
+  `entry` 的 allocator size class 从 80 字节降到 64 字节，百万 key 理论节省
+  约 15.3 MiB，并减少 GC 扫描负担。
+- **按新布局重新标定租户内存计量**。Apple M2 / Go 1.26、10 万 string 实测：
+  存活堆从 18,189,856 B 降到 16,589,840 B，每 key 固定开销从 133.9 B
+  降到 117.9 B；账面计量与真实堆的比值由 0.80x 修正到 0.99x。
+- 新增 `TestEntryMetadataStaysCompact`，防止后续字段变更让 `entry` 悄悄跨回
+  80 字节 size class。
+- 完成 2GB 常驻数据下的 `GOGC=50`、`GO_MEMORY_LIMIT_BYTES=3.5GiB`
+  实测：全量热化后 RSS 从 rc2 默认 GC 的 3.98 GiB 降至约 3.00 GiB，
+  降幅约 24.7%；但端到端 GET/SET 吞吐中位数下降约 48%～73%，P99 明显
+  放大。因此该组合保留为内存优先档，不作为高吞吐默认值。
+- 压测发现 RDB 退出快照的峰值问题：当前实现先按类型物化完整数据，再生成完整
+  JSON 缓冲区；2GB 随机字符串数据的 Go 堆峰值达到约 5.6 GiB，证明
+  `GO_MEMORY_LIMIT_BYTES` 是软目标而非硬上限。已记录为下一阶段流式快照优化项。
+- 在停止 Colima、系统无新增 swap-out 的低负载环境下，用
+  `GOGC=100`、`GO_MEMORY_LIMIT_BYTES=8GiB` 重测，并与同机 Redis 7.2.5
+  对拍。官方默认 3-byte、P=16 口径下，QLite SET/GET 中位数为
+  98.1 万/130.2 万 req/s，达到同机 Redis 的 65%/74%；2GB 热工作集下，
+  QLite P=1 吞吐达到 Redis 的 80%～89%，P=16 GET 达到 95%～130%。
+  相比 `GOGC=50 + 3.5GiB`，热化 RSS 增加 23.8%，但 GET/SET 吞吐提升
+  3.2～4.5 倍，基数命令提升 8～10 倍。
+
+## [1.15.0-rc2] - 2026-07-29
+
+### Fixed
+- **交集计数的空 key 不再掩盖后续类型错误**。性能优化最初在遇到空输入时立即
+  返回 0，如果后面的 key 实际是 string 等错误类型，就漏掉了 Redis 应返回的
+  `WRONGTYPE`。现在先校验完全部输入类型，再执行空集短路；真实 Redis 7.2.5
+  差分测试覆盖 `SINTERCARD` 与 `ZINTERCARD` 两条路径。
+
+### Performance
+- **`SINTERCARD` / `ZINTERCARD` 不再物化完整交集**。两条命令只需要基数，
+  现在选择成员最少的输入进行遍历，对其余输入做 O(1) 成员查询；达到 `LIMIT`
+  立即停止。`ZINTERCARD` 也不再把每个 set/zset 复制成
+  `map[string]float64`。常见的 8 个以内输入使用栈上空间，热路径零堆分配。
+
+  Apple M2 单核、10 万成员 × 3 个输入、3 轮中位数：
+
+  | 场景 | 旧物化路径 | 新计数路径 | 提速 | 每次分配 |
+  |---|---:|---:|---:|---:|
+  | `SINTERCARD` 完整交集 | 27.0ms | 17.2ms | 1.6x | 6.99MB / 532 次 → 0 |
+  | `SINTERCARD LIMIT 10` | 47.1ms | 4.1µs | 约 11,600x | 6.99MB / 532 次 → 0 |
+  | `SINTERCARD` 最小集合在末尾 | 38.9ms | 7.1µs | 约 5,500x | 6.99MB / 532 次 → 0 |
+  | `ZINTERCARD LIMIT 10` | 97.6ms | 2.3µs | 约 43,300x | 17.48MB / 1306 次 → 0 |
+
+- 新增 `bench_cardinality_test.go`，把旧物化算法与新只计数算法放在同一个
+  benchmark 二进制内对比，持续监测耗时与分配回归。
+
 ## [1.15.0-rc1] - 2026-07-29
 
 ### Added
@@ -58,8 +199,9 @@ All notable changes to this project will be documented in this file.
   子命令名与其参数个数现在都在碰 key 之前校验完。
 
 ### Performance
-- **EVAL 快了 11~18 倍**，与真 Redis 的差距从 3~7 倍收窄到 **1.1~1.4 倍**。
-  三处改动，每一处都是先 pprof 定位再动手，改完再量：
+- **EVAL 大幅提速**。三处改动，每一处都是先 pprof 定位再动手，改完再量：
+
+  进程内测量（只含每次调用的固定开销，不含网络）：
 
   | 脚本 | 原始 | 现在 | 提速 |
   |---|---:|---:|---:|
@@ -67,6 +209,17 @@ All notable changes to this project will be documented in this file.
   | 拼接 KEYS/ARGV | 99.4µs | 8.9µs | 11.1x |
   | 限流器（1 次 `redis.call`） | 157.0µs | 8.7µs | 18.0x |
   | 稍长的脚本 | 263.3µs | 20.8µs | 12.7x |
+
+  端到端三方对拍（`redis-benchmark`，旧版二进制 / 新版 / 真 Redis 7.2.5 轮转，5 轮）：
+
+  | 口径 | 旧版 vs Redis | 新版 vs Redis | 新版 / 旧版 |
+  |---|---:|---:|---:|
+  | 带流水线（`-P 16`，纯服务端 CPU） | 慢 7.6~10.8x | 慢 **1.6~1.9x** | 快 4.0~6.7x |
+  | 不带流水线（往返时延占主导） | — | 慢 **约 1.25x** | — |
+
+  两个口径都要说：不带流水线时往返时延盖住了大部分 CPU 差距，看起来只慢 1.25 倍；
+  开了流水线把 CPU 成本暴露出来，真实差距是 1.6~1.9 倍。业务侧多数是前者，
+  但后者才是服务端本身的差距。
 
   1. **缓存编译产物**。此前每次 `EVAL` 都要重新 `LoadString`，连 `EVALSHA`
      也不例外——SHA 只省了网络传输，没省编译。实测这一项占空脚本执行时间的

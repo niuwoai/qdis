@@ -106,9 +106,17 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 	db.expireIfNeededUnsafe(key)
 
 	oldEntry, exists := db.entries[key]
-	oldType := ""
+	oldType := typeNone
+	storedKey := key
 	if exists {
-		oldType = oldEntry.typ
+		oldType = oldEntry.valueType()
+		// dispatch 的普通 SET 会借用 redcon 读缓冲作为查找 key。已有 key
+		// 必须继续使用 map/order 中那份稳定字符串，尤其后面新增 TTL 时
+		// ttlKeys 不能把短命的读缓冲引用存进去。
+		pos := oldEntry.position()
+		if pos >= 0 && pos < len(db.order) {
+			storedKey = db.orderKeyUnsafe(pos)
+		}
 	}
 
 	// GET 选项要求回写旧值，旧值非 string 时按 Redis 语义报 WRONGTYPE
@@ -133,6 +141,12 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 		return
 	}
 
+	if !exists {
+		// 新 key 会同时进入 entries 与迭代顺序表，必须在真正入表前取得
+		// 独立 backing。放到配额检查之后，拒绝的写入不为 key 白白分配。
+		storedKey = strings.Clone(key)
+	}
+
 	oldValue, hadOldValue := "", false
 	if opts.get && exists {
 		oldValue, hadOldValue = db.stringVal(key)
@@ -141,17 +155,17 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 	// KEEPTTL 需要在删除旧 key 之前把过期时间取出来
 	var keptTTL time.Time
 	var hasKeptTTL bool
-	if opts.keepTTL && exists && oldEntry.expireAt != 0 {
-		keptTTL, hasKeptTTL = time.Unix(0, oldEntry.expireAt), true
+	if opts.keepTTL && exists && oldEntry.hasTTL() {
+		keptTTL, hasKeptTTL = time.Unix(0, db.ttlKeys[key]), true
 	}
 
-	db.setStringEntryUnsafe(key, value)
+	db.setStringEntryUnsafe(storedKey, value)
 
 	switch {
 	case opts.hasExp:
-		db.setTTLUnsafe(key, opts.expireAt)
+		db.setTTLUnsafe(storedKey, opts.expireAt)
 	case hasKeptTTL:
-		db.setTTLUnsafe(key, keptTTL)
+		db.setTTLUnsafe(storedKey, keptTTL)
 	}
 
 	if opts.get {
@@ -201,8 +215,7 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	db.setKeyTypeUnsafe(key, TypeString).buf = exactBytes(value)
-	db.tenant.usedBytes += stringValueSize(value)
+	db.setStringEntryUnsafe(key, value)
 	conn.WriteInt(1)
 }
 

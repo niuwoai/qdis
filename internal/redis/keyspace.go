@@ -1,19 +1,81 @@
 package redis
 
 import (
+	"runtime"
 	"time"
 	"unsafe"
 )
 
-// Redis 值类型名，与 TYPE 命令返回值一致。
+// valueType 是 entry 内部使用的紧凑类型码。
+//
+// 此前 entry 直接保存 "string" / "hash" 等字符串，单个字段占 16 字节，
+// 让 entry 从 64 字节跨进 80 字节的 allocator size class。百万 key 下，
+// 光这个类型名就会多占约 16 MiB。对外仍由 String 返回 Redis 标准类型名，
+// 持久化格式和 TYPE/SCAN 等协议响应不变。
+type valueType uint8
+
+// Redis 值类型，与 TYPE 命令返回值一一对应。
 const (
-	TypeString = "string"
-	TypeHash   = "hash"
-	TypeList   = "list"
-	TypeSet    = "set"
-	TypeZSet   = "zset"
-	TypeStream = "stream"
+	typeNone valueType = iota
+	TypeString
+	TypeHash
+	TypeList
+	TypeSet
+	TypeZSet
+	TypeStream
 )
+
+const (
+	// tinyValueMaxBytes 覆盖状态码、小整数、短枚举等高重复值。更大的值即使
+	// 重复，单次 map 查找与长期驻留的收益也不再稳定，直接保留原值。
+	tinyValueMaxBytes = 16
+	// tinyValueCacheLimit 把每个逻辑库最坏保留量限制在几 KiB 级别。
+	// 超限后新种类不再进入缓存，已有热点仍可继续复用。
+	tinyValueCacheLimit = 256
+)
+
+const (
+	compactOrderMaxKeyLen  = 254
+	compactOrderLongMarker = 255
+)
+
+func (typ valueType) String() string {
+	switch typ {
+	case TypeString:
+		return "string"
+	case TypeHash:
+		return "hash"
+	case TypeList:
+		return "list"
+	case TypeSet:
+		return "set"
+	case TypeZSet:
+		return "zset"
+	case TypeStream:
+		return "stream"
+	default:
+		return "none"
+	}
+}
+
+func parseValueType(raw string) valueType {
+	switch raw {
+	case "string":
+		return TypeString
+	case "hash":
+		return TypeHash
+	case "list":
+		return TypeList
+	case "set":
+		return TypeSet
+	case "zset":
+		return TypeZSet
+	case "stream":
+		return TypeStream
+	default:
+		return typeNone
+	}
+}
 
 // ErrMsgWrongType 是 Redis 对类型不匹配操作的标准错误响应。
 // 客户端库（go-redis、Jedis、redis-py 等）会按 "WRONGTYPE" 前缀识别该错误，
@@ -29,9 +91,9 @@ const (
 
 // wrongTypeUnsafe 报告 key 是否已存在且类型与 want 不符。
 // key 不存在时返回 false（可以创建）。调用方必须已持有 tenant 读锁或写锁。
-func (db *RedisDB) wrongTypeUnsafe(key, want string) bool {
+func (db *RedisDB) wrongTypeUnsafe(key string, want valueType) bool {
 	e, ok := db.entries[key]
-	return ok && e.typ != want
+	return ok && e.valueType() != want
 }
 
 // expireIfNeededUnsafe 惰性过期：key 已过期则删除并返回 true。
@@ -49,18 +111,92 @@ func (db *RedisDB) expireIfNeededUnsafe(key string) bool {
 // 所有新增 key 都必须经由此函数写入 db.keys，否则 SCAN 会漏掉该 key。
 // 调用方必须已持有 tenant 写锁。
 // 返回条目指针，值的写入由调用方直接在条目上完成。
-func (db *RedisDB) setKeyTypeUnsafe(key, typ string) *entry {
+func (db *RedisDB) setKeyTypeUnsafe(key string, typ valueType) *entry {
 	e, exists := db.entries[key]
 	if !exists {
-		e = &entry{pos: int32(len(db.order)), lru: currentLRUClock()}
-		db.order = append(db.order, key)
+		e = newEntry(len(db.order), typ, currentLRUClock())
+		db.appendOrderKeyUnsafe(key)
 		db.entries[key] = e
 		// key 的固定成本在这里一次性计入，命令实现只负责值的增量。
 		// 收费点集中，才不会出现「建 key 时漏记、删 key 时照退」的漂移。
 		db.tenant.usedBytes += keyBaseSize(key)
 	}
-	e.typ = typ
+	e.setType(typ)
 	return e
+}
+
+// appendOrderKeyUnsafe 把 key 的 backing 指针与长度写入紧凑迭代索引。
+//
+// order 使用 *byte 而不是 uintptr，因此 GC 会把它当作真实指针扫描；随后
+// entries map 也会持有完整 string。KeepAlive 进一步把“取出 data pointer”
+// 到“索引完成写入”之间的生命周期写成显式约束，避免未来重排代码后悬空。
+func (db *RedisDB) appendOrderKeyUnsafe(key string) {
+	pos := len(db.order)
+	if len(db.orderKeyLens) != pos {
+		panic("redis: compact order slices are out of sync")
+	}
+	if uint64(pos) > uint64(entryPositionMask) {
+		panic("redis: per-DB key count exceeds compact entry position limit")
+	}
+	db.order = append(db.order, unsafe.StringData(key))
+	if len(key) <= compactOrderMaxKeyLen {
+		db.orderKeyLens = append(db.orderKeyLens, uint8(len(key)))
+	} else {
+		db.orderKeyLens = append(db.orderKeyLens, compactOrderLongMarker)
+		if db.longOrderKeyLens == nil {
+			db.longOrderKeyLens = make(map[int]int)
+		}
+		db.longOrderKeyLens[pos] = len(key)
+	}
+	runtime.KeepAlive(key)
+}
+
+// orderKeyUnsafe 从紧凑迭代索引还原 key。调用方必须持有 tenant 锁，且 pos
+// 必须来自 [0,len(order))；entries map 同时持有该 key 的 backing。
+func (db *RedisDB) orderKeyUnsafe(pos int) string {
+	length := int(db.orderKeyLens[pos])
+	if length == compactOrderLongMarker {
+		var ok bool
+		length, ok = db.longOrderKeyLens[pos]
+		if !ok {
+			panic("redis: compact order lost long key length")
+		}
+	}
+	if length == 0 {
+		return ""
+	}
+	return unsafe.String(db.order[pos], length)
+}
+
+// setOrderKeyUnsafe 原地下标换名，用于 RENAME 与尾元素填洞。
+func (db *RedisDB) setOrderKeyUnsafe(pos int, key string) {
+	if db.orderKeyLens[pos] == compactOrderLongMarker {
+		delete(db.longOrderKeyLens, pos)
+	}
+	db.order[pos] = unsafe.StringData(key)
+	if len(key) <= compactOrderMaxKeyLen {
+		db.orderKeyLens[pos] = uint8(len(key))
+	} else {
+		db.orderKeyLens[pos] = compactOrderLongMarker
+		if db.longOrderKeyLens == nil {
+			db.longOrderKeyLens = make(map[int]int)
+		}
+		db.longOrderKeyLens[pos] = len(key)
+	}
+	runtime.KeepAlive(key)
+}
+
+// truncateOrderUnsafe 清除末槽中的指针和稀疏长度，再缩短两条平行切片。
+// 先清指针很重要：order 若保留较大 capacity，尾槽不能继续钉住已删除 key。
+func (db *RedisDB) truncateOrderUnsafe(last int) {
+	db.order[last] = nil
+	db.orderKeyLens[last] = 0
+	delete(db.longOrderKeyLens, last)
+	db.order = db.order[:last]
+	db.orderKeyLens = db.orderKeyLens[:last]
+	if len(db.longOrderKeyLens) == 0 {
+		db.longOrderKeyLens = nil
+	}
 }
 
 // newKeyBaseCharge 返回创建该 key 还需额外计入的固定成本；已存在则为 0。
@@ -79,18 +215,18 @@ func (db *RedisDB) setTTLUnsafe(key string, at time.Time) {
 	if !ok {
 		return
 	}
-	if e.expireAt == 0 {
+	if !e.hasTTL() {
 		db.tenant.usedBytes += ttlOverheadBytes
-		db.ttlKeys[key] = struct{}{}
+		e.setHasTTL(true)
 	}
-	e.expireAt = at.UnixNano()
+	db.ttlKeys[key] = at.UnixNano()
 }
 
 // clearTTLUnsafe 清除过期时间并退还其开销。
 // 调用方必须已持有 tenant 写锁。
 func (db *RedisDB) clearTTLUnsafe(key string) {
-	if e, ok := db.entries[key]; ok && e.expireAt != 0 {
-		e.expireAt = 0
+	if e, ok := db.entries[key]; ok && e.hasTTL() {
+		e.setHasTTL(false)
 		delete(db.ttlKeys, key)
 		db.tenant.usedBytes -= ttlOverheadBytes
 	}
@@ -101,20 +237,19 @@ func (db *RedisDB) clearTTLUnsafe(key string) {
 // 调用方必须已持有 tenant 写锁。
 // 下标直接取自条目自身；被移动的尾部 key 需要一次 map 查找来改写其 pos。
 func (db *RedisDB) unlinkKeyOrderUnsafe(e *entry) {
-	pos := int(e.pos)
+	pos := e.position()
 	last := len(db.order) - 1
 	if pos < 0 || pos > last {
 		return
 	}
 	if pos != last {
-		moved := db.order[last]
-		db.order[pos] = moved
+		moved := db.orderKeyUnsafe(last)
+		db.setOrderKeyUnsafe(pos, moved)
 		if me, ok := db.entries[moved]; ok {
-			me.pos = int32(pos)
+			me.setPosition(pos)
 		}
 	}
-	db.order[last] = ""
-	db.order = db.order[:last]
+	db.truncateOrderUnsafe(last)
 }
 
 // dropEmptyCollectionUnsafe 在 hash/list/set/zset 被删空后清理 key 的元数据。
@@ -128,7 +263,7 @@ func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
 	}
 	// 元素的开销已由调用方退还，这里退的是 key 自身的固定成本与 TTL 记录
 	db.tenant.usedBytes -= keyBaseSize(key)
-	if e.expireAt != 0 {
+	if e.hasTTL() {
 		delete(db.ttlKeys, key)
 		db.tenant.usedBytes -= ttlOverheadBytes
 	}
@@ -153,6 +288,39 @@ func (db *RedisDB) writeStringEntryUnsafe(key, value string, clearTTL bool) {
 	// 整值替换一律换新 buffer，且按精确容量分配：既满足「已有字节不可改」
 	// 的不变式，也让 cap 等于 len，计量口径与改造前完全一致。
 	db.replaceStringBufUnsafe(key, exactBytes(value), clearTTL)
+}
+
+// canonicalTinyValueUnsafe 为整值写入复用高重复的小字符串 backing。
+//
+// 调用方必须持有 tenant 写锁。传入 value 是 dispatch 为本条命令复制的独立
+// 字符串；命中时返回缓存里的旧字符串，让本次临时副本在命令结束后可被 GC。
+// 未命中最多保留 tinyValueCacheLimit 种，避免唯一值 workload 反向放大内存。
+func (db *RedisDB) canonicalTinyValueUnsafe(value string) string {
+	if len(value) == 0 || len(value) > tinyValueMaxBytes {
+		return value
+	}
+	if cached, ok := db.tinyValues[value]; ok {
+		return cached
+	}
+	if len(db.tinyValues) >= tinyValueCacheLimit {
+		return value
+	}
+	if db.tinyValues == nil {
+		db.tinyValues = make(map[string]string)
+	}
+	db.tinyValues[value] = value
+	return value
+}
+
+// canonicalTinyBytesUnsafe 是持久化恢复路径的 []byte 版本。value 的所有权已
+// 移交给数据库，因此可以借成只读 string 做查表；返回切片始终收紧到
+// cap==len，保证共享值第一次 APPEND 时一定重新分配。
+func (db *RedisDB) canonicalTinyBytesUnsafe(value []byte) []byte {
+	if len(value) == 0 || len(value) > tinyValueMaxBytes {
+		return value
+	}
+	borrowed := unsafe.String(unsafe.SliceData(value), len(value))
+	return exactBytes(db.canonicalTinyValueUnsafe(borrowed))
 }
 
 // exactBytes 把字符串的底层字节借成一个 cap 恰好等于 len 的切片。
@@ -183,16 +351,17 @@ func exactBytes(s string) []byte {
 func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool) {
 	if e, ok := db.entries[key]; ok {
 		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e) - keyBaseSize(key)
+		hadTTL := e.hasTTL()
 		switch {
-		case e.expireAt == 0:
+		case !hadTTL:
 		case clearTTL:
 			delete(db.ttlKeys, key)
-			e.expireAt = 0
+			e.setHasTTL(false)
 		default:
 			// 上面按「含 TTL」整体退了账，保留 TTL 就得把这笔开销加回来
 			db.tenant.usedBytes += ttlOverheadBytes
 		}
-		e.typ = TypeString
+		e.setType(TypeString)
 		e.obj = nil
 		e.buf = buf
 		e.lru = currentLRUClock()
@@ -227,7 +396,7 @@ func (db *RedisDB) appendStringEntryUnsafe(key, suffix string) int {
 // setStringEntryUnsafe 用于整值替换：与 Redis 一致地清掉原有 TTL
 // （KEEPTTL/EX 由调用方随后重设）。
 func (db *RedisDB) setStringEntryUnsafe(key, value string) {
-	db.writeStringEntryUnsafe(key, value, true)
+	db.writeStringEntryUnsafe(key, db.canonicalTinyValueUnsafe(value), true)
 }
 
 // updateStringEntryUnsafe 用于原地改值：保留原有 TTL。

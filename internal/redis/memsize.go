@@ -4,20 +4,22 @@ package redis
 //
 // usedBytes 是租户配额与淘汰策略的判定依据，因此它必须尽量贴近**进程真实的
 // 堆占用**，而不只是 key 与 value 的字节数之和。下面这些常量由
-// TestMeasureMemoryOverhead 用 runtime.ReadMemStats 实测标定（Apple M2 / Go 1.25，
+// TestMeasureMemoryOverhead 用 runtime.ReadMemStats 实测标定（Apple M2 / Go 1.26，
 // 10 万条量级），扣除原始字节后得到的单条容器开销：
 //
-//	string        163.3 B/key      → keyOverheadBytes
-//	string+TTL    226.1 B/key      → 额外 62.8 B，见 ttlOverheadBytes
-//	hash 字段      89.6 B/field     → 扣掉摊薄的 key 开销后约 73 B
-//	list 元素      25.8 B/element   → 扣掉摊薄后约 24 B
-//	set 成员       69.5 B/member    → 扣掉摊薄后约 53 B
-//	zset 成员     130.3 B/member    → 扣掉摊薄后约 114 B（map 与 btree 双份索引）
-//	stream 条目    89.8 B/entry     → 扣掉摊薄后约 80 B（字段是扁平切片，不再是 map）
+//	string         93.9 B/key      → keyOverheadBytes
+//	string+TTL     128.8 B/key      → 额外约 35 B，见 ttlOverheadBytes
+//	hash 字段      83.0 B/field     → 含每 10 个字段摊薄的一份 key 开销
+//	list 元素      24.9 B/element   → 含每 100 个元素摊薄的一份 key 开销
+//	set 成员       63.0 B/member    → 含每 10 个成员摊薄的一份 key 开销
+//	zset 成员     123.8 B/member    → map 与 btree 双份索引
+//	stream 条目    89.6 B/entry     → 字段是扁平切片，不再是 map
 //
-// 开销之所以这么高：一个 key 会同时被 db.keys、db.stringKeys、db.orderPos
-// 三个 map 和 db.order、db.lruClock 两个切片引用，每处都要付 map 桶、
-// string header（16 字节）以及 size class 向上取整的代价。
+// key 开销主要来自 entries map、独立 entry 对象与 order 索引。entry 的类型
+// 与 order 下标已压入 meta，过期时刻移入原有 TTL 索引；结构体从最初的 80
+// 字节依次降到 64、48 字节。order 也由 16 B/string 槽压成约 9 B 的
+// pointer+uint8 length，长 key 才使用稀疏长度表。TestEntryMetadataStaysCompact
+// 会阻止 entry 再次跨档。
 //
 // 重新标定的时机：改动 RedisDB 的容器结构、或升级 Go 导致 map 实现变化时，
 // 跑 TestMeasureMemoryOverhead 看新的实测值。该用例会在偏差超过 1.5 倍时失败。
@@ -26,9 +28,12 @@ package redis
 // 目标是让「上限 64 MB」对应的真实占用落在同一个数量级，而不是差 3 倍以上。
 const (
 	// keyOverheadBytes 是每个 key 在各索引容器中的固定成本，不含 key 本身的字节
-	keyOverheadBytes = 160
+	keyOverheadBytes = 96
+	// longOrderKeyOverheadBytes 是长度超过 254 B 后稀疏长度表的摊销成本。
+	// 常见短 key 不支付这笔费用；32 B 也覆盖了 side map 的低装载率与桶头。
+	longOrderKeyOverheadBytes = 32
 	// ttlOverheadBytes 是 db.ttl 中一条过期记录的成本
-	ttlOverheadBytes = 64
+	ttlOverheadBytes = 40
 	// hashFieldOverheadBytes 是 hash 中一个字段的成本，不含字段名与值的字节
 	hashFieldOverheadBytes = 72
 	// listElementOverheadBytes 是列表中一个元素的成本（环形缓冲的一个槽位）
@@ -59,7 +64,11 @@ const (
 
 // keyBaseSize 是一个 key 的固有成本（不含值）。
 func keyBaseSize(key string) int64 {
-	return int64(len(key)) + keyOverheadBytes
+	size := int64(len(key)) + keyOverheadBytes
+	if len(key) > compactOrderMaxKeyLen {
+		size += longOrderKeyOverheadBytes
+	}
+	return size
 }
 
 // stringValueSize 是 string 类型值的成本。
