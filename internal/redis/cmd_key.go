@@ -11,18 +11,18 @@ import (
 // cmdExists 处理 EXISTS 命令
 func (s *Server) cmdExists(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'EXISTS' command")
+		conn.WriteError(errWrongArgs("EXISTS"))
 		return
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 	count := 0
-	now := time.Now()
+	now := time.Now().UnixNano()
 	for _, key := range args {
 		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
-		if _, ok := db.keys[key]; ok {
+		if _, ok := db.entries[key]; ok {
 			count++
 		}
 	}
@@ -32,7 +32,7 @@ func (s *Server) cmdExists(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdExpire 处理 EXPIRE 命令
 func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'EXPIRE' command")
+		conn.WriteError(errWrongArgs("EXPIRE"))
 		return
 	}
 	key := args[0]
@@ -43,7 +43,7 @@ func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
-	if _, exists := db.keys[key]; !exists {
+	if _, exists := db.entries[key]; !exists {
 		conn.WriteInt(0)
 		return
 	}
@@ -59,73 +59,69 @@ func (s *Server) cmdExpire(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdTTL 处理 TTL 命令
 func (s *Server) cmdTTL(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'TTL' command")
+		conn.WriteError(errWrongArgs("TTL"))
 		return
 	}
 	key := args[0]
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	if _, exists := db.keys[key]; !exists {
+	e, exists := db.entries[key]
+	if !exists {
 		conn.WriteInt(-2)
 		return
 	}
-	if expireTime, ok := db.ttl[key]; ok {
-		remaining := expireTime.Sub(time.Now())
-		if remaining <= 0 {
-			conn.WriteInt(-2)
-			return
-		}
-		seconds := int64(remaining.Seconds())
-		if seconds < 0 {
-			seconds = -1
-		}
-		conn.WriteInt(int(seconds))
-	} else {
+	if !e.hasTTL() {
 		conn.WriteInt(-1)
+		return
 	}
+	remaining := db.ttlKeys[key] - time.Now().UnixNano()
+	if remaining <= 0 {
+		conn.WriteInt(-2)
+		return
+	}
+	// 与 Redis 一致：毫秒剩余量四舍五入到秒。旧实现向下截断会把刚设置的
+	// SETEX 50 报成 49；墙钟只有微秒精度时还会在 49/50 间抖动。
+	conn.WriteInt(int((remaining/int64(time.Millisecond) + 500) / 1000))
 }
 
 // cmdPTTL 处理 PTTL 命令
 func (s *Server) cmdPTTL(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PTTL' command")
+		conn.WriteError(errWrongArgs("PTTL"))
 		return
 	}
 	key := args[0]
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	if _, exists := db.keys[key]; !exists {
+	e, exists := db.entries[key]
+	if !exists {
 		conn.WriteInt(-2)
 		return
 	}
-	if expireTime, ok := db.ttl[key]; ok {
-		remaining := expireTime.Sub(time.Now())
-		if remaining <= 0 {
-			conn.WriteInt(-2)
-			return
-		}
-		millis := int64(remaining.Milliseconds())
-		if millis < 0 {
-			millis = -1
-		}
-		conn.WriteInt(int(millis))
-	} else {
+	if !e.hasTTL() {
 		conn.WriteInt(-1)
+		return
 	}
+	remaining := db.ttlKeys[key] - time.Now().UnixNano()
+	if remaining <= 0 {
+		conn.WriteInt(-2)
+		return
+	}
+	conn.WriteInt(int(remaining / int64(time.Millisecond)))
 }
 
 // cmdKeys 处理 KEYS 命令
 func (s *Server) cmdKeys(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'KEYS' command")
+		conn.WriteError(errWrongArgs("KEYS"))
 		return
 	}
 	pattern := args[0]
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 	var matches []string
-	now := time.Now()
-	for key := range db.keys {
+	now := time.Now().UnixNano()
+	for key := range db.entries {
 		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
@@ -186,7 +182,7 @@ func parseScanOptions(args []string) (scanOptions, string) {
 // 因此返回的数组可能为空但游标非 0，客户端必须循环到游标为 0 才算结束。
 func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SCAN' command")
+		conn.WriteError(errWrongArgs("SCAN"))
 		return
 	}
 	cursor, err := strconv.ParseUint(args[0], 10, 64)
@@ -210,15 +206,15 @@ func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 		pos = int(cursor)
 	}
 
-	now := time.Now()
+	now := time.Now().UnixNano()
 	keys := make([]string, 0, opts.count)
 	for examined := 0; pos < total && examined < opts.count; examined++ {
-		key := db.order[pos]
+		key := db.orderKeyUnsafe(pos)
 		pos++
 		if db.isKeyExpiredUnsafe(key, now) {
 			continue
 		}
-		if opts.typeName != "" && db.keys[key] != opts.typeName {
+		if opts.typeName != "" && db.entries[key].valueType().String() != opts.typeName {
 			continue
 		}
 		if !matchGlobPattern(opts.pattern, key) {
@@ -243,7 +239,7 @@ func (s *Server) cmdScan(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdType 处理 TYPE 命令
 func (s *Server) cmdType(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'TYPE' command")
+		conn.WriteError(errWrongArgs("TYPE"))
 		return
 	}
 	key := args[0]
@@ -252,14 +248,14 @@ func (s *Server) cmdType(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		conn.WriteString("none")
 		return
 	}
-	typ, exists := db.keys[key]
+	e, exists := db.entries[key]
 	if !exists {
 		conn.WriteString("none")
 		return
 	}
-	conn.WriteString(typ)
+	conn.WriteString(e.valueType().String())
 }

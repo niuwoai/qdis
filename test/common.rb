@@ -190,7 +190,11 @@ class ServiceManager
       'PERSISTENCE_INTERVAL' => '1'
     }
 
-    @pid = spawn(env, @binary_path, out: '/dev/null', err: '/dev/null')
+    # 服务端日志默认落到 /tmp/qlite-test-server.log 而不是 /dev/null。
+    # 之前全丢掉，结果服务端 panic 在测试里只表现为一串「Connection refused」，
+    # 真正的堆栈无处可寻。留一份日志，排查时省下反复复现的工夫。
+    @log_path = ENV.fetch('SERVER_LOG', '/tmp/qlite-test-server.log')
+    @pid = spawn(env, @binary_path, out: @log_path, err: [@log_path, 'a'])
     Process.detach(@pid)
 
     log_info("等待服务启动...")

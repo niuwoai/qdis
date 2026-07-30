@@ -93,12 +93,9 @@ func currentLRUClock() uint32 {
 }
 
 // touchLRUUnsafe 记录 key 的最近访问时间。调用方必须已持有 tenant 锁。
-//
-// lruClock 与 order 平行：下标由 orderPos 给出，因此这里只是一次 map 查找
-// 加一次切片写入，不需要额外的 map 存访问时间。
 func (db *RedisDB) touchLRUUnsafe(key string) {
-	if pos, ok := db.orderPos[key]; ok && pos < len(db.lruClock) {
-		db.lruClock[pos] = currentLRUClock()
+	if e, ok := db.entries[key]; ok {
+		e.lru = currentLRUClock()
 	}
 }
 
@@ -126,6 +123,11 @@ const (
 // 采用抽样而非全局排序：精确 LRU 需要维护一条链表并在每次访问时移动节点，
 // 代价压在读路径上；Redis 同样选择了抽样近似。
 func (ts *TenantStore) hasRoomUnsafe(delta int64) bool {
+	// 从节点不做配额与淘汰裁决：主节点已经裁决过，流里带着淘汰产生的
+	// 显式 DEL。从节点若自行按随机抽样淘汰，主从必然分叉。
+	if ReplicaMode.Load() {
+		return true
+	}
 	limit := ts.memoryLimit.Load()
 	if ts.usedBytes+delta <= limit {
 		return true
@@ -168,7 +170,31 @@ func (ts *TenantStore) evictOneUnsafe(policy EvictionPolicy) bool {
 	}
 	best.db.deleteKeyUnsafe(best.key)
 	ts.evictedKeys.Add(1)
+	ts.pendingEvictions = append(ts.pendingEvictions, evictedKey{db: best.db.index, key: best.key})
 	return true
+}
+
+// evictedKey 是一次待传播的淘汰记录。
+type evictedKey struct {
+	db  int
+	key string
+}
+
+// drainEvictionsUnsafe 取走并清空待传播的淘汰记录。调用方必须已持有 tenant 写锁。
+func (ts *TenantStore) drainEvictionsUnsafe() []evictedKey {
+	if len(ts.pendingEvictions) == 0 {
+		return nil
+	}
+	out := ts.pendingEvictions
+	ts.pendingEvictions = nil
+	return out
+}
+
+// DrainEvictions 加锁版；供 dispatch 在命令执行完毕后取走记录。
+func (ts *TenantStore) DrainEvictions() []evictedKey {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.drainEvictionsUnsafe()
 }
 
 // sampleVictimUnsafe 在单个逻辑库内抽样并挑出最该淘汰的 key。
@@ -182,10 +208,12 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 
 	for i := 0; i < evictionSampleSize; i++ {
 		pos := rand.Intn(total)
-		key := db.order[pos]
-
-		expireAt, hasTTL := db.ttl[key]
-		if policy.volatileOnly() && !hasTTL {
+		key := db.orderKeyUnsafe(pos)
+		e, ok := db.entries[key]
+		if !ok {
+			continue
+		}
+		if policy.volatileOnly() && !e.hasTTL() {
 			continue
 		}
 
@@ -193,12 +221,10 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 		switch policy {
 		case EvictAllKeysLRU, EvictVolatileLRU:
 			// 越久未访问越该淘汰，因此直接用时钟值作为分数
-			if pos < len(db.lruClock) {
-				score = int64(db.lruClock[pos])
-			}
+			score = int64(e.lru)
 		case EvictVolatileTTL:
 			// 越早过期越该淘汰
-			score = expireAt.UnixNano()
+			score = db.ttlKeys[key]
 		default: // random 系列
 			score = int64(rand.Int31())
 		}
@@ -229,3 +255,13 @@ func (ts *TenantStore) EvictedKeys() int64 {
 func (ts *TenantStore) maintainLRU() bool {
 	return ts.EvictionPolicy().usesLRU()
 }
+
+// ReplicaMode 标记本进程是否处于从节点模式。
+//
+// 进程级而非租户级：一个节点要么整体是主、要么整体是从。从节点模式下
+// 写命令在 dispatch 层被拒（复制应用走 routeCommand 不受影响），
+// 配额与淘汰裁决交由主节点的复制流。promote 时清除。
+var ReplicaMode atomic.Bool
+
+// ExpiredKeys 返回累计因 TTL 到期被回收的 key 数，供监控使用。
+func (ts *TenantStore) ExpiredKeys() int64 { return ts.expiredKeys.Load() }

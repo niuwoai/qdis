@@ -48,11 +48,21 @@ func TestHelloProtocolNegotiation(t *testing.T) {
 		t.Fatalf("HELLO 2 应成功，实际 %v", r.errs)
 	}
 
-	// 本服务只支持 RESP2，更高版本必须回 NOPROTO —— 回 "unknown command"
-	// 会让部分客户端把它当致命错误而不是回落到 RESP2
+	// HELLO 3 应协商成功并在回复里报告 proto=3。
+	// 回复本身就是 RESP3 形态（map），所以第一项是 "%7" 而不是 "*14"。
 	r = sess.send("HELLO", "3")
-	if len(r.errs) == 0 || !strings.HasPrefix(r.errs[0], "NOPROTO") {
-		t.Fatalf("HELLO 3 应返回 NOPROTO，实际 %v", r.items)
+	if len(r.errs) != 0 {
+		t.Fatalf("HELLO 3 应协商成功，实际 %v", r.errs)
+	}
+	joined = strings.Join(r.items, ",")
+	if !strings.Contains(joined, "proto") || !strings.Contains(joined, "3") {
+		t.Fatalf("HELLO 3 的回复应报告 proto=3，实际 %v", r.items)
+	}
+
+	// 其余版本号仍回 NOPROTO——回 "unknown command" 会让部分客户端
+	// 把它当致命错误，而不是回落到自己支持的版本
+	if r := sess.send("HELLO", "4"); len(r.errs) == 0 || !strings.HasPrefix(r.errs[0], "NOPROTO") {
+		t.Fatalf("HELLO 4 应返回 NOPROTO，实际 %v", r.items)
 	}
 	if r := sess.send("HELLO", "abc"); len(r.errs) == 0 {
 		t.Fatalf("HELLO 非数字应报错，实际 %v", r.items)

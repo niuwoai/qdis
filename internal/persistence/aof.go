@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"qlite-redis/internal/logger"
@@ -44,6 +45,31 @@ type AOF struct {
 	ticker   *time.Ticker
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	// epoch 是复制世代号：Rewrite 清空文件、令一切历史位点失效，因此每次
+	// Rewrite 递增。从节点带 (epoch, offset) 续传，epoch 不符即全量重同步。
+	// written 是文件已写入字节数，即复制位点。notify 在每次追加后关闭重建，
+	// 供复制流 tail 等待新数据。三者由 writeMu 保护。
+	epoch   int64
+	written int64
+	notify  chan struct{}
+
+	// 组提交缓冲：appendEntry 只把字节追加到 pending（无系统调用），
+	// 后台 flusher 微批落盘后才推进 written 并唤醒复制流。
+	// fsync=always 不走缓冲（每条直写+Sync，保持其持久化契约）。
+	pending []byte
+	flushCh chan struct{} // 容量 1 的落盘提示
+	// flushErr 是粘性的落盘错误：一旦置位，后续追加直接报错，
+	// 让写命令显式失败而不是无声丢数据。
+	flushErr error
+
+	// 自动 rewrite：AOF 只增不减，长跑必然涨到撑爆磁盘。
+	// 达到阈值且相对上次基线增长足够多时触发一次「快照 + 清空增量」。
+	autoRewriteBytes int64
+	lastRewriteSize  int64
+	lastRewriteAt    time.Time
+	rewriteRunning   atomic.Bool
+	rdbForRewrite    *RDB
 }
 
 type AOFEntry struct {
@@ -67,7 +93,67 @@ func NewAOF(path, fsync string, manager *redis.TenantManager) *AOF {
 	if fsync != AOFSyncAlways && fsync != AOFSyncEverySec && fsync != AOFSyncNo {
 		fsync = AOFSyncEverySec
 	}
-	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{})}
+	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{}), notify: make(chan struct{}), flushCh: make(chan struct{}, 1)}
+}
+
+// autoRewriteCooldown 是两次自动 rewrite 之间的最小间隔。
+const autoRewriteCooldown = 60 * time.Second
+
+// EnableAutoRewrite 开启自动 rewrite。minBytes 为 0 表示不开启。
+//
+// 触发条件同时要求「超过绝对阈值」与「相对上次基线至少翻倍」：
+// 只看绝对值的话，一个本身就很大的数据集会在每次 rewrite 之后立刻再次
+// 达标，陷入不断做全量快照的死循环。
+func (a *AOF) EnableAutoRewrite(minBytes int64, rdb *RDB) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	a.autoRewriteBytes = minBytes
+	a.rdbForRewrite = rdb
+}
+
+// baselineSize 返回上次基线快照的大小，取不到时回退为 0。
+// 调用方需已持有 writeMu。
+func (a *AOF) baselineSize() int64 {
+	if a.rdbForRewrite == nil {
+		return 0
+	}
+	if st, err := os.Stat(a.rdbForRewrite.Path()); err == nil {
+		return st.Size()
+	}
+	return 0
+}
+
+// maybeAutoRewrite 在落盘后检查是否该触发自动 rewrite。
+// 调用方需已持有 writeMu；真正的 Rewrite 放到独立 goroutine，
+// 因为它要取顺序屏障写锁，在这里同步调用会自锁。
+func (a *AOF) maybeAutoRewrite() {
+	if a.autoRewriteBytes <= 0 || a.rdbForRewrite == nil || a.written < a.autoRewriteBytes {
+		return
+	}
+	// 增量必须超过上次基线本身，才值得再做一次全量快照——
+	// 否则 rewrite 的成本会高于它省下的空间
+	if a.lastRewriteSize > 0 && a.written < a.lastRewriteSize {
+		return
+	}
+	// 冷却窗口：每次 rewrite 都是一次全量 RDB dump，会短暂阻塞写入。
+	// 写入猛时 AOF 会反复触顶，没有这道闸就会变成不断做全量快照
+	// （实测阈值设小时一分钟内触发十余次）。宁可让 AOF 暂时超出阈值，
+	// 也不能让 rewrite 本身成为负载。
+	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < autoRewriteCooldown {
+		return
+	}
+	if !a.rewriteRunning.CompareAndSwap(false, true) {
+		return // 已有一次在跑
+	}
+	rdb, before := a.rdbForRewrite, a.written
+	go func() {
+		defer a.rewriteRunning.Store(false)
+		if err := a.Rewrite(rdb); err != nil {
+			logger.Error("auto aof rewrite failed", "error", err, "path", a.path)
+			return
+		}
+		logger.Info("auto aof rewrite done", "before_bytes", before, "path", a.path)
+	}()
 }
 
 func (a *AOF) Open() error {
@@ -84,10 +170,69 @@ func (a *AOF) Open() error {
 		return err
 	}
 	a.file = f
+	if st, err := f.Stat(); err == nil {
+		a.written = st.Size()
+	}
 	if a.fsync == AOFSyncEverySec {
 		a.ticker = time.NewTicker(time.Second)
 		go a.syncLoop(a.ticker)
 	}
+	if a.fsync != AOFSyncAlways {
+		go a.flushLoop()
+	}
+	return nil
+}
+
+// flushLoop 微批落盘：收到提示后短暂等待攒批，再一次性写文件。
+// 单次系统调用摊销到整批命令上；写入低谷时阻塞在 select，无空转。
+func (a *AOF) flushLoop() {
+	for {
+		select {
+		case <-a.flushCh:
+		case <-a.stopCh:
+			_ = a.flush()
+			return
+		}
+		// 攒批窗口：吞吐高时一批数百条；带来的最大额外延迟远小于
+		// everysec 的持久化窗口，也小于复制的网络往返
+		time.Sleep(200 * time.Microsecond)
+		if err := a.flush(); err != nil {
+			logger.Error("aof flush failed", "error", err, "path", a.path)
+		}
+	}
+}
+
+// flush 把 pending 落盘并推进复制位点。
+func (a *AOF) flush() error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return a.flushLocked()
+}
+
+// flushLocked 需已持有 writeMu。
+func (a *AOF) flushLocked() error {
+	if a.file == nil || len(a.pending) == 0 {
+		return a.flushErr
+	}
+	n, err := a.file.Write(a.pending)
+	if n > 0 {
+		a.written += int64(n)
+	}
+	if err != nil {
+		// 部分写入：丢弃未写部分并置粘性错误——继续硬塞只会让
+		// 文件里出现半条 JSON，重放与复制都会坏
+		a.pending = a.pending[:0]
+		a.flushErr = err
+		return err
+	}
+	if cap(a.pending) > 1<<20 {
+		a.pending = nil // 突发大批之后不长期占着缓冲
+	} else {
+		a.pending = a.pending[:0]
+	}
+	close(a.notify)
+	a.notify = make(chan struct{})
+	a.maybeAutoRewrite()
 	return nil
 }
 
@@ -97,6 +242,8 @@ func (a *AOF) Close() error {
 		a.ticker.Stop()
 		a.ticker = nil
 	}
+	// 先把缓冲落盘再摘掉 file，否则停机会丢掉最后一批未 flush 的条目
+	_ = a.flushLocked()
 	file := a.file
 	a.file = nil
 	a.writeMu.Unlock()
@@ -128,6 +275,9 @@ func (a *AOF) syncLoop(ticker *time.Ticker) {
 func (a *AOF) Sync() error {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
+	if err := a.flushLocked(); err != nil {
+		return err
+	}
 	return a.syncLocked()
 }
 
@@ -161,7 +311,7 @@ func (a *AOF) RUnlock() {
 
 // AppendRedis 追加一条数据命令。调用方应已持有顺序屏障读锁（见 RLock）。
 func (a *AOF) AppendRedis(instanceID string, db int, command string, args []string) error {
-	return a.appendEntry(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: cloneStrings(args)})
+	return a.appendEntry(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: args})
 }
 
 func (a *AOF) AppendTenantCreate(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
@@ -216,22 +366,44 @@ func (a *AOF) AppendTenantDeleteLocked(instanceID string) error {
 // 加一层 bufio 会把 everysec 的丢失窗口从「1 秒」放大成「1 秒 + 未刷出的缓冲」，
 // 属于降低持久性保证，需要单独评估后再做。
 func (a *AOF) appendEntry(entry AOFEntry) error {
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-
 	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
 	if a.file == nil {
+		a.writeMu.Unlock()
 		return errors.New("aof is not open")
 	}
-	if _, err := a.file.Write(data); err != nil {
+	if a.flushErr != nil {
+		err := a.flushErr
+		a.writeMu.Unlock()
 		return err
 	}
+
+	// 序列化直接追加进组提交缓冲：无中间缓冲、无反射、零分配。
+	// 纯字节追加约百纳秒量级，放在锁内不构成瓶颈。
+	start := len(a.pending)
+	a.pending = appendEntryLine(a.pending, &entry)
+
 	if a.fsync == AOFSyncAlways {
-		return a.file.Sync()
+		// always：每条直写并 fsync，保持「返回即持久」的契约
+		n, err := a.file.Write(a.pending[start:])
+		a.pending = a.pending[:start]
+		if err != nil {
+			a.writeMu.Unlock()
+			return err
+		}
+		a.written += int64(n)
+		close(a.notify)
+		a.notify = make(chan struct{})
+		err = a.file.Sync()
+		a.maybeAutoRewrite()
+		a.writeMu.Unlock()
+		return err
+	}
+
+	// everysec/no：留在缓冲里，落盘交给 flusher 微批完成
+	a.writeMu.Unlock()
+	select {
+	case a.flushCh <- struct{}{}:
+	default: // 已有待处理提示
 	}
 	return nil
 }
@@ -256,13 +428,62 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	if err := rdb.Dump(); err != nil {
 		return err
 	}
+	// pending 里的条目效果已包含在刚落盘的快照中，直接丢弃；
+	// 若先落盘再截断，反而会在新纪元的文件里留下旧数据
+	a.pending = a.pending[:0]
 	if err := a.file.Truncate(0); err != nil {
 		return err
 	}
 	if _, err := a.file.Seek(0, 0); err != nil {
 		return err
 	}
+	a.epoch++
+	a.written = 0
+	// 记录基线 = 本次快照的数据规模。下次要等增量长到「阈值」且「基线的
+	// 一倍」以上才再触发，因此数据量越大、rewrite 越稀疏。
+	// 若取阈值本身作基线，增量一到阈值就会再次触发，大数据集会被反复全量
+	// 快照——实测 7 次/分钟即由此而来。
+	a.lastRewriteSize = a.baselineSize()
+	a.lastRewriteAt = time.Now()
+	close(a.notify)
+	a.notify = make(chan struct{})
 	return a.syncLocked()
+}
+
+// Position 返回当前复制世代号与位点（文件字节偏移）。
+func (a *AOF) Position() (epoch, offset int64) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	_ = a.flushLocked()
+	return a.epoch, a.written
+}
+
+// WaitForData 阻塞到位点推进越过 offset、世代变更或 done 关闭。
+// 返回当前 (epoch, written)。
+func (a *AOF) WaitForData(epoch, offset int64, done <-chan struct{}) (int64, int64) {
+	for {
+		a.writeMu.Lock()
+		e, w, ch := a.epoch, a.written, a.notify
+		a.writeMu.Unlock()
+		if e != epoch || w > offset {
+			return e, w
+		}
+		select {
+		case <-ch:
+		case <-done:
+			return e, w
+		case <-a.stopCh:
+			return e, w
+		}
+	}
+}
+
+// Path 返回 AOF 文件路径（复制流直接读文件）。
+func (a *AOF) Path() string { return a.path }
+
+// ApplyEntry 应用一条复制/重放条目（从节点拉流用，与本地重放同一套语义）。
+func ApplyEntry(manager *redis.TenantManager, entry AOFEntry) error {
+	return applyEntry(manager, entry)
 }
 
 func (a *AOF) Replay() error {
@@ -297,15 +518,19 @@ func (a *AOF) Replay() error {
 }
 
 func (a *AOF) replayEntry(entry AOFEntry) error {
+	return applyEntry(a.manager, entry)
+}
+
+func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 	switch entry.Type {
 	case "tenant_create":
-		err := a.manager.CreateTenant(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit)
+		err := manager.CreateTenant(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit)
 		if err == redis.ErrTenantExists {
 			return nil
 		}
 		return err
 	case "tenant_update":
-		tenant, err := a.manager.GetTenant(entry.InstanceID)
+		tenant, err := manager.GetTenant(entry.InstanceID)
 		if err != nil {
 			return err
 		}
@@ -323,13 +548,13 @@ func (a *AOF) replayEntry(entry AOFEntry) error {
 		}
 		return nil
 	case "tenant_delete":
-		err := a.manager.DeleteTenant(entry.InstanceID)
+		err := manager.DeleteTenant(entry.InstanceID)
 		if err == redis.ErrTenantNotFound {
 			return nil
 		}
 		return err
 	case "redis":
-		return redis.ReplayCommand(a.manager, entry.InstanceID, entry.DB, entry.Command, entry.Args)
+		return redis.ReplayCommand(manager, entry.InstanceID, entry.DB, entry.Command, entry.Args)
 	default:
 		return fmt.Errorf("unknown aof entry type %q", entry.Type)
 	}

@@ -23,52 +23,81 @@ import (
 // cmdEcho 处理 ECHO 命令
 func (s *Server) cmdEcho(conn redcon.Conn, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'ECHO' command")
+		conn.WriteError(errWrongArgs("ECHO"))
 		return
 	}
 	conn.WriteBulkString(args[0])
 }
 
-// cmdHello 处理 HELLO 命令。
+// cmdHello 处理 HELLO 命令，支持 RESP2 与 RESP3 协商。
 //
-// 本服务只支持 RESP2。按 Redis 的约定，客户端请求更高协议版本时应返回
-// NOPROTO 错误，客户端据此回落到 RESP2——直接回 "unknown command" 会让
-// 部分客户端把它当成致命错误。
+// 其他版本号返回 NOPROTO，客户端据此回落——直接回 "unknown command"
+// 会让部分客户端把它当成致命错误。
 func (s *Server) cmdHello(conn redcon.Conn, args []string) {
+	cctx := getConnCtx(conn)
 	if len(args) > 0 {
 		ver, err := strconv.Atoi(args[0])
-		if err != nil {
+		if err != nil || (ver != 2 && ver != 3) {
 			conn.WriteError("NOPROTO unsupported protocol version")
 			return
 		}
-		if ver != 2 {
-			conn.WriteError("NOPROTO unsupported protocol version")
-			return
+		// 协商结果记在连接上，dispatch 据此决定是否包 RESP3 的写出层。
+		// 注意本条 HELLO 的回复也要按新版本发出——客户端从这一刻起
+		// 就按新协议解析了。
+		cctx.proto = ver
+		if ver == 3 {
+			cctx.resp3.Conn = conn
+			conn = &cctx.resp3
 		}
 	}
 
-	// RESP2 下 HELLO 的回复是扁平的 key-value 数组
-	conn.WriteArray(14)
+	// RESP3 下 HELLO 回的是 map，RESP2 下是扁平的 key-value 数组
+	writeMapLen(conn, 7)
 	conn.WriteBulkString("server")
 	conn.WriteBulkString("qlite-redis")
 	conn.WriteBulkString("version")
 	conn.WriteBulkString(config.Version)
 	conn.WriteBulkString("proto")
-	conn.WriteInt(2)
+	if cctx.proto == 3 {
+		conn.WriteInt(3)
+	} else {
+		conn.WriteInt(2)
+	}
 	conn.WriteBulkString("id")
 	conn.WriteInt(connectionID(conn))
 	conn.WriteBulkString("mode")
 	conn.WriteBulkString("standalone")
 	conn.WriteBulkString("role")
-	conn.WriteBulkString("master")
+	if ReplicaMode.Load() {
+		conn.WriteBulkString("replica")
+	} else {
+		conn.WriteBulkString("master")
+	}
 	conn.WriteBulkString("modules")
+	conn.WriteArray(0)
+}
+
+// cmdRole 处理 ROLE 命令。
+func (s *Server) cmdRole(conn redcon.Conn, args []string) {
+	if ReplicaMode.Load() {
+		conn.WriteArray(5)
+		conn.WriteBulkString("slave")
+		conn.WriteBulkString("") // 主节点地址由控制面配置，协议层不感知
+		conn.WriteInt(0)
+		conn.WriteBulkString("connected")
+		conn.WriteInt(0)
+		return
+	}
+	conn.WriteArray(3)
+	conn.WriteBulkString("master")
+	conn.WriteInt(0)
 	conn.WriteArray(0)
 }
 
 // cmdClient 处理 CLIENT 命令的子集。
 func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'CLIENT' command")
+		conn.WriteError(errWrongArgs("CLIENT"))
 		return
 	}
 	c := getConnCtx(conn)
@@ -86,7 +115,7 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 
 	case "SETNAME":
 		if len(args) != 2 {
-			conn.WriteError("ERR wrong number of arguments for 'CLIENT SETNAME'")
+			conn.WriteError(errWrongArgs("CLIENT|SETNAME"))
 			return
 		}
 		// Redis 不允许名字里带空格或换行，否则会破坏 CLIENT LIST 的格式
@@ -100,7 +129,7 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 	case "SETINFO":
 		// go-redis 等客户端在建连时上报库名与版本，仅作记录，回 OK 即可
 		if len(args) != 3 {
-			conn.WriteError("ERR wrong number of arguments for 'CLIENT SETINFO'")
+			conn.WriteError(errWrongArgs("CLIENT|SETINFO"))
 			return
 		}
 		switch strings.ToUpper(args[1]) {
@@ -115,11 +144,33 @@ func (s *Server) cmdClient(conn redcon.Conn, args []string) {
 		conn.WriteString("OK")
 
 	case "INFO":
-		conn.WriteBulkString(clientInfoLine(conn, c))
+		// RESP3 下是 verbatim string（=，带 txt: 前缀）
+		writeVerbatim(conn, clientInfoLine(conn, c))
 
+	case "HELP":
+		writeSimpleHelp(conn, "CLIENT", []string{
+			"ID",
+			"    Return the ID of the current connection.",
+			"GETNAME",
+			"    Return the name of the current connection.",
+			"SETNAME <name>",
+			"    Assign the name <name> to the current connection.",
+			"SETINFO <option> <value>",
+			"    Set client meta attr. Options are: lib-name, lib-ver.",
+			"INFO",
+			"    Return information about the current client connection.",
+		})
 	default:
-		conn.WriteError("ERR Unknown CLIENT subcommand '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "CLIENT"))
 	}
+}
+
+// clientProtoVersion 返回连接协商到的协议版本；未协商过按 2 计。
+func clientProtoVersion(c *connCtx) int {
+	if c.proto == 3 {
+		return 3
+	}
+	return 2
 }
 
 // clientInfoLine 按 Redis 的 CLIENT INFO 格式输出当前连接的信息。
@@ -129,7 +180,7 @@ func clientInfoLine(conn redcon.Conn, c *connCtx) string {
 	b.WriteString(" addr=" + c.remoteAddr)
 	b.WriteString(" name=" + c.name)
 	b.WriteString(" db=" + strconv.Itoa(c.selectedDB))
-	b.WriteString(" resp=2")
+	b.WriteString(" resp=" + strconv.Itoa(clientProtoVersion(c)))
 	b.WriteString(" lib-name=" + c.libName)
 	b.WriteString(" lib-ver=" + c.libVer)
 	return b.String()
@@ -142,14 +193,14 @@ func clientInfoLine(conn redcon.Conn, c *connCtx) string {
 // 客户端以为改了参数，实际什么都没发生。因此明确报错。
 func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'CONFIG' command")
+		conn.WriteError(errWrongArgs("CONFIG"))
 		return
 	}
 
 	switch strings.ToUpper(args[0]) {
 	case "GET":
 		if len(args) < 2 {
-			conn.WriteError("ERR wrong number of arguments for 'CONFIG GET'")
+			conn.WriteError(errWrongArgs("CONFIG|GET"))
 			return
 		}
 		params := s.configParams(tenant)
@@ -163,7 +214,8 @@ func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string)
 				}
 			}
 		}
-		conn.WriteArray(len(matched))
+		// matched 是 name/value 交替；RESP3 下要作为 map 发出
+		writeMapLen(conn, len(matched)/2)
 		for _, v := range matched {
 			conn.WriteBulkString(v)
 		}
@@ -174,8 +226,15 @@ func (s *Server) cmdConfig(conn redcon.Conn, tenant *TenantStore, args []string)
 	case "RESETSTAT":
 		conn.WriteString("OK")
 
+	case "HELP":
+		writeSimpleHelp(conn, "CONFIG", []string{
+			"GET <pattern>",
+			"    Return parameters matching the glob-like <pattern> and their values.",
+			"RESETSTAT",
+			"    Reset statistics reported by the INFO command.",
+		})
 	default:
-		conn.WriteError("ERR Unknown CONFIG subcommand '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "CONFIG"))
 	}
 }
 
@@ -234,8 +293,17 @@ func (s *Server) cmdCommand(conn redcon.Conn, args []string) {
 		// redis-cli 用它做补全提示，拿不到就退化成无提示，回空 map 即可
 		conn.WriteArray(0)
 
+	case "HELP":
+		writeSimpleHelp(conn, "COMMAND", []string{
+			"COUNT",
+			"    Return the total number of commands in this server.",
+			"INFO [<command-name> ...]",
+			"    Return details about the specified Redis commands.",
+			"DOCS [<command-name> ...]",
+			"    Return documentation details about multiple Redis commands.",
+		})
 	default:
-		conn.WriteError("ERR Unknown COMMAND subcommand '" + args[0] + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "COMMAND"))
 	}
 }
 

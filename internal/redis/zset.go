@@ -301,7 +301,17 @@ func parseScoreBound(s string) (scoreBound, bool) {
 	return b, true
 }
 
-// formatScore 按 Redis 的方式输出分值：整数不带小数点，其余用最短表示。
+// formatScore 按 Redis 的方式输出分值。
+//
+// Go 的 strconv 没有一档能直接对上 Redis 的输出，三处都不一样：
+//
+//	整数     Redis 打 "3479099956230698"，%g 打 "3.479099956230698e+15"
+//	小数     Redis 打 "-0.000001"，       %g 打 "-1e-06"
+//	科学计数 Redis 打 "1e-7"，            %g 打 "1e-07"
+//
+// 第一条最要命：GEO 的 score 是 52 位 geohash（约 3.5e15），客户端拿到
+// 科学计数法去当整数解析会直接崩。下面按 Redis 的两级规则复刻：
+// 先试整数（double2ll），不行再走它的最短表示格式化（fpconv_dtoa）。
 func formatScore(score float64) string {
 	if math.IsInf(score, 1) {
 		return "inf"
@@ -309,6 +319,78 @@ func formatScore(score float64) string {
 	if math.IsInf(score, -1) {
 		return "-inf"
 	}
-	// -1 精度输出能精确往返的最短表示，避免 0.1 被打成 0.10000000000000001
-	return strconv.FormatFloat(score, 'g', -1, 64)
+	if math.IsNaN(score) {
+		return "nan"
+	}
+	// 能无损转成 int64 的就按整数打。范围限制照搬 Redis，
+	// 为的是避开 double 已经无法逐一表示的大整数区间。
+	const llMaxHalf = float64(math.MaxInt64 / 2)
+	if score >= -llMaxHalf && score <= llMaxHalf {
+		if ll := int64(score); float64(ll) == score {
+			return strconv.FormatInt(ll, 10)
+		}
+	}
+	return formatShortestRedisStyle(score)
+}
+
+// formatShortestRedisStyle 复刻 Redis 的 fpconv_dtoa 输出格式。
+//
+// 先取最短往返表示，拆成 digits × 10^k，再按 Redis 的三条分支选形态。
+// 分支条件里的 7 和 4 是 fpconv 的原始取值，看着魔幻但必须照抄——
+// 它们决定了 1e-6 用定点而 1e-7 用科学计数法这样的具体边界。
+func formatShortestRedisStyle(v float64) string {
+	// 'e' + 精度 -1 给出最短且能精确往返的表示，形如 "-1.2345e-07"
+	s := strconv.FormatFloat(v, 'e', -1, 64)
+	neg := false
+	if s[0] == '-' {
+		neg, s = true, s[1:]
+	}
+	mant, expPart, _ := strings.Cut(s, "e")
+	exp10, _ := strconv.Atoi(expPart)
+	digits := strings.Replace(mant, ".", "", 1)
+	nd := len(digits)
+	// 令 v = digits × 10^k
+	k := exp10 - (nd - 1)
+	absExp := exp10
+	if absExp < 0 {
+		absExp = -absExp
+	}
+
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	switch {
+	case k >= 0 && absExp < nd+7:
+		// 整数形态：补 k 个零
+		b.WriteString(digits)
+		b.WriteString(strings.Repeat("0", k))
+	case k < 0 && (k > -7 || absExp < 4):
+		// 定点形态
+		offset := nd + k
+		if offset <= 0 {
+			b.WriteString("0.")
+			b.WriteString(strings.Repeat("0", -offset))
+			b.WriteString(digits)
+		} else {
+			b.WriteString(digits[:offset])
+			b.WriteByte('.')
+			b.WriteString(digits[offset:])
+		}
+	default:
+		// 科学计数形态：指数恒带符号，且不补前导零
+		b.WriteByte(digits[0])
+		if nd > 1 {
+			b.WriteByte('.')
+			b.WriteString(digits[1:])
+		}
+		b.WriteByte('e')
+		if exp10 < 0 {
+			b.WriteByte('-')
+		} else {
+			b.WriteByte('+')
+		}
+		b.WriteString(strconv.Itoa(absExp))
+	}
+	return b.String()
 }

@@ -45,6 +45,11 @@ type txState struct {
 type watchRegistry struct {
 	mu       sync.Mutex
 	watchers map[watchKey]map[*txState]struct{}
+
+	// active 是当前登记的监视条目总数。写命令每次成功都要通知本表，
+	// 而绝大多数时刻根本没人 WATCH——先读一个原子量再决定是否拿锁，
+	// 让无监视时的代价降为一次原子加载。
+	active atomic.Int32
 }
 
 // watch 登记监视关系。
@@ -61,6 +66,7 @@ func (r *watchRegistry) watch(state *txState, db int, keys []string) {
 		}
 		r.watchers[wk][state] = struct{}{}
 		state.watching = append(state.watching, wk)
+		r.active.Add(1)
 	}
 }
 
@@ -71,6 +77,7 @@ func (r *watchRegistry) unwatchAll(state *txState) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.active.Add(-int32(len(state.watching)))
 	for _, wk := range state.watching {
 		if set, ok := r.watchers[wk]; ok {
 			delete(set, state)
@@ -84,7 +91,7 @@ func (r *watchRegistry) unwatchAll(state *txState) {
 
 // touch 标记这些 key 已被改动，让所有监视它们的事务作废。
 func (r *watchRegistry) touch(db int, keys []string) {
-	if len(keys) == 0 {
+	if len(keys) == 0 || r.active.Load() == 0 {
 		return
 	}
 	r.mu.Lock()
@@ -94,6 +101,21 @@ func (r *watchRegistry) touch(db int, keys []string) {
 	}
 	for _, key := range keys {
 		for state := range r.watchers[watchKey{db: db, key: key}] {
+			state.dirty.Store(true)
+		}
+	}
+}
+
+// touchAll 让全部在监视的事务作废（FLUSHDB/FLUSHALL 用：受影响的 key
+// 无法从命令参数列出）。
+func (r *watchRegistry) touchAll() {
+	if r.active.Load() == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, set := range r.watchers {
+		for state := range set {
 			state.dirty.Store(true)
 		}
 	}
@@ -158,7 +180,7 @@ func (s *Server) queueCommand(conn redcon.Conn, tx *txState, command string, arg
 	}
 	if !spec.checkArity(len(args)) {
 		tx.queueErr = true
-		conn.WriteError("ERR wrong number of arguments for '" + command + "' command")
+		conn.WriteError(errWrongArgs(command))
 		return
 	}
 	// 订阅相关命令会改变连接自身的模式，放进事务里没有意义也不安全
@@ -205,7 +227,7 @@ func (s *Server) cmdWatch(conn redcon.Conn, tenant *TenantStore, tx *txState, db
 		return
 	}
 	if len(args) == 0 {
-		conn.WriteError("ERR wrong number of arguments for 'WATCH' command")
+		conn.WriteError(errWrongArgs("WATCH"))
 		return
 	}
 	tenant.watch.watch(tx, dbIndex, args)
@@ -262,7 +284,7 @@ func (s *Server) cmdExec(conn redcon.Conn, tenant *TenantStore, tx *txState) {
 
 // execQueued 执行事务中的一条命令并处理其副作用。
 func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, qc queuedCommand) {
-	if isWriteCommand(qc.name) {
+	if isWriteCommand(qc.name, qc.args) {
 		if err := tenant.CheckTPS(); err != nil {
 			conn.WriteError("ERR tps limit exceeded")
 			return
@@ -275,8 +297,12 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 		return
 	}
 
-	if s.aof != nil && isPersistentWriteCommand(qc.name) {
+	if s.aof != nil && isPersistentWriteCommand(qc.name, qc.args) && tracked.effCmd != effectNoop {
+		s.appendEvictions(tenant)
 		aofCmd, aofArgs := normalizeForAOF(qc.name, qc.args)
+		if tracked.effCmd != "" {
+			aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
+		}
 		if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, aofCmd, aofArgs); err != nil {
 			logAOFFailure(tenant.InstanceID, aofCmd, err)
 		}
@@ -292,7 +318,7 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 // 过度失效只会让客户端多重试一次，方向是安全的。
 func (s *Server) invalidateWatchers(tenant *TenantStore, dbIndex int, command string, args []string) {
 	spec, ok := lookupCommand(command)
-	if !ok || !spec.write {
+	if !ok || !spec.isWriteWith(args) {
 		return
 	}
 	tenant.watch.touch(dbIndex, spec.affectedKeys(args))

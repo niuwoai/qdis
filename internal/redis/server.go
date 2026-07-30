@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/tidwall/redcon"
 
@@ -42,6 +43,50 @@ func normalizeForAOF(command string, args []string) (string, []string) {
 			out = append(out, "GET")
 		}
 		return command, out
+
+	case "EXPIRE", "PEXPIRE":
+		if len(args) != 2 {
+			return command, args
+		}
+		n, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return command, args
+		}
+		unit := time.Second
+		if command == "PEXPIRE" {
+			unit = time.Millisecond
+		}
+		at := time.Now().Add(time.Duration(n) * unit).UnixMilli()
+		return "PEXPIREAT", []string{args[0], strconv.FormatInt(at, 10)}
+
+	case "EXPIREAT":
+		if len(args) != 2 {
+			return command, args
+		}
+		sec, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return command, args
+		}
+		return "PEXPIREAT", []string{args[0], strconv.FormatInt(sec*1000, 10)}
+
+	case "GETEX":
+		// GETEX 的 EX/PX 同样是相对时间，重写为 PXAT；PERSIST/EXAT/PXAT 原样
+		if len(args) >= 3 {
+			switch strings.ToUpper(args[1]) {
+			case "EX", "PX":
+				n, err := strconv.ParseInt(args[2], 10, 64)
+				if err != nil {
+					return command, args
+				}
+				unit := time.Second
+				if strings.ToUpper(args[1]) == "PX" {
+					unit = time.Millisecond
+				}
+				at := time.Now().Add(time.Duration(n) * unit).UnixMilli()
+				return command, []string{args[0], "PXAT", strconv.FormatInt(at, 10)}
+			}
+		}
+		return command, args
 
 	case "SETEX", "PSETEX":
 		if len(args) != 3 {
@@ -98,7 +143,7 @@ func (s *Server) detachForSubscribe(conn redcon.Conn, pending redcon.Command) bo
 		return false
 	}
 	c := getConnCtx(conn)
-	sub := newSubscriber(dc, conn, c.instanceID)
+	sub := newSubscriber(dc, conn, c.instanceID, c.proto == 3)
 	c.sub = sub
 
 	s.subsMu.Lock()
@@ -215,10 +260,19 @@ func (s *Server) Stop() error {
 // handleCommand 是 redcon 读循环的入口。
 // 被接管的订阅连接不走这里，而是由 runSubscriberLoop 直接调用 dispatch。
 func (s *Server) handleCommand(conn redcon.Conn, cmd redcon.Command) {
-	c := getConnCtx(conn)
-	c.responseMu.Lock()
-	defer c.responseMu.Unlock()
 	s.dispatch(conn, cmd)
+}
+
+// transientString 把 redcon 当前读缓冲中的参数借成只读字符串。
+//
+// 只能用于本次 dispatch 内立即消费、绝不会保存参数的命令。redcon 在同一连接
+// 上串行调用 handler，且下一轮网络读取发生在 handler 返回之后，因此 GET 的
+// 查表期间底层字节稳定。写命令、事务入队和 AOF 路径仍必须复制。
+func transientString(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(raw), len(raw))
 }
 
 // touchAccessed 更新命令涉及的 key 的最近访问时间。
@@ -242,6 +296,20 @@ func (s *Server) touchAccessed(tenant *TenantStore, db *RedisDB, command string,
 	defer tenant.mu.Unlock()
 	for _, key := range keys {
 		db.touchLRUUnsafe(key)
+	}
+}
+
+// appendEvictions 把命令执行期间产生的淘汰以显式 DEL 落入 AOF/复制流。
+// 必须在 tenant 锁之外调用（AOF Rewrite 持文件锁后会取 tenant 读锁，
+// 反向持锁会死锁）；调用方需已持有 aofMu 以保证与本命令的先后顺序。
+func (s *Server) appendEvictions(tenant *TenantStore) {
+	if s.aof == nil {
+		return
+	}
+	for _, ev := range tenant.DrainEvictions() {
+		if err := s.aof.AppendRedis(tenant.InstanceID, ev.db, "DEL", []string{ev.key}); err != nil {
+			logAOFFailure(tenant.InstanceID, "DEL", err)
+		}
 	}
 }
 
@@ -269,18 +337,50 @@ func (s *Server) handleTransaction(conn redcon.Conn, tenant *TenantStore, comman
 
 // dispatch 解析并执行一条命令
 func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
-	args := make([]string, len(cmd.Args))
-	for i, arg := range cmd.Args {
-		args[i] = string(arg)
-	}
-
-	if len(args) == 0 {
+	if len(cmd.Args) == 0 {
 		conn.WriteError("ERR empty command")
 		return
 	}
 
-	command := strings.ToUpper(args[0])
-	args = args[1:]
+	cctx := getConnCtx(conn)
+
+	// 协商到 RESP3 的连接统一套一层写出包装。放在这里而不是每个命令里判断：
+	// WriteNull 的调用点遍布各处，包一层才不会漏。HELLO 自己不能走这条
+	// （它要在协商成功后才切换），因此它在自己的实现里处理。
+	if cctx.proto == 3 {
+		cctx.resp3.Conn = conn
+		conn = &cctx.resp3
+	}
+
+	// 命令名零分配解析：已知命令映射到表内共享常量，未知命令才走分配路径
+	//（反正马上要报 unknown command）。
+	command, known := canonicalCommand(cmd.Args[0])
+	if !known {
+		command = strings.ToUpper(string(cmd.Args[0]))
+	}
+
+	// 参数切片按连接复用。先清掉上一条命令的残留引用——否则 scratch 会把
+	// 早已无用的字符串一直钉在内存里。redcon 的 Args 指向会被复用的读缓冲，
+	// 会进入事务/AOF/值存储的参数必须复制。GET 的全部参数和普通 SET 的 key
+	// 只在本次 dispatch 内消费，可以借用；SET 新 key 在 applySet 入 map 前复制。
+	buf := cctx.argsBuf
+	if cap(buf) > 256 {
+		buf = nil // 偶发的超大 MSET 不该让这条连接永久占着大缓冲
+	}
+	for i := range buf {
+		buf[i] = ""
+	}
+	args := buf[:0]
+	borrowReadArgs := command == "GET" && (cctx.tx == nil || !cctx.tx.inMulti)
+	borrowSetKey := command == "SET" && (cctx.tx == nil || !cctx.tx.inMulti)
+	for i, a := range cmd.Args[1:] {
+		if borrowReadArgs || (borrowSetKey && i == 0) {
+			args = append(args, transientString(a))
+		} else {
+			args = append(args, string(a))
+		}
+	}
+	cctx.argsBuf = args
 
 	// 认证前可用的命令。这里的限速只针对「尚未认证」的连接，用于抵挡暴力破解和
 	// 空连接洪水；已认证连接的 PING/SELECT 走租户自己的 QPS 配额，不再受
@@ -295,7 +395,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		s.cmdAuth(conn, args)
 		return
 	case "PING", "QUIT", "SELECT", "HELLO":
-		if !isAuthenticated(conn) && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
+		if !cctx.authenticated && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
 			conn.WriteError("ERR rate limit exceeded")
 			return
 		}
@@ -315,7 +415,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 订阅模式下仅允许 Pub/Sub 相关命令
-	if isSubscribed(conn) {
+	if cctx.subscribed {
 		switch command {
 		case "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "PING", "QUIT":
 			// 允许
@@ -326,13 +426,13 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 其他命令需要认证
-	if !isAuthenticated(conn) {
+	if !cctx.authenticated {
 		conn.WriteError("NOAUTH Authentication required.")
 		return
 	}
 
 	// 获取租户
-	instanceID := getInstanceID(conn)
+	instanceID := cctx.instanceID
 	tenant, err := s.manager.GetTenant(instanceID)
 	if err != nil {
 		conn.WriteError("ERR tenant not found")
@@ -343,9 +443,16 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	// redcon 只在连接自身的读循环里 Flush，不接管的话推送消息会一直
 	// 卡在写缓冲区里发不出去。这条 SUBSCRIBE 交由订阅循环重新执行。
 	if command == "SUBSCRIBE" || command == "PSUBSCRIBE" {
-		if getSubscriber(conn) == nil && s.detachForSubscribe(conn, cmd) {
+		if cctx.sub == nil && s.detachForSubscribe(conn, cmd) {
 			return
 		}
+	}
+
+	// 命令元信息只查一次，后面全部走局部变量。
+	spec, hasSpec := lookupCommand(command)
+	dbIndex := cctx.selectedDB
+	if dbIndex < 0 || dbIndex >= NumDBs {
+		dbIndex = 0
 	}
 
 	// 事务控制指令自成一路：它们不进队列，也不受事务屏障约束
@@ -359,7 +466,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// MULTI 期间：命令只入队，不执行
-	if tx := getConnCtx(conn).tx; tx != nil && tx.inMulti {
+	if tx := cctx.tx; tx != nil && tx.inMulti {
 		if err := tenant.CheckQPS(); err != nil {
 			conn.WriteError("ERR rate limit exceeded")
 			return
@@ -380,14 +487,22 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 			conn.WriteError("ERR tps limit exceeded")
 			return
 		}
-		s.routeCommand(conn, tenant, tenant.GetDB(getSelectedDB(conn)), command, args)
+		s.routeCommand(conn, tenant, tenant.GetDB(dbIndex), command, args)
+		return
+	}
+
+	// 脚本自行管理锁：一次 EVAL 内的多条命令必须整体原子，因此要像 EXEC
+	// 一样持屏障写锁，而不是普通命令的读锁。走到下面的通用路径再取读锁，
+	// 之后在脚本里升级成写锁就是自死锁（RWMutex 不可重入）。
+	if isScriptCommand(command) {
+		s.handleScriptCommand(conn, cctx, tenant, dbIndex, command, args)
 		return
 	}
 
 	// 事务屏障读锁：与 EXEC 的写锁互斥，保证事务内的命令之间不会插入其他连接
 	// 的命令。无竞争时开销实测低于测量噪声（< 5%）。
-	tenant.txMu.RLock()
-	defer tenant.txMu.RUnlock()
+	txShard := tenant.txMu.RLock(cctx.id)
+	defer tenant.txMu.RUnlock(txShard)
 
 	// 检查 QPS（SUBSCRIBE 类命令跳过，避免阻塞订阅模式）
 	if command != "SUBSCRIBE" && command != "UNSUBSCRIBE" && command != "PSUBSCRIBE" && command != "PUNSUBSCRIBE" {
@@ -398,7 +513,13 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 写命令需检查 TPS
-	if isWriteCommand(command) {
+	isWrite := hasSpec && spec.isWriteWith(args)
+	if isWrite && ReplicaMode.Load() {
+		// 从节点只读；复制流的应用走 routeCommand，不经过这里
+		conn.WriteError("READONLY You can't write against a read only replica.")
+		return
+	}
+	if isWrite {
 		if err := tenant.CheckTPS(); err != nil {
 			conn.WriteError("ERR tps limit exceeded")
 			return
@@ -406,9 +527,14 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	// 路由到具体命令
-	db := tenant.GetDB(getSelectedDB(conn))
-	tracked := &trackingConn{Conn: conn}
-	if s.aof != nil && isPersistentWriteCommand(command) {
+	db := tenant.GetDB(dbIndex)
+	// trackingConn 从连接上下文复用：dispatch 串行于单条连接，
+	// 每条命令重置字段即可，省一次堆分配
+	tracked := &cctx.tracked
+	tracked.Conn = conn
+	tracked.hadError = false
+	tracked.effCmd, tracked.effArgs = "", nil
+	if s.aof != nil && isWrite && command != "PUBLISH" {
 		// 顺序屏障读锁只挡控制面变更，不同租户的写命令可以并行通过；
 		// 本租户的顺序由 aofMu 保证。此前这里用的是全局互斥锁，
 		// 开启 AOF 后所有租户的写命令会被排成一队。
@@ -419,19 +545,96 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 
 		s.routeCommand(tracked, tenant, db, command, args)
 		if !tracked.hadError {
-			s.invalidateWatchers(tenant, getSelectedDB(conn), command, args)
-			s.touchAccessed(tenant, db, command, args)
+			s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
+			// 先落本命令触发的淘汰 DEL，再落命令本身：从节点按序应用后
+			// 恰好有空间容纳本次写入，也不会替换掉主节点未淘汰的 key
+			s.appendEvictions(tenant)
+			if tracked.effCmd == effectNoop {
+				return
+			}
 			aofCmd, aofArgs := normalizeForAOF(command, args)
-			if err := s.aof.AppendRedis(instanceID, getSelectedDB(conn), aofCmd, aofArgs); err != nil {
+			if tracked.effCmd != "" {
+				aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
+			}
+			if err := s.aof.AppendRedis(instanceID, dbIndex, aofCmd, aofArgs); err != nil {
 				logAOFFailure(instanceID, aofCmd, err)
 			}
 		}
 		return
 	}
 	s.routeCommand(tracked, tenant, db, command, args)
-	if !tracked.hadError {
-		s.invalidateWatchers(tenant, getSelectedDB(conn), command, args)
-		s.touchAccessed(tenant, db, command, args)
+	if !tracked.hadError && hasSpec {
+		s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
+	}
+}
+
+// handleScriptCommand 是 EVAL/EVALSHA/SCRIPT 的入口。
+//
+// 它替脚本把锁一次性拿齐——屏障写锁保证脚本整体原子，AOF 顺序锁保证脚本
+// 产生的那串写在 AOF 里连续出现。脚本内部的 redis.call 因此不能再加任何
+// 一把，这也是 execScriptCommand 直接调 routeCommand 的原因。
+func (s *Server) handleScriptCommand(conn redcon.Conn, cctx *connCtx, tenant *TenantStore, dbIndex int, command string, args []string) {
+	if err := tenant.CheckQPS(); err != nil {
+		conn.WriteError("ERR rate limit exceeded")
+		return
+	}
+
+	// SCRIPT 子命令只动脚本缓存，不碰数据，不需要屏障
+	if command == "SCRIPT" {
+		s.cmdScript(conn, tenant, args)
+		return
+	}
+
+	readOnly := command == "EVAL_RO" || command == "EVALSHA_RO"
+	if !readOnly {
+		if ReplicaMode.Load() {
+			conn.WriteError("READONLY You can't write against a read only replica.")
+			return
+		}
+		if err := tenant.CheckTPS(); err != nil {
+			conn.WriteError("ERR tps limit exceeded")
+			return
+		}
+	}
+
+	tenant.txMu.Lock()
+	defer tenant.txMu.Unlock()
+	if s.aof != nil && !readOnly {
+		s.aof.RLock()
+		defer s.aof.RUnlock()
+		tenant.aofMu.Lock()
+		defer tenant.aofMu.Unlock()
+	}
+
+	db := tenant.GetDB(dbIndex)
+	switch command {
+	case "EVAL":
+		s.cmdEval(conn, tenant, db, dbIndex, args, false)
+	case "EVAL_RO":
+		s.cmdEval(conn, tenant, db, dbIndex, args, true)
+	case "EVALSHA":
+		s.cmdEvalSha(conn, tenant, db, dbIndex, args, false)
+	case "EVALSHA_RO":
+		s.cmdEvalSha(conn, tenant, db, dbIndex, args, true)
+	}
+}
+
+// afterWrite 处理命令成功后的两类副作用：WATCH 失效与 LRU 访问打点。
+// spec 由 dispatch 查好传入，避免这里再查一遍命令表。
+func (s *Server) afterWrite(tenant *TenantStore, db *RedisDB, dbIndex int, spec commandSpec, isWrite bool, args []string) {
+	if isWrite {
+		tenant.watch.touch(dbIndex, spec.affectedKeys(args))
+	}
+	if tenant.maintainLRU() {
+		keys := spec.affectedKeys(args)
+		if len(keys) == 0 {
+			return
+		}
+		tenant.mu.Lock()
+		for _, key := range keys {
+			db.touchLRUUnsafe(key)
+		}
+		tenant.mu.Unlock()
 	}
 }
 
@@ -460,6 +663,22 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdSetEX(conn, tenant, db, args, time.Millisecond, "PSETEX")
 	case "GETSET":
 		s.cmdGetSet(conn, tenant, db, args)
+	case "APPEND":
+		s.cmdAppend(conn, tenant, db, args)
+	case "STRLEN":
+		s.cmdStrLen(conn, db, args)
+	case "GETRANGE":
+		s.cmdGetRange(conn, db, args)
+	case "SETRANGE":
+		s.cmdSetRange(conn, tenant, db, args)
+	case "GETDEL":
+		s.cmdGetDel(conn, tenant, db, args)
+	case "GETEX":
+		s.cmdGetEx(conn, tenant, db, args)
+	case "INCRBYFLOAT":
+		s.cmdIncrByFloat(conn, tenant, db, args)
+	case "MSETNX":
+		s.cmdMSetNX(conn, tenant, db, args)
 	case "DEL":
 		s.cmdDel(conn, db, args)
 	case "INCR":
@@ -480,6 +699,34 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdExists(conn, db, args)
 	case "EXPIRE":
 		s.cmdExpire(conn, db, args)
+	case "PEXPIRE":
+		s.cmdPExpire(conn, db, args)
+	case "EXPIREAT":
+		s.cmdExpireAt(conn, db, args)
+	case "PEXPIREAT":
+		s.cmdPExpireAt(conn, db, args)
+	case "EXPIRETIME":
+		s.cmdExpireTime(conn, db, args)
+	case "PEXPIRETIME":
+		s.cmdPExpireTime(conn, db, args)
+	case "PERSIST":
+		s.cmdPersist(conn, db, args)
+	case "RENAME":
+		s.cmdRename(conn, tenant, db, args)
+	case "RENAMENX":
+		s.cmdRenameNX(conn, tenant, db, args)
+	case "COPY":
+		s.cmdCopy(conn, tenant, db, args)
+	case "UNLINK":
+		s.cmdDel(conn, db, args)
+	case "TOUCH":
+		s.cmdTouch(conn, tenant, db, args)
+	case "RANDOMKEY":
+		s.cmdRandomKey(conn, db, args)
+	case "FLUSHDB":
+		s.cmdFlushDB(conn, tenant, db, args)
+	case "FLUSHALL":
+		s.cmdFlushAll(conn, tenant, args)
 	case "TTL":
 		s.cmdTTL(conn, db, args)
 	case "PTTL":
@@ -502,6 +749,26 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdHDel(conn, tenant, db, args)
 	case "HINCRBY":
 		s.cmdHIncrBy(conn, tenant, db, args)
+	case "HMGET":
+		s.cmdHMGet(conn, db, args)
+	case "HMSET":
+		s.cmdHMSet(conn, tenant, db, args)
+	case "HLEN":
+		s.cmdHLen(conn, db, args)
+	case "HKEYS":
+		s.cmdHKeys(conn, db, args)
+	case "HVALS":
+		s.cmdHVals(conn, db, args)
+	case "HEXISTS":
+		s.cmdHExists(conn, db, args)
+	case "HSETNX":
+		s.cmdHSetNX(conn, tenant, db, args)
+	case "HINCRBYFLOAT":
+		s.cmdHIncrByFloat(conn, tenant, db, args)
+	case "HRANDFIELD":
+		s.cmdHRandField(conn, db, args)
+	case "HSCAN":
+		s.cmdHScan(conn, db, args)
 
 	// 列表命令
 	case "LPUSH":
@@ -552,6 +819,28 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdSIsMember(conn, db, args)
 	case "SCARD":
 		s.cmdSCard(conn, db, args)
+	case "SINTER":
+		s.cmdSetAlgebra(conn, db, 0, "SINTER", args)
+	case "SUNION":
+		s.cmdSetAlgebra(conn, db, 1, "SUNION", args)
+	case "SDIFF":
+		s.cmdSetAlgebra(conn, db, 2, "SDIFF", args)
+	case "SINTERSTORE":
+		s.cmdSetAlgebraStore(conn, tenant, db, 0, "SINTERSTORE", args)
+	case "SUNIONSTORE":
+		s.cmdSetAlgebraStore(conn, tenant, db, 1, "SUNIONSTORE", args)
+	case "SDIFFSTORE":
+		s.cmdSetAlgebraStore(conn, tenant, db, 2, "SDIFFSTORE", args)
+	case "SPOP":
+		s.cmdSPop(conn, tenant, db, args)
+	case "SRANDMEMBER":
+		s.cmdSRandMember(conn, db, args)
+	case "SMOVE":
+		s.cmdSMove(conn, tenant, db, args)
+	case "SMISMEMBER":
+		s.cmdSMIsMember(conn, db, args)
+	case "SSCAN":
+		s.cmdSScan(conn, db, args)
 
 	// 有序集合命令
 	case "ZADD":
@@ -578,16 +867,54 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdZRevRank(conn, db, args)
 	case "ZINCRBY":
 		s.cmdZIncrBy(conn, tenant, db, args)
+	case "ZPOPMIN":
+		s.cmdZPop(conn, tenant, db, false, "ZPOPMIN", args)
+	case "ZPOPMAX":
+		s.cmdZPop(conn, tenant, db, true, "ZPOPMAX", args)
+	case "ZREMRANGEBYRANK":
+		s.cmdZRemRangeByRank(conn, tenant, db, args)
+	case "ZREMRANGEBYSCORE":
+		s.cmdZRemRangeByScore(conn, tenant, db, args)
+	case "ZMSCORE":
+		s.cmdZMScore(conn, db, args)
+	case "ZRANDMEMBER":
+		s.cmdZRandMember(conn, db, args)
+	case "ZSCAN":
+		s.cmdZScan(conn, db, args)
 
 	// Stream 命令
 	case "XADD":
 		s.cmdXAdd(conn, tenant, db, args)
 	case "XRANGE":
-		s.cmdXRange(conn, db, args)
+		s.cmdXRange(conn, db, args, false)
+	case "XREVRANGE":
+		s.cmdXRange(conn, db, args, true)
 	case "XLEN":
 		s.cmdXLen(conn, db, args)
 	case "XREAD":
 		s.cmdXRead(conn, db, args)
+	case "XDEL":
+		s.cmdXDel(conn, tenant, db, args)
+	case "XTRIM":
+		s.cmdXTrim(conn, tenant, db, args)
+	case "XSETID":
+		s.cmdXSetID(conn, tenant, db, args)
+
+	// Stream 消费组
+	case "XGROUP":
+		s.cmdXGroup(conn, tenant, db, args)
+	case "XREADGROUP":
+		s.cmdXReadGroup(conn, tenant, db, args)
+	case "XACK":
+		s.cmdXAck(conn, tenant, db, args)
+	case "XPENDING":
+		s.cmdXPending(conn, db, args)
+	case "XCLAIM":
+		s.cmdXClaim(conn, tenant, db, args)
+	case "XAUTOCLAIM":
+		s.cmdXAutoClaim(conn, tenant, db, args)
+	case "XINFO":
+		s.cmdXInfo(conn, db, args)
 
 	// Pub/Sub 命令
 	case "SUBSCRIBE":
@@ -603,6 +930,26 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 	case "PUBSUB":
 		s.cmdPubsub(conn, tenant, args)
 
+	// 位图
+	case "SETBIT":
+		s.cmdSetBit(conn, tenant, db, args)
+	case "GETBIT":
+		s.cmdGetBit(conn, db, args)
+	case "BITCOUNT":
+		s.cmdBitCount(conn, db, args)
+	case "BITPOS":
+		s.cmdBitPos(conn, db, args)
+	case "BITOP":
+		s.cmdBitOp(conn, tenant, db, args)
+
+	// HyperLogLog
+	case "PFADD":
+		s.cmdPFAdd(conn, tenant, db, args)
+	case "PFCOUNT":
+		s.cmdPFCount(conn, db, args)
+	case "PFMERGE":
+		s.cmdPFMerge(conn, tenant, db, args)
+
 	// 内省命令
 	case "ECHO":
 		s.cmdEcho(conn, args)
@@ -612,12 +959,127 @@ func (s *Server) routeCommand(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		s.cmdConfig(conn, tenant, args)
 	case "COMMAND":
 		s.cmdCommand(conn, args)
+	case "ROLE":
+		s.cmdRole(conn, args)
 
 	// 服务器命令
 	case "INFO":
 		s.cmdInfo(conn, tenant, args)
 	case "DBSIZE":
 		s.cmdDBSize(conn, db, args)
+	case "TIME":
+		s.cmdTime(conn, args)
+
+	// 有序集合的字典序范围与集合运算
+	case "ZRANGEBYLEX":
+		s.cmdZRangeByLex(conn, db, args, false)
+	case "ZREVRANGEBYLEX":
+		s.cmdZRangeByLex(conn, db, args, true)
+	case "ZLEXCOUNT":
+		s.cmdZLexCount(conn, db, args)
+	case "ZREMRANGEBYLEX":
+		s.cmdZRemRangeByLex(conn, tenant, db, args)
+	case "ZUNION":
+		s.cmdZSetOp(conn, db, zsetOpUnion, "ZUNION", args)
+	case "ZINTER":
+		s.cmdZSetOp(conn, db, zsetOpInter, "ZINTER", args)
+	case "ZDIFF":
+		s.cmdZSetOp(conn, db, zsetOpDiff, "ZDIFF", args)
+	case "ZINTERCARD":
+		s.cmdZInterCard(conn, db, args)
+	case "ZUNIONSTORE":
+		s.cmdZSetOpStore(conn, tenant, db, zsetOpUnion, "ZUNIONSTORE", args)
+	case "ZINTERSTORE":
+		s.cmdZSetOpStore(conn, tenant, db, zsetOpInter, "ZINTERSTORE", args)
+	case "ZDIFFSTORE":
+		s.cmdZSetOpStore(conn, tenant, db, zsetOpDiff, "ZDIFFSTORE", args)
+	case "ZRANGESTORE":
+		s.cmdZRangeStore(conn, tenant, db, args)
+
+	// 位域与最长公共子序列
+	case "BITFIELD":
+		s.cmdBitField(conn, tenant, db, args, false)
+	case "BITFIELD_RO":
+		s.cmdBitField(conn, tenant, db, args, true)
+	case "LCS":
+		s.cmdLCS(conn, tenant, db, args)
+
+	// 多键弹出与 zset 阻塞弹出
+	case "LMPOP":
+		s.cmdMPop(conn, tenant, db, args, false)
+	case "ZMPOP":
+		s.cmdMPop(conn, tenant, db, args, true)
+	case "BLMPOP":
+		s.cmdBMPop(conn, tenant, db, args, false)
+	case "BZMPOP":
+		s.cmdBMPop(conn, tenant, db, args, true)
+	case "BZPOPMIN":
+		s.cmdBZPop(conn, tenant, db, args, true)
+	case "BZPOPMAX":
+		s.cmdBZPop(conn, tenant, db, args, false)
+
+	// 补齐的小命令
+	case "LPUSHX":
+		s.cmdPushX(conn, tenant, db, args, true)
+	case "RPUSHX":
+		s.cmdPushX(conn, tenant, db, args, false)
+	case "HSTRLEN":
+		s.cmdHStrLen(conn, db, args)
+	case "SUBSTR":
+		s.cmdSubstr(conn, db, args)
+	case "SINTERCARD":
+		s.cmdSInterCard(conn, db, args)
+	case "MOVE":
+		s.cmdMove(conn, tenant, db, args)
+
+	// 对象内省与转储
+	case "OBJECT":
+		s.cmdObject(conn, tenant, db, args)
+	case "DUMP":
+		s.cmdDump(conn, db, args)
+	case "RESTORE":
+		s.cmdRestore(conn, tenant, db, args)
+
+	// 排序
+	case "SORT":
+		s.cmdSort(conn, tenant, db, args)
+	case "SORT_RO":
+		s.cmdSortRO(conn, tenant, db, args)
+
+	// 脚本。正常路径由 dispatch 的脚本分支直接调用，走到这里只有一种情况：
+	// EVAL 被排进了 MULTI 队列，此刻 EXEC 已经持有屏障写锁与 AOF 锁。
+	case "EVAL":
+		s.cmdEval(conn, tenant, db, db.index, args, false)
+	case "EVAL_RO":
+		s.cmdEval(conn, tenant, db, db.index, args, true)
+	case "EVALSHA":
+		s.cmdEvalSha(conn, tenant, db, db.index, args, false)
+	case "EVALSHA_RO":
+		s.cmdEvalSha(conn, tenant, db, db.index, args, true)
+	case "SCRIPT":
+		s.cmdScript(conn, tenant, args)
+
+	// 地理位置
+	case "GEOADD":
+		s.cmdGeoAdd(conn, tenant, db, args)
+	case "GEOPOS":
+		s.cmdGeoPos(conn, db, args)
+	case "GEOHASH":
+		s.cmdGeoHash(conn, db, args)
+	case "GEODIST":
+		s.cmdGeoDist(conn, db, args)
+	case "GEOSEARCH":
+		s.cmdGeoSearch(conn, tenant, db, args)
+	case "GEOSEARCHSTORE":
+		s.cmdGeoSearchStore(conn, tenant, db, args)
+	case "GEORADIUS":
+		s.cmdGeoRadius(conn, tenant, db, args, false, false, "GEORADIUS")
+	case "GEORADIUS_RO":
+		s.cmdGeoRadius(conn, tenant, db, args, false, true, "GEORADIUS_RO")
+	case "GEORADIUSBYMEMBER":
+		s.cmdGeoRadius(conn, tenant, db, args, true, false, "GEORADIUSBYMEMBER")
+	case "GEORADIUSBYMEMBER_RO":
+		s.cmdGeoRadius(conn, tenant, db, args, true, true, "GEORADIUSBYMEMBER_RO")
 
 	default:
 		conn.WriteError(fmt.Sprintf("ERR unknown command '%s'", command))

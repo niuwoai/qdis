@@ -2,6 +2,785 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.0-rc6] - 2026-07-30
+
+### Added
+- 性能回归脚本新增独立的 256B、P=16 阶段：默认使用 50 个连接、2 个
+  `redis-benchmark` 客户端线程，对 QLite 与 Redis 7.2.5 分别执行
+  500 万次 SET 和 GET。JSON 使用 `p16_256byte_pipeline` 独立记录，
+  Markdown 明确区分 Pipeline 深度、连接数与客户端线程数。
+- `PERF_PHASES=p16` 可单独复跑该阶段；也可通过 `PERF_BASELINE_REPORT`
+  合并既有 P=1、大 keyspace 与 RDB 结果，生成带来源标记的完整报告。
+
+### Performance
+- 同机正式对拍使用 256B value、50 个连接、2 个客户端线程、每命令
+  500 万请求。P=16 时 QLite SET/GET 为 1,109,385/1,175,641 req/s，
+  Redis 7.2.5 为 950,029/1,110,124 req/s，QLite 分别达到
+  116.8%/105.9%。
+- P=16 的 QLite SET/GET P99 为 2.207ms/1.359ms，Redis 为
+  1.711ms/1.471ms；SET 吞吐领先但尾延迟仍高 29.0%，GET 则同时领先
+  吞吐并降低约 7.6% P99。
+
+## [1.15.0-rc5] - 2026-07-30
+
+### Performance
+- **RDB v2 改为可校验的二进制记录流，并把启动恢复改成逐条装载**。key/value、
+  hash 字段、集合成员和 Stream 内嵌字符串均按原始字节编码；加载时直接写入
+  最终 keyspace，不再同时保留整文件缓冲、完整解码对象树和最终数据库。
+  1 万 key × 256B 的加载微基准约 21～30ms、4.07MB 分配。
+- **key 迭代索引由 16B/string 槽压缩为 8B 指针 + 1B 长度**，超过 254B 的
+  key 才使用稀疏长度表；`SCAN`、`RANDOMKEY`、淘汰与 O(1) 尾填洞共用紧凑
+  访问器。10 万 string key 的强制 GC 存活堆由 rc4 的约 14.98MB 降至
+  14.19MB，固定容器开销约 93.9B/key。
+- **高重复短值做有界驻留**。每个逻辑库最多缓存 256 种、最长 16B 的只读
+  初始值，APPEND 首次写入时 copy-on-write；重复 3B 值的 10 万 key 测试
+  节省约 15.9B/key，唯一值 workload 的额外常驻量被限制在几 KiB。
+- 租户数据面查找改为控制面发布的不可变原子快照，QPS/TPS 当前秒计数由
+  CAS 重试循环改为原子加快速路径；普通 `SET` 覆盖已有 key 时借用本帧 key，
+  不再产生短命的 key 字符串分配。
+- 同机完整复测中，双方均写入 949,879 个 3-byte key：QLite RSS 增量从
+  rc4 的 197.11MiB 降至 151.14MiB，Redis 为 105.30MiB，放大率由
+  1.88x 收敛至 1.435x；P=16 SET/GET 为 85.64 万/148.66 万 req/s，
+  分别达到 Redis 7.2.5 的 98.7%/141.5%。
+- 970,000 × 2KiB 原始二进制值复测中，v2 快照为 1.88GiB，dump 峰值仅比
+  2.08GiB 稳态 RSS 高 169.36MiB；逐条恢复 2.627 秒可用，峰值 RSS
+  2.04GiB。相对 rc4 JSON 恢复的 12.983 秒和 3.91GiB，分别改善
+  4.94 倍和 47.8%，且任意非 UTF-8 样本校验通过。
+- 256B、50 客户端、500 万请求的 P=1 长跑中，QLite SET/GET 为
+  121,930/140,659 req/s，达到同轮 Redis 的 62.8%/67.5%。原子租户索引与
+  限速计数的微基准收益尚未稳定转化为端到端吞吐，协议循环仍是后续优化项。
+
+### Fixed
+- RDB v2 使用绝对纳秒过期时刻，停机时间不会延长短 TTL；加载时已经过期的
+  条目直接跳过。
+- RDB v2 末尾 CRC64 在任何租户安装前完成校验，损坏主快照可回退 `.bak`，
+  两份均损坏时保持现有内存数据不变。
+- v1 JSON 快照继续兼容读取，并在下一次保存时自动迁移为 v2。
+
+## [1.15.0-rc4] - 2026-07-30
+
+### Performance
+- **小 key 元数据再缩 25%**。将迭代位置、值类型和 TTL 标志压入一个
+  `uint32`，过期时刻移到现有 TTL 索引；`entry` 从 64 字节降到 48 字节，
+  不使用 `unsafe.Pointer` 多态布局。10 万 string key 强制 GC 的存活堆由
+  约 16.60MB 降到 14.98MB，约节省 16B/key；租户内存计量同步重新标定。
+- **RDB 保存改为有界流式编码**。按租户收集和释放快照，字符串值复用不可变
+  buffer，并以 32KiB 块直接进行 JSON 转义；每个 value 不再调用
+  `json.Marshal` 生成临时编码缓冲，也不再生成完整字符串副本和完整 JSON
+  缓冲。`.tmp fsync → .bak fsync → rename → 目录 fsync` 的原子语义及旧快照
+  格式保持兼容。970,000 × 2KiB 数据下，Go heap 峰值从 rc3 的 5.492GiB
+  降至 2.19GiB，RSS 峰值 2.26GiB，快照 2.445 秒完成并通过重载校验。
+- **无 Pipeline 协议循环减掉常驻分配**。本地固定 redcon v1.6.2 热路径补丁，
+  复用命令/参数/标记 scratch，直接读取连接缓冲，RESP 帧不再整包复制；跨
+  4KiB 边界时前移未消费尾部并复用容量。Apple M2 单核微基准中，RESP
+  GET/SET 解帧约 28ns/34ns、均为 0B/0 alloc；完整 GET 派发约 91ns、
+  0B/0 alloc。
+- GET/SET 命令名增加 ASCII 快速识别，GET 参数在同步只读周期内借用读缓冲；
+  QPS/TPS 秒级窗口使用进程级 100ms 缓存时钟，移除 redcon 单连接串行模型下
+  的重复响应锁。完整 SET 派发约 198ns、71B/2 alloc。
+- 同机端到端复测：256B、50 客户端、2 客户端线程、500 万请求、P=1 时，
+  QLite SET/GET 为 151,387/152,541 req/s，达到 Redis 7.2.5 的
+  67.4%/68.7%；约 95 万个 3-byte key 的 RSS 增量为 Redis 的 1.88x，
+  低于 rc3 的 2.98x。
+
+### Fixed
+- `COPY` 在源 key 带 TTL 时不再重复计入 TTL 固定成本，并确保替换目标前先
+  保存源过期时刻。
+- RDB 保存会直接跳过已经到期但尚未被惰性回收的条目，避免其在重启后复活为
+  永久 key。
+
+## [1.15.0-rc3] - 2026-07-29
+
+### Performance
+- **压缩百万级 key 的固定元数据**。`entry` 不再为每个 key 保存 16 字节的
+  Redis 类型字符串，改为 1 字节内部类型码；协议响应与 RDB/DUMP 格式仍在边界
+  转换为标准 `string/hash/list/set/zset/stream` 名称，不改变兼容行为。
+  `entry` 的 allocator size class 从 80 字节降到 64 字节，百万 key 理论节省
+  约 15.3 MiB，并减少 GC 扫描负担。
+- **按新布局重新标定租户内存计量**。Apple M2 / Go 1.26、10 万 string 实测：
+  存活堆从 18,189,856 B 降到 16,589,840 B，每 key 固定开销从 133.9 B
+  降到 117.9 B；账面计量与真实堆的比值由 0.80x 修正到 0.99x。
+- 新增 `TestEntryMetadataStaysCompact`，防止后续字段变更让 `entry` 悄悄跨回
+  80 字节 size class。
+- 完成 2GB 常驻数据下的 `GOGC=50`、`GO_MEMORY_LIMIT_BYTES=3.5GiB`
+  实测：全量热化后 RSS 从 rc2 默认 GC 的 3.98 GiB 降至约 3.00 GiB，
+  降幅约 24.7%；但端到端 GET/SET 吞吐中位数下降约 48%～73%，P99 明显
+  放大。因此该组合保留为内存优先档，不作为高吞吐默认值。
+- 压测发现 RDB 退出快照的峰值问题：当前实现先按类型物化完整数据，再生成完整
+  JSON 缓冲区；2GB 随机字符串数据的 Go 堆峰值达到约 5.6 GiB，证明
+  `GO_MEMORY_LIMIT_BYTES` 是软目标而非硬上限。已记录为下一阶段流式快照优化项。
+- 在停止 Colima、系统无新增 swap-out 的低负载环境下，用
+  `GOGC=100`、`GO_MEMORY_LIMIT_BYTES=8GiB` 重测，并与同机 Redis 7.2.5
+  对拍。官方默认 3-byte、P=16 口径下，QLite SET/GET 中位数为
+  98.1 万/130.2 万 req/s，达到同机 Redis 的 65%/74%；2GB 热工作集下，
+  QLite P=1 吞吐达到 Redis 的 80%～89%，P=16 GET 达到 95%～130%。
+  相比 `GOGC=50 + 3.5GiB`，热化 RSS 增加 23.8%，但 GET/SET 吞吐提升
+  3.2～4.5 倍，基数命令提升 8～10 倍。
+
+## [1.15.0-rc2] - 2026-07-29
+
+### Fixed
+- **交集计数的空 key 不再掩盖后续类型错误**。性能优化最初在遇到空输入时立即
+  返回 0，如果后面的 key 实际是 string 等错误类型，就漏掉了 Redis 应返回的
+  `WRONGTYPE`。现在先校验完全部输入类型，再执行空集短路；真实 Redis 7.2.5
+  差分测试覆盖 `SINTERCARD` 与 `ZINTERCARD` 两条路径。
+
+### Performance
+- **`SINTERCARD` / `ZINTERCARD` 不再物化完整交集**。两条命令只需要基数，
+  现在选择成员最少的输入进行遍历，对其余输入做 O(1) 成员查询；达到 `LIMIT`
+  立即停止。`ZINTERCARD` 也不再把每个 set/zset 复制成
+  `map[string]float64`。常见的 8 个以内输入使用栈上空间，热路径零堆分配。
+
+  Apple M2 单核、10 万成员 × 3 个输入、3 轮中位数：
+
+  | 场景 | 旧物化路径 | 新计数路径 | 提速 | 每次分配 |
+  |---|---:|---:|---:|---:|
+  | `SINTERCARD` 完整交集 | 27.0ms | 17.2ms | 1.6x | 6.99MB / 532 次 → 0 |
+  | `SINTERCARD LIMIT 10` | 47.1ms | 4.1µs | 约 11,600x | 6.99MB / 532 次 → 0 |
+  | `SINTERCARD` 最小集合在末尾 | 38.9ms | 7.1µs | 约 5,500x | 6.99MB / 532 次 → 0 |
+  | `ZINTERCARD LIMIT 10` | 97.6ms | 2.3µs | 约 43,300x | 17.48MB / 1306 次 → 0 |
+
+- 新增 `bench_cardinality_test.go`，把旧物化算法与新只计数算法放在同一个
+  benchmark 二进制内对比，持续监测耗时与分配回归。
+
+## [1.15.0-rc1] - 2026-07-29
+
+### Added
+- **补齐 29 个数据类命令**，命令表从 175 条增至 204 条。分四组落地，每组都用
+  差分测试（同样的命令分别发给真 Redis 7.2.5 与 qlite，逐字节比对）验收：
+
+  - **字典序范围与零散命令**：`ZRANGEBYLEX` / `ZREVRANGEBYLEX` / `ZLEXCOUNT` /
+    `ZREMRANGEBYLEX`、`SUBSTR`、`HSTRLEN`、`LPUSHX` / `RPUSHX`、`SINTERCARD`、`MOVE`
+  - **有序集合的集合运算**：`ZUNION` / `ZINTER` / `ZDIFF` 及其 `*STORE` 形式、
+    `ZINTERCARD`、`ZRANGESTORE`，支持 `WEIGHTS` / `AGGREGATE` / `WITHSCORES`
+  - **多键与阻塞弹出**：`LMPOP` / `ZMPOP` / `BLMPOP` / `BZMPOP` / `BZPOPMIN` / `BZPOPMAX`
+  - **位域与最长公共子序列**：`BITFIELD` / `BITFIELD_RO` / `LCS`
+
+- **`BITFIELD`**。`OVERFLOW WRAP|SAT|FAIL` 是位置相关的——只影响其后的操作，
+  一条命令里可以多次切换，放在末尾则对谁都不起作用。`FAIL` 下溢出的那一项
+  返回 nil，其余项照常执行，不是整条命令失败。无符号最多 `u63`：返回值是
+  有符号 64 位整数，`u64` 装不下。与 `SETBIT` 一样原地改值，保留 TTL。
+
+- **`LCS`** 求最长公共子序列。`IDX` 报的是匹配段，从字符串末尾往前生成，
+  所以结果天然倒序；`MINMATCHLEN` 只过滤列出的段，不影响 `len` 字段。
+  O(n*m) 的时间与空间，两串长度之积超过 32M 直接报错而不是把内存吃干；
+  DP 跑在租户锁之外，不会因为一次大 `LCS` 卡住整个租户。
+
+- **`test/aof_replay_test.rb`**：打死进程（`kill -9`）后按 AOF 恢复，
+  逐项比对状态，并直接检查 AOF 内容里不含 `LMPOP` / `BZPOPMIN` / `SPOP`
+  这类结果不确定的命令名。与 `persistence_test.rb` 是两回事——那边测的是
+  优雅停机后按 RDB 快照恢复，走不到重放这条路。
+
+### Fixed
+- **`LMPOP` / `ZMPOP` 曾被重复记进 AOF**：既记了改写后的确定形式，又被通用
+  写路径原样记了一遍。重放时那条原样的 `LMPOP` 会再弹一次，且未必弹中同一个
+  key——实测重启后 `l2` 从 `["z","w"]` 变成空、`z1` 少一个成员。
+
+  根因是效果改写机制只能「替换」不能「取消」。补上 `effectNoop` 标记后，
+  没弹出任何东西的调用不再留下记录，弹出了的则只留改写后的那一条。
+
+- **参数个数错误的命令名大小写**。真 Redis 用的是注册名，一律小写，子命令
+  写作 `parent|sub`（竖线，不是空格）；我们内部到处用大写，173 处全对不上。
+  客户端库里按错误串做分支的并不少见，差一个大小写就会漏判。统一收口到
+  `errWrongArgs`，未知子命令文案同样对齐（`ERR unknown subcommand 'x'. Try P HELP.`）。
+
+  这类分歧一直没被发现，是因为过去的用例都在探「行为」，很少故意把参数写错。
+  差分测试新增 `check_error_text` 专门盯它。
+
+- **`PUBSUB` 的未知子命令错误把子命令名大写了**。Redis 是原样回显，
+  `PUBSUB bogus` 该回 `'bogus'`。只测大写输入是发现不了的——大写进大写出，
+  看着一切正常；差分测试补上了小写与混合大小写的用例。
+
+- **补上 `CLIENT` / `CONFIG` / `COMMAND` / `PUBSUB` 的 `HELP` 子命令**。
+  `OBJECT` / `SCRIPT` / `XGROUP` / `XINFO` 早就有，这四个漏了。
+
+- **`XGROUP` / `XINFO` 先查 key 再认子命令**，把「参数个数错误」报成了
+  「key 不存在」。`XGROUP DESTROY nokey` 在真 Redis 上报的是前者。
+  子命令名与其参数个数现在都在碰 key 之前校验完。
+
+### Performance
+- **EVAL 大幅提速**。三处改动，每一处都是先 pprof 定位再动手，改完再量：
+
+  进程内测量（只含每次调用的固定开销，不含网络）：
+
+  | 脚本 | 原始 | 现在 | 提速 |
+  |---|---:|---:|---:|
+  | `return 1` | 94.8µs | 6.4µs | 14.7x |
+  | 拼接 KEYS/ARGV | 99.4µs | 8.9µs | 11.1x |
+  | 限流器（1 次 `redis.call`） | 157.0µs | 8.7µs | 18.0x |
+  | 稍长的脚本 | 263.3µs | 20.8µs | 12.7x |
+
+  端到端三方对拍（`redis-benchmark`，旧版二进制 / 新版 / 真 Redis 7.2.5 轮转，5 轮）：
+
+  | 口径 | 旧版 vs Redis | 新版 vs Redis | 新版 / 旧版 |
+  |---|---:|---:|---:|
+  | 带流水线（`-P 16`，纯服务端 CPU） | 慢 7.6~10.8x | 慢 **1.6~1.9x** | 快 4.0~6.7x |
+  | 不带流水线（往返时延占主导） | — | 慢 **约 1.25x** | — |
+
+  两个口径都要说：不带流水线时往返时延盖住了大部分 CPU 差距，看起来只慢 1.25 倍；
+  开了流水线把 CPU 成本暴露出来，真实差距是 1.6~1.9 倍。业务侧多数是前者，
+  但后者才是服务端本身的差距。
+
+  1. **缓存编译产物**。此前每次 `EVAL` 都要重新 `LoadString`，连 `EVALSHA`
+     也不例外——SHA 只省了网络传输，没省编译。实测这一项占空脚本执行时间的
+     **63%**（parse 30% + compile 32%）。`*lua.FunctionProto` 编译完只读，
+     可以安全地被多个解释器共享，每次执行用 `NewFunctionFromProto` 绑定即可。
+
+  2. **KEYS/ARGV 不再按默认容量建表**。gopher-lua 的 `NewTable()` 无条件
+     预分配一个 32 槽切片**和**一个 32 桶 map，两个表每条 `EVAL` 各付一次，
+     哪怕 KEYS/ARGV 是空的。改用 `CreateTable(len(items), 0)` 按需分配——
+     这两个表纯粹是数组，字符串 map 一次都用不上。占了 39%。
+
+  3. **归还解释器时不再无条件清 KEYS/ARGV**。每次执行开头都会重新赋值，
+     清理的唯一作用是别让池里的解释器攥着一份大入参，所以改成只在入参
+     超过 64 项时才清。那两次全局表写入占了近两成。
+
+  剩下的差距主要是 gopher-lua 的解释器本身比 C Lua 慢，这是纯 Go 部署的
+  既定代价。`context.WithTimeout` 每次建一个定时器还占约 10%，但那是死循环
+  脚本不会永久占住租户锁的保证，不打算省。
+
+- 新增 `internal/redis/bench_script_test.go`：脚本执行基准，脚本刻意写得短，
+  这样量到的是每次调用的固定开销而不是脚本本身。以及三个盯着这次改动的用例：
+  编译产物跨解释器共享时的并发安全（配合 `-race`）、语法错的脚本每次都要
+  报错（缓存了失败结果，不能第二次拿着 nil proto 去 panic）、以及
+  `TestScriptArgsDoNotLeakBetweenRuns`——不清 KEYS/ARGV 之后，入参绝不能
+  串到下一个脚本；把赋值挪进条件分支这个变异会让它变红。
+
+### Changed
+- 测试用服务端的 stdout/stderr 不再丢进 `/dev/null`，改为落到
+  `/tmp/qlite-test-server.log`。此前服务端 panic 在测试里只表现为一串
+  「Connection refused」，堆栈无处可寻——这次排查 `errWrongArgs` 的无限递归
+  就卡在这上面。
+
+## [1.14.0-rc2] - 2026-07-29
+
+### Fixed
+- **APPEND 不再是平方级的**。string 的值从不可变的 `string` 换成可增长的
+  `[]byte`，APPEND 由「每次复制整串」变成摊还 O(1)。
+
+  实测追加出一个 1.6MB 的串：**7.87 秒 → 0.32 秒（快 24 倍）**，与 Redis 持平
+  （此前慢 29 倍，且差距随串长继续拉大）。日志累积、缓冲拼接这类反复往同一个
+  key 追加的用法直接受益，`SETRANGE` 的扩展路径同理。
+
+  零拷贝靠两条不变式撑住，写在了 `entry.buf` 的注释里：**已有字节一经写入
+  不可再改**（唯一的原地操作是 append，它只写 len 之后的位置，因此更早读到的
+  切片始终有效），以及**一块 buffer 只能被一个 entry 引用**（COPY/RESTORE 必须
+  复制，否则两边各自 append 会写到同一个下标上互相踩）。
+  `TestStringBufferAliasing*` 专门盯这两条。
+
+  SET 路径没有为此变慢：写入时借的是 value 字符串的底层内存而不是再拷一份
+  （`cap` 严格等于 `len`，因此任何 append 都必然重新分配，绝不会写回字符串
+  那块）。中途试过老实复制的版本，受控 A/B 显示 SET 慢 14%~45%——为了修
+  APPEND 去拖慢 SET 是笔亏本买卖，故改成借用。
+
+  存储成本改按 `cap` 计量：append 的容量倍增是真的占住内存，只记 `len` 会让
+  反复追加的租户悄悄突破配额。
+
+### Changed
+- `TestAppendIsAmortizedConstant` 用「底层数组重新分配了几次」而不是墙钟耗时
+  做判据。计时断言在有负载的机器上必然不稳（实测单独跑通过、与其他用例并发
+  跑就超阈值），而重分配次数是确定的：摊还实现 32 次，每次复制整串的实现
+  20000 次，差两个数量级，怎么都不会误判。
+
+
+
+补齐 Stream 消费组、OBJECT、DUMP/RESTORE 与 RESP3，这四块做完后 Redis 6 的
+主要能力面就没有空缺了。差分测试扩到 405 条，过程中又抓出三个既有缺陷，
+其中两个是「不报错但结果是错的」。
+
+### Added
+- **Stream 消费组**：`XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER`、
+  `XREADGROUP`、`XACK`、`XPENDING`、`XCLAIM`、`XAUTOCLAIM`、
+  `XINFO STREAM|GROUPS|CONSUMERS`；同时补齐 `XREVRANGE` / `XDEL` / `XTRIM` /
+  `XSETID` 与 `XADD` 的 `NOMKSTREAM` / `MAXLEN` / `MINID`。
+
+  组游标、PEL 与消费者随 key 一起持久化和复制。这一点不做的后果是静默的：
+  消费者重启后 PEL 为空、以为一切都已确认，那批未处理的消息再也没人管。
+
+- **RESP3**：`HELLO 3` 协商，按连接记录协议版本。22 处类型差异全部是拿真实
+  Redis 逐字节对拍出来的——map / set / double / push / verbatim / `_` 空值，
+  以及带 `WITHSCORES` 时**嵌套层数**的变化（类型没变但结构变了，这处最容易漏）。
+
+  实测确认了几个容易想当然的反例：`SISMEMBER` 与 `EXPIRE` 仍是整数不是布尔，
+  `INCRBYFLOAT` 与 `GEODIST` 仍是 bulk string 不是 double，`SRANDMEMBER` 仍是
+  数组不是 set。协商成功却发错类型比不支持 RESP3 更糟——客户端会直接解析失败，
+  而不是干净地回落。
+
+- **OBJECT** `ENCODING|REFCOUNT|IDLETIME|FREQ|HELP` 与 **DUMP / RESTORE**。
+
+- 差分测试扩到 405 条，新增 Stream、消费组、OBJECT、DUMP/RESTORE 与 RESP3
+  五组。RESP3 那组走裸 socket 比对**原始字节**：客户端库会把 map/set/double
+  都还原成普通对象，类型差异在那一层已经看不见了，而类型正是 RESP3 的全部内容。
+
+### Fixed
+- **Stream 的字段顺序不再是随机的**。字段此前存在 `map[string]string` 里，
+  Go 的 map 迭代顺序随机——同一条记录连续 `XRANGE` 六次会出现三种字段顺序。
+  真实 Redis 保持插入顺序，按位置取字段的客户端会直接读错数据。改成扁平的
+  保序切片。
+
+- **`XADD *` 的自动 ID 不再导致主从分叉**。AOF 里原样记着 `XADD key *`，
+  重放时按当时的时间重新生成 ID，主从的条目标识因此不同。现在固化成具体 ID
+  再传播。
+
+- **ID 比较从字符串改成数值**。`"10-0"` 与 `"9-0"` 的字典序和数值序恰好相反，
+  按字符串比是静默错——`XRANGE st 2 10` 会漏掉或多出记录。
+
+- **`ZPOPMIN` / `ZPOPMAX` 的分值不再以科学计数法输出**。上一轮修分值格式时
+  漏掉了这条独立的输出路径。
+
+- **`XREVRANGE key + -` 不再返回空数组**：内部把上界 `+`（全 1）加一时回绕成
+  了 `0-0`，导致整个遍历一次都不执行。
+
+### Changed
+- Stream 条目的内存开销常量从 384B 重新标定到 80B（字段容器从 map 换成切片，
+  原来那个数里绝大部分是 map 的桶开销），并把消费组的 PEL 与消费者计入配额
+  ——一个长期不 ACK 的消费者会让 PEL 一直涨，不计量就是配额被悄悄突破。
+- `XADD` 的内存增量改为增量计算。此前每次写都要前后各算一遍整条流的总大小，
+  建一条 N 条记录的流是 O(N²)。
+
+### Known gaps
+- `XREAD` / `XREADGROUP` 的 `BLOCK` 接受参数但不阻塞。
+- `DUMP` 载荷与真实 Redis 不互通（尾部结构一致，值的序列化是私有的）。
+- `SMEMBERS` / `HGETALL` 的返回顺序与 Redis 不同（Redis 文档定义为「未指定」）。
+- `OBJECT ENCODING` 返回的是 Redis 的编码名，但我们的内部结构不同；
+  `XINFO STREAM` 的 radix-tree-* 两个字段同理，都是为兼容输出形状而折算的。
+
+## [1.13.0-rc1] - 2026-07-29
+
+补齐 Lua 脚本、GEO 与 SORT 三块能力，并引入与真实 Redis 的差分测试。
+差分测试当场揪出四个「不报错但结果是错的」缺陷——其中两个不在本轮新功能里，
+是既有代码带了很久的。
+
+### Added
+- **与真实 Redis 的差分测试**（`test/compat_test.rb`，213 条）。同一批命令
+  分别打给 `redis-server` 7.2 与 qlite，逐条比对返回值（含错误文案）。
+
+  加它是因为吃过亏：命令的边角语义靠记忆或读文档推断非常不可靠，而手抄
+  期望值一旦抄错，测试反而会把错误固化下来。这轮里我手写的期望值错了三次
+  （`BITCOUNT` 的 BIT 区间、`SORT` 的 `LIMIT -1 2`、分值格式），三次都是
+  差分测试纠正的。没装 `redis-server` 时整套跳过并明确说明，不伪装成通过。
+
+- **Lua 脚本**：`EVAL` / `EVALSHA` / `EVAL_RO` / `EVALSHA_RO` /
+  `SCRIPT LOAD|EXISTS|FLUSH|HELP`，含 `redis.call` / `pcall` /
+  `error_reply` / `status_reply` / `sha1hex` / `setresp`，以及 `cjson`。
+
+  三个设计决定：
+
+  1. **复制传播的是副作用，不是脚本**。脚本里每条写单独落 AOF，`EVAL`
+     本身一个字都不落。因此脚本用 `TIME`、随机数决定写什么都不会主从分叉
+     ——从节点只看到一串确定的写命令。实测：一个用 `TIME` 拼字符串的脚本，
+     主从取到的值逐字一致；脚本内的 `SPOP` 被固化成 `SREM` 后传播，
+     50 选 20 的随机弹出后两端成员集合完全相同。
+  2. **脚本整体持事务屏障写锁，与 EXEC 同级**。Lua 最经典的用途就是原子的
+     check-and-set，中途能被插入写入的话这类脚本会静默失效。去掉这把锁的
+     变异测试显示：8 并发各 60 次自增，480 次只落地 402 次。
+  3. **沙箱按白名单开库**。`os` / `io` / `debug` / `package` 一律不开，
+     `base` 库里 `dofile` / `loadfile` / `load` / `require` 等能触到文件
+     系统或绕过沙箱的也移除——这是多租户服务，脚本拿到 `io.open` 就等于
+     拿到整台机器。
+
+  脚本有 5 秒执行上限：执行期间攥着屏障写锁与 AOF 锁，一个 `while true do end`
+  打不断就是把整个租户永久挂死。脚本内的阻塞命令（`BLPOP` 等）退化为非阻塞，
+  同理。脚本缓存按租户隔离，一个租户的 `SCRIPT FLUSH` 不影响别人，
+  `EVALSHA` 也不会命中别的租户加载的脚本。
+
+- **GEO**：`GEOADD` / `GEOPOS` / `GEODIST` / `GEOHASH` / `GEOSEARCH` /
+  `GEOSEARCHSTORE` / `GEORADIUS` / `GEORADIUSBYMEMBER` 及两个 `_RO` 变体。
+  底层就是 zset、score 是 52 位 geohash，因此 `ZRANGE` / `ZREM` / TTL /
+  淘汰 / 复制全部沿用现成机制。编码与 Redis 逐位一致（实测
+  `ZSCORE Sicily Palermo` 两端同为 `3479099956230698`）。搜索按半径估算
+  精度取中心格加 8 邻域，再用精确球面距离过滤，复杂度取决于命中格子里的
+  成员数而非集合大小。
+
+- **SORT** / **SORT_RO**：支持 `BY` / `LIMIT` / `GET` / `ASC|DESC` /
+  `ALPHA` / `STORE`，`BY` 与 `GET` 均支持 `key*->field` 的 hash 模式。
+  `SORT` 只在带 `STORE` 时才算写命令——静态标成写会让从节点拒掉一条本来
+  合法的读命令，为此命令表新增了按参数判定的能力。
+
+- **TIME** 命令。
+
+### Fixed
+- **分值不再以科学计数法输出**。`formatScore` 用的是 Go 的 `%g`，
+  于是 `ZSCORE` 对 `1234567890` 返回 `"1.23456789e+09"`，客户端拿去当整数
+  解析直接就崩。Redis 的规则是「能无损装进 int64 就按整数打」。
+  `ZMSCORE` / `ZRANDMEMBER` / `ZSCAN` 三条输出路径此前各自绕开了统一的
+  格式化函数，一并收口。
+
+  这个缺陷被一条断言了错误行为的单测掩护着——测试写的就是
+  `1234567890 → "1.23456789e+09"`，把 Go 的行为当成了 Redis 的行为。
+  小数与科学计数的边界（`-0.000001` 用定点、`1e-7` 不补前导零）也一并对齐。
+
+- **脚本内的随机写命令不再主从分叉**。效果改写机制此前只认 `*trackingConn`，
+  脚本执行时命令写到的是另一种连接，类型断言静默失败——`SPOP` 照常返回结果，
+  确定形式却没进 AOF。改成接口后两条路径都覆盖。
+
+- **脚本内的阻塞命令不再真的阻塞**。判定依据是连接上的 `inMulti` 标记，
+  而脚本没有连接上下文，于是 `getConnCtx` 返回空 ctx、判定落空。
+  `BLPOP key 0` 在脚本里会攥着屏障写锁永久等下去。
+
+### Known gaps
+- `GEOSEARCHSTORE ... STOREDIST` 存的完整精度距离与 Redis 有约 1e-14 的
+  相对误差（190 公里上差 2e-11 米）：Go 的 `math.Sin/Cos/Asin` 与 C 的
+  libm 差 1 ULP。`GEODIST` 与 `WITHDIST` 输出到 4 位小数，看不出区别；
+  主从一致性不受影响（两端跑同一份 Go 代码）。
+- Lua 编译错误的具体措辞与 Redis 不同（两套语法分析器），错误码与
+  `user_script:行号` 一致。
+- `cjson` 是精简实现，不支持 `encode_sparse_array` 等调节项。
+
+## [1.12.0-rc1] - 2026-07-29
+
+补位图与基数统计两类命令，顺带修掉三个在写这轮测试时才暴露出来的缺陷——
+其中两个属于「不报错但结果是错的」，比缺功能严重。
+
+### Added
+- **位图命令**：`SETBIT` / `GETBIT` / `BITCOUNT` / `BITPOS` / `BITOP`。
+  与 Redis 一致，位图就是普通 string：`SET` 写的值 `GETBIT` 读得到，
+  `SETBIT` 写的值 `GET` 也读得到。`BITCOUNT` / `BITPOS` 支持 `BYTE|BIT`
+  单位与负数下标，`BITOP` 支持 `AND|OR|XOR|NOT`，短操作数按尾部补零参与
+  运算，结果为空时按 Redis 语义删除目标 key。
+
+  **已知代价**：Go 的 string 不可变，真的改动某一位时是 O(n) 复制。
+  写路径因此一律先判断「值是否真的会变」，目标位已是该值时直接返回、
+  零复制——按日打标、去重标记这类典型用法大量是重复置位，走的都是这条
+  快路径。
+
+- **HyperLogLog**：`PFADD` / `PFCOUNT` / `PFMERGE`，2^14 个寄存器，
+  实测 5 万基数误差 2.09%、1000 基数 2.40%、100 基数 0%（小基数走线性
+  计数修正）。`PFADD` 同样先只算「哪些寄存器要抬高」，稳态下不产生任何
+  复制，避免每次 add 都 memcpy 16KB。
+
+  **存储格式是 qlite 私有的，不与真实 Redis 的 HLL 二进制格式互通**：
+  Redis 用 6 位打包加稀疏编码，兼容它要实现整套编码，而我们只做
+  qlite↔qlite 复制，没有互通需求。代价是每个 HLL key 固定 16KB
+  （Redis 稠密表 12KB）。跨实例迁移 HLL 需要按业务重建，不能直接搬。
+
+### Fixed
+- **原地改值不再抹掉 TTL**（`APPEND` / `SETRANGE` / `INCRBYFLOAT` /
+  `SETBIT` / `PFADD` / `PFMERGE`）。此前所有 string 写都走同一个「顺手清
+  TTL」的入口，于是 `SETEX` 出来的会话 key 被 `APPEND` 一下就永生了，
+  且不报任何错。Redis 的规则是：整值替换（`SET` / `GETSET` / `MSET` /
+  `BITOP`）清 TTL，原地改值保留——两类现在由 `setStringEntryUnsafe` 与
+  `updateStringEntryUnsafe` 两个具名入口区分，调用点必须表态。
+  期望值逐条对着真实 Redis 7.2 实测过。
+
+- **复制流不再每 10 秒被自己掐断**。控制 API 的 `WriteTimeout: 10s` 对
+  长连接同样生效，复制流每 10 秒断一次；快照导出与 AOF rewrite 也一样，
+  等于给「数据集多大算正常」定了个隐藏上限，超了就静默失败。这四个耗时
+  由数据量决定的接口现已整体豁免写超时。
+
+- **断流后从位点续传，不再全量重引导**。此前从节点拿到任何流错误都会
+  回到引导，而每次引导都会让主节点 rewrite 一遍 AOF、epoch 随之改变，
+  形成「抖一下 → 全量重来 → rewrite → epoch 变了 → 再全量重来」的循环，
+  数据量越大越难收敛。实测 45 秒持续写入，重引导次数从 4 次降到 1 次。
+  只有主节点 rewrite 导致位点作废（409）才会重新引导。
+
+  同时给重同步加了退避：引导之后一条增量都没应用上就又要重同步，说明
+  重同步治不好这个病（例如某条增量恒定应用失败），此时必须退避——不然
+  一个坏掉的从节点就能靠反复触发 rewrite 把主节点压垮。实测无退避时
+  6 秒内重引导 290 次。
+
+### Notes
+- 新增 Go 单测：TTL 语义 11 例 + 内存记账 1 例、位图/HLL 覆盖、复制续传
+  与退避各 1 例（后四者都做过变异验证，确认能抓住对应回归）。
+- Ruby 端到端新增位图 19 项、HLL 8 项、TTL 语义 9 项。
+- 全量回归：Go `-race` 全绿，Ruby 361 项全过，复制端到端 16 项全过。
+
+## [1.11.0-rc1] - 2026-07-29
+
+补运维完备性的三个缺口。性能长尾收益已不足 10%，这轮换方向。
+
+### Added
+- **`INFO` 输出真实指标**，七个分节（Server/Clients/Memory/Persistence/
+  Stats/Replication/Keyspace），字段名沿用 Redis 约定，现成的监控采集器
+  可直接解析；支持 `INFO <section>` 过滤。此前只回一行写死的
+  `connected_clients:1`，监控无从下手。
+
+  **所有指标都是当前租户视角，不是进程视角**——多租户下把全进程的
+  keyspace 与内存暴露给单个租户既无意义也是信息泄露；进程级指标走
+  控制 API（有 token 鉴权）。新增 `used_memory_ratio`，容量告警直接用。
+
+- **过期与淘汰分开统计**（`expired_keys` / `evicted_keys`）。前者是业务
+  预期内的，后者是配额不足的信号，混在一起会掩盖真正需要扩容的情况。
+  三条回收路径（写命令惰性过期、读路径、后台抽样）都已计数。
+
+- **从节点复制状态可观测**：`GET /api/v1/replication/status` 在从节点上
+  返回 `linked` / `epoch` / `offset` / `applied_total` / `bootstraps` /
+  `idle_seconds` / `uptime_seconds` / `last_error`。
+
+  `idle_seconds` 是判读关键：`linked=true` 但 idle 持续增长说明流还连着
+  却没有数据流动；`linked=false` 才是真断链。此前从节点上这个接口只报
+  role，位点和错误都看不到——容灾方案没有可观测性等于半成品。
+
+- **AOF 自动 rewrite**（`AOF_AUTO_REWRITE_BYTES`，默认 64MB）。此前只有
+  手动端点，长跑必然涨到撑爆磁盘。
+
+  触发需同时满足三个条件，缺一不可：超过绝对阈值、增量超过上次基线
+  快照的规模、距上次 rewrite 超过 60 秒冷却。**冷却窗口是关键**：
+  每次 rewrite 都是一次全量 RDB dump，写入猛时 AOF 会反复触顶——实测
+  阈值设小时一分钟内触发 12 次，加冷却后降为 1 次。宁可让 AOF 暂时
+  超出阈值，也不能让 rewrite 本身变成负载。
+
+### Removed
+- `RedisDB.CheckAndDeleteExpired`：读路径重构后已无调用点。
+
+### 验证
+运维完备性 e2e 全过（INFO 指标、过期/淘汰分离、自动 rewrite 把 3.6MB
+压回 131KB、从节点状态字段完整）；复制 e2e 16 项、`-race`、
+Ruby 119+62+102 全绿。
+
+## [1.10.0-rc3] - 2026-07-29
+
+第六轮定向优化：AOF 行序列化改手写。组提交消掉系统调用后，写路径剩余
+成本的大头是 encoding/json 的反射编码。
+
+### Changed
+- **AOF 行序列化改为纯字节追加**，直接写进组提交缓冲：
+  每条 378ns / 2 allocs → **140ns / 0 allocs**（微基准，2.7×）。
+- **兼容性有双重护栏**：往返测试以标准库反序列化当裁判（覆盖引号、
+  反斜杠、控制字符、HTML 敏感字符、中文/emoji、非法 UTF-8、负数）；
+  纯 ASCII 快路径另与标准库**逐字节一致**。含转义的罕见字符串回退到
+  encoding/json，行为与旧实现完全相同——重放、复制流、旧文件混排通吃。
+- AppendRedis 去掉防御性的 args 克隆：序列化改为同步完成后不再持有引用。
+
+### 效果（load 4~5）
+- AOF everysec SET 管道：438k → **~490k（+12%）**；45 万行 AOF 逐行
+  JSON 解析零失败
+- 复制端到端 16 项重验全过；持久化 102 与 run_tests 119 全绿
+
+剩余差距（490k vs 无 AOF 948k）主要在 aofMu 的按租户串行与条目构造，
+属预期成本：AOF 语义要求单租户内执行顺序与落盘顺序一致。
+
+## [1.10.0-rc2] - 2026-07-29
+
+第五轮定向优化：AOF 组提交。此前开启 AOF 后每条写命令都要做一次
+write() 系统调用并重建一次通知通道，把管道写入从 95 万压到 23 万——
+这是持久化主节点与复制场景的最大单点损耗。
+
+### Changed
+- **AOF 追加改为组提交**（fsync=everysec/no）：appendEntry 只把字节追加进
+  内存缓冲（快路径零系统调用），后台 flusher 以约 200µs 的微批窗口一次性
+  落盘。单次 write() 摊销到整批命令；复制流的通知也从每条一次降为每批一次。
+  额外延迟远小于 everysec 的持久化窗口与复制网络往返。
+- **复制位点只在落盘后推进**：流式端点读的是文件，位点与文件字节严格一致；
+  bootstrap 取位点前强制 flush，保证返回的位点可立即续读。
+- **落盘失败是粘性错误**：一旦 write() 失败，后续写命令显式报错，
+  而不是无声丢数据（部分写入会被丢弃，避免文件里留下半条 JSON）。
+- **fsync=always 保持逐条直写 + Sync**，「返回即持久」的契约不变。
+- Close 先落盘再摘文件句柄（否则停机丢最后一批）；Rewrite 直接丢弃
+  pending——其效果已包含在刚落盘的快照里，落盘反而会污染新纪元。
+- **SPOP/SRANDMEMBER 单个弹出改为 O(1)**：不再收集全量成员再选
+  （大集合上单次弹出曾退化为 O(n)，吞吐仅为真实 Redis 的一半）。
+  Go map 遍历起点随机，取首个即近似随机采样——Redis 自身的 dict
+  桶级采样同样不保证均匀。
+
+### 效果（load 4~5，交替实测）
+| 场景 | rc1 | rc2 |
+| --- | --- | --- |
+| AOF everysec，SET 管道 | 231,125 | **438,293（1.9×）** |
+| 同上 + 1 从节点 | 153,061 | **357,727（2.3×）** |
+| 挂从开销 | -33.8% | **-18%** |
+| SPOP | 84,587 | **~103,000（+22%）** |
+
+复制端到端 16 项全过（改了 AOF 内核后重验），追平校验主从一致；
+go test -race 与 Ruby 三套件全绿。
+
+### 下一个候选（本轮未动）
+AOF 路径剩余成本主要是每条一次的 JSON 序列化（reflect 编码 ≈1µs）。
+换成手写序列化（保持完全相同的行格式）预计还有约一倍余量。
+
+## [1.10.0-rc1] - 2026-07-29
+
+### Added
+一次性补齐 44 个常用命令，命令总数 86 → 130：
+
+- **键**：PEXPIRE、EXPIREAT、PEXPIREAT、EXPIRETIME、PEXPIRETIME、PERSIST、
+  RENAME、RENAMENX、COPY（含 REPLACE，深拷贝）、UNLINK、TOUCH、RANDOMKEY、
+  FLUSHDB、FLUSHALL
+- **字符串**：APPEND、STRLEN、GETRANGE、SETRANGE、GETDEL、GETEX、
+  INCRBYFLOAT、MSETNX
+- **哈希**：HMGET、HMSET、HLEN、HKEYS、HVALS、HEXISTS、HSETNX、
+  HINCRBYFLOAT、HRANDFIELD、HSCAN
+- **集合**：SINTER、SUNION、SDIFF 及 *STORE 变体、SPOP、SRANDMEMBER、
+  SMOVE、SMISMEMBER、SSCAN
+- **有序集合**：ZPOPMIN、ZPOPMAX、ZREMRANGEBYRANK、ZREMRANGEBYSCORE、
+  ZMSCORE、ZRANDMEMBER、ZSCAN
+
+### Fixed
+- **EXPIRE/PEXPIRE 此前原样写入 AOF**，重放（重启或从节点）会以应用时刻
+  重新起算 TTL，本该早已过期的 key 会复活。现统一归一化为 PEXPIREAT
+  绝对时刻（GETEX 的 EX/PX 同理归一化为 PXAT）。
+
+### 复制与重放正确性
+- **SPOP 以确定性 SREM 进入 AOF/复制流**（记录实际弹出的成员）：随机弹出
+  原样重放会让主从各弹各的，必然分叉。新增 trackingConn 的「有效命令」
+  机制承载这类改写，事务路径同样生效。
+- FLUSHDB/FLUSHALL 无法从参数列出受影响的 key，WATCH 失效走新增的
+  touchAll（全量作废）。
+- RENAME 结清 key 名长度差额的固定成本；COPY 深拷贝并全额计费；
+  所有删除路径账面归零有测试看守。
+
+### Known Limitations
+- HSCAN/SSCAN/ZSCAN 为单批返回（游标恒 0）——SCAN 契约允许，容器大小
+  受租户内存配额约束；HRANDFIELD/SRANDMEMBER/ZRANDMEMBER 正 count 的
+  去重抽样为 O(n) 洗牌实现。
+- 仍未支持：SETBIT/位图、PFADD/HyperLogLog、GEO、Stream 消费组、
+  EVAL/脚本、SORT、OBJECT、DUMP/RESTORE。
+
+## [1.9.0-rc1] - 2026-07-29
+
+### Added
+**热从节点复制（容灾）**。qlite↔qlite 私有协议，支持一主多从、异步复制。
+
+设计上「AOF 文件即复制日志」：追加点是全部变更（数据命令、租户控制面、
+淘汰 DEL）的唯一收口，文件字节偏移即位点，Rewrite 递增世代号（epoch）。
+此前为 AOF 做的绝对时间改写（EX→PXAT、BLPOP→LPOP）让从节点在任意时刻
+重放都语义正确。**主节点开启复制必须 AOF_ENABLED=true。**
+
+- 主节点新增端点：`POST /api/v1/replication/bootstrap`（固化基线返回位点）、
+  `GET /api/v1/replication/stream?epoch&offset`（NDJSON 长连接追尾 AOF，
+  epoch 不符回 409 触发全量重同步）、`GET /api/v1/replication/status`、
+  `POST /api/v1/replication/promote`（从转主）。
+- 从节点：`REPLICA_OF=http://主控制API地址` + `MASTER_TOKEN` 启动。
+  流程：bootstrap → 拉 RDB 快照 → 持续应用增量；断线指数退避重连续传；
+  epoch 变更自动全量重同步；应用失败以重同步兜底。
+- **淘汰以显式 DEL 传播**：LRU 抽样是随机的，主从各自淘汰必然分叉。
+  主节点把每次淘汰记为 DEL 随流下发（先于触发它的写命令），从节点
+  禁用本地配额与淘汰裁决。过期不传播——绝对时间戳两边确定性一致。
+  淘汰 DEL 在 tenant 锁内收集、锁外落盘：Rewrite 持文件锁后会取
+  tenant 读锁做快照，反向加锁即死锁。
+- 从节点只读（写命令回 `READONLY ...`）；`ROLE`/`HELLO`/复制状态接口
+  如实上报角色；promote 停拉流、固化本地快照、恢复可写。
+
+### Fixed
+- 日志中间件的 responseWriter 包装缺 `Flush` 透传，导致任何流式端点
+  拿不到 `http.Flusher` 直接 500——复制流联调时抓出。
+
+### 验证（真实双进程端到端，16 项全过）
+快照传输（含 TTL）、增量流、只读拒写、**淘汰传播后主从 dbsize 与抽查值
+一致**、持续写入不间断、rewrite 触发全量重同步、promote 转主可写。
+
+### Known Limitations
+- 异步复制：主节点宕机瞬间未流出的写入会丢（RPO≈网络延迟+fsync 间隔）。
+- 全量重同步期间 bootstrap 会短暂阻塞主节点写入（Rewrite 临界区）。
+- 无自动故障转移：promote 是手动/外部编排动作。
+
+## [1.8.0-rc5] - 2026-07-29
+
+第四轮定向优化：存储层合并为单表。此前一个 key 分散在 4~7 张 map 里
+（类型表、按类型的值表、TTL 表、迭代下标表）加两条平行切片，一次 SET
+覆盖要做 8~10 次 map 操作，且全部发生在租户写锁内。
+
+### Changed
+- **keyspace 合并为 `map[string]*entry`**：类型、值、过期时刻、迭代下标、
+  LRU 时钟集中在一个条目里，一次查找拿到全部状态，字段原地修改。
+  类型名保留 interned 字符串（比较走指针快路径，30 处调用点零转换）；
+  过期时刻改存 UnixNano。
+- **SET 覆盖改为原地写**：不再「删旧建新」，省掉一次堆分配、若干 map 写
+  与迭代索引的摘除重挂；账务与删旧建新严格等价（零余额测试看守）。
+- **新增 ttlKeys 索引**（Redis 的独立 expires 字典同理）：后台过期回收器
+  只在带 TTL 的条目里抽样，低 TTL 密度的 keyspace 不再被 O(N) 扫描。
+- **持久化零改动**：访问器在边界上合成/还原旧的按类型分表格式，
+  RDB 实现完全不感知本次重构。
+- **TTL/PTTL 舍入对齐 Redis**：TTL 按毫秒四舍五入到秒——旧实现向下截断，
+  `SETEX 50` 后立刻 TTL 返回 49；且 macOS 墙钟仅微秒精度，本次改造后
+  一度在 49/50 间抖动。现在与 Redis 一致返回 50（行为变更，属修正）。
+
+### 效果（allocs 确定性；ns/op 于 load 11~22 测得）
+- dispatch SET：~800 → **~280 ns/op**（3×），allocs 3 → 2（覆盖不再建条目）
+- dispatch SET 并发：~650-900 → **~470 ns/op**
+- dispatch GET：~300 → ~175 ns/op；GET 并发稳定 172 ns/op
+- **与真实 Redis 交替对比：管道 SET 0.94x、管道 GET 0.95x**（此前 0.61/0.83），
+  单命令与数据结构类 0.75~0.94x
+- go test -race 全绿；Ruby 四套件 119+38+62+102 全通过；
+  内存零余额与随机操作账务测试全部通过
+
+## [1.8.0-rc4] - 2026-07-29
+
+第三轮定向优化：事务屏障读侧分片。上一轮后火焰图 top1 是 RWMutex 读者
+计数的原子操作（12.3%）——每条命令都要对 txMu 与 tenant.mu 各做一对
+RLock/RUnlock，8 核同时打一个租户时，同一个 readerCount 缓存行在核间弹跳。
+
+### Changed
+- **事务屏障 txMu 改为读侧分片（txBarrier）**。普通命令按连接序号固定映射
+  到 8 片中的一片、只锁自己那片（各片补齐到 128B 独占缓存行）；EXEC 按
+  固定升序锁全部分片。互斥语义与单把 RWMutex 完全等价：读者持任意一片
+  期间写者必然阻塞。锁序不变，未引入新的嵌套。
+- 阻塞命令固定用 0 号片：频率低，且读者持任意一片都与 EXEC 正确互斥。
+
+### 效果（8 核并发，load ~7）
+- dispatch GET 并发：~360-470 → **~169 ns/op**，三轮方差 ±0.5%（竞争消失）
+- dispatch SET 并发：~1766-3136 → **~650 ns/op**
+- 单核 GET ~148 ns/op，8 核 169 ns/op → 接近线性伸缩
+- 语义看守：事务原子性压力测试、阻塞命令全套、-race 全绿；
+  Ruby 四套件 119+38+62+102 全通过
+
+### 新增测试
+- txBarrier 专项：写者与任意片读者互斥、并发写者不死锁、任意 hint 映射合法
+
+### 下一个热点（本轮未动）
+剩余的 Int32.Add（13.4%）已换了来源：tenant.mu（keyspace 锁）的读者计数。
+对它做同样的读侧分片会让每条写命令多付 8 次加锁（写者需锁全片），
+且 tenant.mu 的直接使用点遍布所有命令实现（100+ 处），属大改动，单独立项。
+
+## [1.8.0-rc3] - 2026-07-29
+
+第二轮定向优化：分配瘦身。上一轮之后火焰图的最大项变成 GC
+（madvise 23% + mallocgc 12%），驱动它的是 dispatch 每条命令的 4~5 次堆分配。
+
+### Changed
+- **命令名零分配解析。** 已知命令经栈上缓冲大写化后，映射到命令表内共享的
+  常量字符串（map 以 string(buf) 形式查找，编译器不分配）；返回的常量可被
+  AOF、事务队列长期持有。未知命令才走分配路径——反正马上要报错。
+- **参数切片按连接复用。** 每条命令开头清掉上一条的残留引用后复用同一块
+  缓冲。安全前提有二且都已成立：同一连接的 dispatch 串行（redcon 读循环与
+  订阅循环皆然）；无任何消费方保存切片本身——AOF 与事务入队均克隆。
+  偶发超大 MSET 撑大的缓冲会被放弃，不让单条连接永久占用。
+- **trackingConn 从连接上下文复用**，每条命令重置字段即可，省一次堆分配。
+
+### 效果
+- 每命令堆分配（确定性指标，与负载无关）：GET 4 → **1**，SET 5 → **2**
+  ——剩下的是 key/value 拷贝本身，它们要进存储，省不掉。
+- GC 采样占比：madvise 23.4% → 8.3%，mallocgc 掉出 top10。
+- dispatch GET 约 317 ns/op、SET 约 970 ns/op（测量期间负载恰好回落，
+  ns/op 的改善含环境因素；allocs 与采样占比不含）。
+- 语义零变化：go test -race 全绿，Ruby 四套件 119+38+62+102 全通过。
+
+### 下一个热点（本轮未动）
+优化后 top1 变为 RWMutex 读锁的 readerCount 原子操作（12.3%）与调度等待
+——多连接打同一租户时，txMu/tenant.mu 两把读锁的缓存行弹跳。
+消除它需要锁分片或 per-key 并发结构，属架构级改动，单独立项。
+
+## [1.8.0-rc2] - 2026-07-29
+
+按 pprof 采样做的第一轮定向性能优化。热点不是猜的：先给完整 dispatch
+路径建基准并采样，`time.Now` 合计占 34.2% 的样本，命令表与连接上下文的
+重复查找占 7%。四处修改全部对着采样数据：
+
+### Changed
+- **删除连接上下文里只写不读的 lastUsed 打点。** getConnCtx 每次调用都取一次
+  time.Now 打观测时间戳，而 dispatch 一条命令要经过它 4~6 次——这个字段却
+  从未被任何逻辑消费。这是 time.Now 占比的最大来源。
+- **过期检查改为惰性取时。** 先查 TTL 表，有记录才调 time.Now；绝大多数 key
+  没有 TTL，单 key 路径（GET/SET/HGET 等 10 处）从此免掉一次取时。
+  批量遍历（KEYS/SCAN/MGET）保持共享一次取时不变。
+- **dispatch 只查一次命令表、只取一次连接上下文。** 此前 isWriteCommand /
+  touchAccessed / invalidateWatchers 各查一遍 commandTable，getSelectedDB
+  在写路径被调三遍；现在查找结果沿路传递，副作用处理合并进 afterWrite。
+- **WATCH 注册表加零监视快路径。** 每条成功的写命令都要通知注册表让相关
+  事务作废，此前无人 WATCH 时也要拿一次互斥锁；现在先读一个原子计数，
+  没人监视就直接返回。
+- SET 不带过期选项时不再取当前时间（parseSetOptions 惰性化）。
+
+### 效果（同机对比；机器负载 25+，绝对值仅供参考，采样占比与负载无关）
+- time.Now 采样占比：34.2% → 11.8%
+- dispatch GET：约 2070 → 约 850 ns/op（本机高负载下的中位）
+- 语义零变化：全部 Go 测试（-race）与 Ruby 三套件通过
+
+### 后续候选（本轮未动）
+- 单 key 多张 map（keys/typed/ttl/orderPos）合并为单表：mapaccess 仍占 12%，
+  但属于存储层重构，收益与风险都大，单独立项
+- GET 路径的 []byte→string 转换（4 allocs/op 的主体）
+
 ## [1.8.0-rc1] - 2026-07-28
 
 补齐客户端与运维工具在握手、探测阶段依赖的内省类命令。

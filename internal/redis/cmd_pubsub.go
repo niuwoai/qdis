@@ -9,7 +9,7 @@ import (
 // cmdSubscribe 处理 SUBSCRIBE 命令
 func (s *Server) cmdSubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SUBSCRIBE' command")
+		conn.WriteError(errWrongArgs("SUBSCRIBE"))
 		return
 	}
 	sub := getSubscriber(conn)
@@ -27,7 +27,7 @@ func (s *Server) cmdSubscribe(conn redcon.Conn, tenant *TenantStore, args []stri
 // cmdPSubscribe 处理 PSUBSCRIBE 命令
 func (s *Server) cmdPSubscribe(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PSUBSCRIBE' command")
+		conn.WriteError(errWrongArgs("PSUBSCRIBE"))
 		return
 	}
 	sub := getSubscriber(conn)
@@ -91,9 +91,10 @@ func (s *Server) cmdPUnsubscribe(conn redcon.Conn, tenant *TenantStore, args []s
 	setSubscribed(conn, s.pubSub.SubCount(sub) > 0)
 }
 
-// writeSubConfirm 输出 (P)SUBSCRIBE / (P)UNSUBSCRIBE 的三元组确认帧
+// writeSubConfirm 输出 (P)SUBSCRIBE / (P)UNSUBSCRIBE 的三元组确认帧。
+// RESP3 下这些确认帧同样是 push 类型，不是普通数组。
 func writeSubConfirm(conn redcon.Conn, kind, name string, count int) {
-	conn.WriteArray(3)
+	writePushLen(conn, 3)
 	conn.WriteBulkString(kind)
 	conn.WriteBulkString(name)
 	conn.WriteInt(count)
@@ -101,7 +102,7 @@ func writeSubConfirm(conn redcon.Conn, kind, name string, count int) {
 
 // writeEmptyUnsubConfirm 输出无订阅可取消时的确认帧（channel 位为 nil）
 func writeEmptyUnsubConfirm(conn redcon.Conn, kind string) {
-	conn.WriteArray(3)
+	writePushLen(conn, 3)
 	conn.WriteBulkString(kind)
 	conn.WriteNull()
 	conn.WriteInt(0)
@@ -110,7 +111,7 @@ func writeEmptyUnsubConfirm(conn redcon.Conn, kind string) {
 // cmdPublish 处理 PUBLISH 命令
 func (s *Server) cmdPublish(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'PUBLISH' command")
+		conn.WriteError(errWrongArgs("PUBLISH"))
 		return
 	}
 	conn.WriteInt(s.pubSub.Publish(getInstanceID(conn), args[0], args[1]))
@@ -119,7 +120,7 @@ func (s *Server) cmdPublish(conn redcon.Conn, tenant *TenantStore, args []string
 // cmdPubsub 处理 PUBSUB 子命令
 func (s *Server) cmdPubsub(conn redcon.Conn, tenant *TenantStore, args []string) {
 	if len(args) < 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PUBSUB' command")
+		conn.WriteError(errWrongArgs("PUBSUB"))
 		return
 	}
 	instanceID := getInstanceID(conn)
@@ -145,7 +146,17 @@ func (s *Server) cmdPubsub(conn redcon.Conn, tenant *TenantStore, args []string)
 		}
 	case "NUMPAT":
 		conn.WriteInt(s.pubSub.NumPat(instanceID))
+	case "HELP":
+		writeSimpleHelp(conn, "PUBSUB", []string{
+			"CHANNELS [<pattern>]",
+			"    Return the currently active channels matching a <pattern> (default: '*').",
+			"NUMPAT",
+			"    Return number of subscriptions to patterns.",
+			"NUMSUB [<channel> ...]",
+			"    Return the number of subscribers for the specified channels, excluding",
+			"    pattern subscriptions(default: no channels).",
+		})
 	default:
-		conn.WriteError("ERR unknown subcommand '" + subCmd + "'")
+		conn.WriteError(errUnknownSubcommand(args[0], "PUBSUB"))
 	}
 }

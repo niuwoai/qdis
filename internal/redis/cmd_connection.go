@@ -11,7 +11,7 @@ import (
 // cmdAuth 处理 AUTH 命令
 func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 	if len(args) < 1 || len(args) > 2 {
-		conn.WriteError("ERR wrong number of arguments for 'AUTH' command")
+		conn.WriteError(errWrongArgs("AUTH"))
 		return
 	}
 
@@ -59,7 +59,7 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 // cmdSelect 处理 SELECT 命令（选择数据库 0-15）
 func (s *Server) cmdSelect(conn redcon.Conn, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SELECT' command")
+		conn.WriteError(errWrongArgs("SELECT"))
 		return
 	}
 	dbIndex, err := strconv.Atoi(args[0])
@@ -74,7 +74,7 @@ func (s *Server) cmdSelect(conn redcon.Conn, args []string) {
 // cmdPing 处理 PING 命令
 func (s *Server) cmdPing(conn redcon.Conn, args []string) {
 	if len(args) > 1 {
-		conn.WriteError("ERR wrong number of arguments for 'PING' command")
+		conn.WriteError(errWrongArgs("PING"))
 		return
 	}
 

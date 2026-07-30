@@ -1,15 +1,13 @@
 package redis
 
 import (
-	"time"
-
 	"github.com/tidwall/redcon"
 )
 
 // cmdSAdd 处理 SADD 命令
 func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SADD' command")
+		conn.WriteError(errWrongArgs("SADD"))
 		return
 	}
 
@@ -25,7 +23,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	set, exists := db.setKeys[key]
+	set, exists := db.setVal(key)
 	if !exists {
 		set = make(map[string]struct{})
 	}
@@ -53,8 +51,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		set[member] = struct{}{}
 	}
 	if !exists {
-		db.setKeys[key] = set
-		db.setKeyTypeUnsafe(key, TypeSet)
+		db.setKeyTypeUnsafe(key, TypeSet).obj = set
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -63,7 +60,7 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdSRem 处理 SREM 命令
 func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SREM' command")
+		conn.WriteError(errWrongArgs("SREM"))
 		return
 	}
 
@@ -78,7 +75,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -95,7 +92,6 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if len(set) == 0 {
-		delete(db.setKeys, key)
 		db.dropEmptyCollectionUnsafe(key)
 	}
 
@@ -110,7 +106,7 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdSMembers 处理 SMEMBERS 命令
 func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SMEMBERS' command")
+		conn.WriteError(errWrongArgs("SMEMBERS"))
 		return
 	}
 
@@ -121,8 +117,8 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
-		conn.WriteArray(0)
+	if db.keyExpiredNowUnsafe(key) {
+		writeSetLen(conn, 0)
 		return
 	}
 
@@ -131,9 +127,9 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
-		conn.WriteArray(0)
+		writeSetLen(conn, 0)
 		return
 	}
 
@@ -142,7 +138,8 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 		members = append(members, member)
 	}
 
-	conn.WriteArray(len(members))
+	// RESP3 下是 set 类型（~），RESP2 下是普通数组
+	writeSetLen(conn, len(members))
 	for _, member := range members {
 		conn.WriteBulkString(member)
 	}
@@ -151,7 +148,7 @@ func (s *Server) cmdSMembers(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSIsMember 处理 SISMEMBER 命令
 func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'SISMEMBER' command")
+		conn.WriteError(errWrongArgs("SISMEMBER"))
 		return
 	}
 
@@ -163,7 +160,7 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		conn.WriteInt(0)
 		return
 	}
@@ -173,7 +170,7 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -189,7 +186,7 @@ func (s *Server) cmdSIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdSCard 处理 SCARD 命令
 func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'SCARD' command")
+		conn.WriteError(errWrongArgs("SCARD"))
 		return
 	}
 
@@ -200,7 +197,7 @@ func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		conn.WriteInt(0)
 		return
 	}
@@ -210,7 +207,7 @@ func (s *Server) cmdSCard(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 
-	set, ok := db.setKeys[key]
+	set, ok := db.setVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return

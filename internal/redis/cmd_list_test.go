@@ -12,7 +12,7 @@ func TestLPushPreservesRedisOrder(t *testing.T) {
 
 	tenant.RLock()
 	defer tenant.RUnlock()
-	got := db.listKeys["items"].ToSlice()
+	got := mustList(db, "items").ToSlice()
 	want := []string{"c", "b", "a"}
 	if len(got) != len(want) {
 		t.Fatalf("list length = %d, want %d", len(got), len(want))

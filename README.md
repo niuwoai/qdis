@@ -7,7 +7,7 @@
 - ✅ 多租户隔离：每个 Redis 实例独立 keyspace
 - ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）
 - ✅ REST 控制 API：创建、删除、查询租户
-- ✅ RDB 持久化：JSON 格式快照
+- ✅ RDB 持久化：v2 二进制流快照（兼容读取 v1 JSON）
 - ✅ RESP 协议：兼容标准 Redis 客户端
 
 ## 快速开始
@@ -47,7 +47,10 @@ export PERSISTENCE_INTERVAL=5
 | UNAUTH_CMD_PER_SEC | 1000 | 未认证命令每 IP 每秒上限 |
 | AUTH_MAX_FAILURES | 100 | AUTH 连续失败多少次后锁定该 IP |
 | AUTH_LOCKOUT_SECONDS | 60 | AUTH 锁定时长（秒） |
+| REPLICA_OF | - | 非空即以从节点启动，值为主节点控制 API 地址（如 http://10.0.0.1:16380）|
+| MASTER_TOKEN | 同 CONTROL_TOKEN | 从节点访问主节点控制 API 的 token |
 | GO_MEMORY_LIMIT_BYTES | 0（不设置） | 进程级 Go 软内存上限，见「内存计量与容量规划」 |
+| GOGC | 100（Go 默认） | GC 目标百分比；50 属于内存优先压测档，2GB 实测会显著降低 RSS，但吞吐与 P99 代价较大，不建议未经压测直接用于生产 |
 
 安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
 NAT/负载均衡之后」的常见部署，直接暴露公网时应调低。详见
@@ -95,36 +98,126 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **连接**：PING, AUTH, QUIT, SELECT, ECHO, HELLO
 - **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS）
 - **事务**：MULTI, EXEC, DISCARD, WATCH, UNWATCH
-- **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET
+- **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET, APPEND, STRLEN, GETRANGE, SETRANGE, SUBSTR, GETDEL, GETEX, INCRBYFLOAT, MSETNX, LCS
   - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
-- **键**：EXISTS, EXPIRE, TTL, PTTL, KEYS, SCAN, TYPE
+  - `LCS` 求最长公共子序列（不是子串），支持 `LEN` / `IDX` / `MINMATCHLEN` / `WITHMATCHLEN`；
+    时间与空间都是 O(n*m)，两串长度之积超过 32M 时直接报错而不是把内存吃干
+- **键**：EXISTS, EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME, PERSIST, TTL, PTTL, KEYS, SCAN, TYPE, RENAME, RENAMENX, COPY, UNLINK, TOUCH, RANDOMKEY, FLUSHDB, FLUSHALL
   - `KEYS` / `SCAN` 支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、`[a-z]` 与反斜杠转义
   - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，按游标分批返回，需循环到游标为 `0`
-- **哈希**：HGET, HSET, HGETALL, HDEL, HINCRBY
-- **列表**：LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
+- **哈希**：HGET, HSET, HMGET, HMSET, HGETALL, HDEL, HINCRBY, HINCRBYFLOAT, HLEN, HKEYS, HVALS, HEXISTS, HSETNX, HSTRLEN, HRANDFIELD, HSCAN
+- **列表**：LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP, LMPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
   - `LPOP` / `RPOP` 支持 count 参数
-- **阻塞命令**：BLPOP, BRPOP, BLMOVE, BRPOPLPUSH
-  - 超时支持小数秒，`0` 表示无限等待；`MULTI` 内退化为非阻塞版本
-- **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SCARD
-- **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZREM, ZCARD, ZSCORE, ZCOUNT, ZRANK, ZREVRANK, ZINCRBY
+  - `LMPOP numkeys key... LEFT|RIGHT [COUNT n]` 从第一个非空的 key 上弹出
+- **阻塞命令**：BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP, BZMPOP, BZPOPMIN, BZPOPMAX
+  - 超时支持小数秒，`0` 表示无限等待；`MULTI` 与脚本内退化为非阻塞版本
+  - `BZPOPMIN` / `BZPOPMAX` 回的是扁平的 `[key, member, score]` 三元组，
+    与 `BZMPOP` 的嵌套形态不同
+  - 写进 AOF/复制流的是**改写后的确定形式**（`BLMPOP` → `LPOP <实际的key> <实际条数>`）。
+    原样记录会让重放挑中另一个 key，或者在没数据时把重放线程挂死。
+    `test/aof_replay_test.rb` 打死进程后按 AOF 恢复，逐项比对状态
+- **集合**：SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SINTER, SUNION, SDIFF, SINTERCARD, SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SPOP, SRANDMEMBER, SMOVE, SSCAN
+  - `SINTERCARD` 直接从最小集合统计交集，不物化结果；`LIMIT` 命中后立即停止
+- **有序集合**：ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
+  ZREVRANGEBYLEX, ZRANGESTORE, ZREM, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX,
+  ZCARD, ZSCORE, ZMSCORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK, ZINCRBY, ZRANDMEMBER,
+  ZPOPMIN, ZPOPMAX, ZMPOP, ZSCAN
   - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
   - 区间端点支持 `-inf`、`+inf` 与 `(` 开区间
-- **Stream**：XADD, XRANGE, XLEN, XREAD
+  - 字典序区间（`BYLEX`）端点用 `[x` / `(x` / `-` / `+`，只在所有成员分值相同时有意义
+- **有序集合的集合运算**：ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD
+  - 支持 `WEIGHTS` / `AGGREGATE SUM|MIN|MAX` / `WITHSCORES`
+  - 遵循 Redis 的两处特例：权重为 `0` 乘无穷大得 `0`，`+inf` 与 `-inf` 相加得 `0`
+  - 源可以是集合（按分值 1 计），目标已存在时无论原类型一律覆盖
+- **位图**：SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO
+  - 位图即普通 string，两套命令互通；`BITCOUNT` / `BITPOS` 支持 `BYTE|BIT` 单位与负数下标
+  - `BITOP` 支持 `AND|OR|XOR|NOT`，短操作数尾部补零，结果为空时删除目标 key
+  - `BITFIELD` 把 string 当任意位宽整数数组读写：`GET|SET|INCRBY <type> <offset> [value]`
+    加 `OVERFLOW WRAP|SAT|FAIL`。无符号最多 `u63`（返回值是有符号 64 位，`u64` 装不下），
+    有符号最多 `i64`；偏移量带 `#` 前缀时以类型宽度为单位
+  - `OVERFLOW` 是**位置相关**的：只影响其后的操作，一条命令里可以多次切换；
+    `FAIL` 下溢出的那一项返回 nil，其余项照常执行
+  - `BITFIELD` 与 `SETBIT` 一样原地改值，保留 TTL
+- **HyperLogLog**：PFADD, PFCOUNT, PFMERGE
+  - 2^14 寄存器，实测 5 万基数误差约 2%；存储格式为 qlite 私有，见「尚未支持」
+- **Stream**：XADD, XRANGE, XREVRANGE, XLEN, XREAD, XDEL, XTRIM, XSETID
+  - `XADD` 支持 `NOMKSTREAM` / `MAXLEN` / `MINID`（`~` 语法接受，但裁剪始终是精确的）
+  - 字段保持插入顺序；ID 按数值比较（`10-1` 大于 `2-1`）
+  - `XREAD` 的 `BLOCK` 接受但不阻塞，见「尚未支持」
+- **Stream 消费组**：XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER,
+  XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO STREAM|GROUPS|CONSUMERS
+  - 组游标、PEL 与消费者随 key 一起持久化和复制，重启与故障切换后待确认消息不丢
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
-- **服务器**：INFO, DBSIZE
+- **地理位置**：GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, GEORADIUS, GEORADIUSBYMEMBER（含 `_RO` 变体）
+  - 底层就是 zset、score 是 52 位 geohash，`ZRANGE` / `ZREM` / TTL / 淘汰 / 复制全部沿用现成机制
+  - 编码与 Redis 逐位一致，两边的 `ZSCORE`、`GEOPOS`、`GEOHASH` 输出相同
+- **排序**：SORT, SORT_RO
+  - 支持 `BY` / `LIMIT` / `GET` / `ASC|DESC` / `ALPHA` / `STORE`；`BY` 与 `GET` 支持 `key*->field` 的 hash 模式
+  - 不带 `STORE` 时是纯读命令，从节点上可执行
+- **脚本**：EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT LOAD|EXISTS|FLUSH|HELP
+  - 提供 `redis.call` / `pcall` / `error_reply` / `status_reply` / `sha1hex`，以及精简版 `cjson`
+  - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
+  - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
+  - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
+  - 编译产物按 SHA 缓存复用，同一份脚本只解析编译一次。实测端到端比缓存前快 4~6.7 倍，
+    与真 Redis 的差距从慢 7.6~10.8 倍收窄到慢 1.6~1.9 倍（`redis-benchmark -P 16`，
+    暴露纯服务端 CPU）；普通不带流水线的用法下往返时延占主导，只慢约 1.25 倍。
+    剩下的差距来自 gopher-lua 解释器本身比 C Lua 慢，这是纯 Go 部署的既定代价
+- **对象内省与转储**：OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP, DUMP, RESTORE
+  - `OBJECT ENCODING` 返回 Redis 的编码名（listpack / hashtable / skiplist /
+    intset / embstr / raw …），门限取 Redis 的默认配置。**但我们的内部结构
+    与 Redis 不同**（列表是环形缓冲、集合与哈希是 Go map、有序集合是 map 加
+    btree），这个字段表达的是「紧凑的小对象还是展开的大对象」这一层信息，
+    不能用来推断实际内存布局
+  - `DUMP` / `RESTORE` 的载荷格式是 qlite 私有的，见「尚未支持」
+- **服务器**：INFO, DBSIZE, TIME, ROLE
+- **协议**：RESP2 与 RESP3（`HELLO 3` 协商）
+  - RESP3 下 `HGETALL` / `CONFIG GET` / `XINFO STREAM` 是 map，`SMEMBERS` /
+    `SUNION` / `SINTER` / `SDIFF` / `SPOP key count` 是 set，`ZSCORE` /
+    `ZINCRBY` / `GEOPOS` 等是 double，带 `WITHSCORES` 的范围查询变成二元组
+    数组，Pub/Sub 消息是 push 帧
+  - 这 22 处差异是拿真实 Redis 逐字节对拍出来的，见 `test/compat_test.rb`
 
 ## 尚未支持
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
-- 脚本：`EVAL` / `EVALSHA` / `SCRIPT`
-- 有序集合的阻塞命令：`BZPOPMIN` / `BZPOPMAX`
-- RESP3（`HELLO 3` 按 Redis 约定返回 `NOPROTO`，客户端回落到 RESP2）
+- **`XREAD` / `XREADGROUP` 的 `BLOCK` 不阻塞**：参数被接受并校验，但立即返回。
+  真正的阻塞需要接进 BLPOP 那套等待机制。明确说明好过静默忽略——
+  调用方以为自己在等待、实际在空转轮询，是更难查的问题
 - `CONFIG SET`（配额与策略按租户下发，请用控制 API）
-- Stream 消费组：`XGROUP` / `XREADGROUP` / `XACK`
-- 位图、HyperLogLog、GEO
-- 主从复制、Sentinel、Cluster
+- 脚本的 `SCRIPT KILL` 与 `FUNCTION` 系列（脚本靠 5 秒执行上限兜底，不支持手动 kill）
+- Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
 - 淘汰策略中的 LFU：`allkeys-lfu` / `volatile-lfu`
+- **`SETRANGE` 在中间改写时仍是 O(n)**：`APPEND` 与向后扩展的 `SETRANGE` 已是
+  摊还 O(1)，但改写已有字节必须换一块新 buffer（这是零拷贝读的安全前提），
+  因此那条路径仍要复制整串。反复改写同一个大串的用法要留意。
+- **`GEOSEARCHSTORE ... STOREDIST` 的完整精度距离与 Redis 有约 1e-14 的相对
+  误差**（190 公里上差 2e-11 米）：Go 的 `math.Sin/Cos/Asin` 与 C 的 libm 差
+  1 ULP。`GEODIST` 与 `WITHDIST` 输出到 4 位小数，看不出区别；主从一致性
+  不受影响（两端跑同一份 Go 代码）。
+- **Lua 编译错误的具体措辞与 Redis 不同**（两套语法分析器），错误码与
+  `user_script:行号` 一致。
+- **`DUMP` 的载荷与真实 Redis 不互通**：尾部结构（2 字节版本号 + 8 字节 CRC64）
+  一致，但值本身是 qlite 私有的序列化。要互通就得把 Redis 整套 RDB 值编码
+  实现一遍，而我们的内部结构本来就不同。同实例、qlite 集群内的搬迁不受影响，
+  跨到真 Redis 需按业务重建。
+- **v2 RDB 已按原始字节保存任意 Redis 字符串**：key/value、集合成员及
+  Stream 内嵌字段都不经过 UTF-8 转码，并以 CRC64 检查完整性。旧 v1 JSON
+  快照仍可读取并在下次保存时迁移；但旧文件里已经被 JSON 替换掉的非法 UTF-8
+  字节无法事后还原。
+- **`SMEMBERS` / `HGETALL` 的返回顺序与 Redis 不同**：Redis 的小集合走 listpack
+  恰好保持插入序，我们用 Go map 是随机序。Redis 文档把这两者的顺序定义为
+  「未指定」，依赖它本来就不安全，但从 Redis 迁移过来时值得留意。
+- **`OBJECT IDLETIME` 在非 LRU 淘汰策略下反映的是「距上次写入多久」**而不是
+  「距上次访问多久」：读命令只在 LRU 类策略下刷新访问时钟，这是为了让默认的
+  `noeviction` 不为此付出代价。
+- **`XINFO STREAM` 的 `radix-tree-keys` / `radix-tree-nodes` 是为兼容输出形状
+  而折算的**，我们的存储是切片，没有基数树，别拿它们估算内存。
+- **HyperLogLog 与真实 Redis 的二进制格式不互通**：Redis 用 6 位打包加稀疏
+  编码，本实现用每寄存器一字节的私有稠密表（每个 HLL key 固定 16KB）。
+  qlite↔qlite 的复制与持久化不受影响，但 HLL 无法在两种实现之间直接搬迁，
+  跨实例迁移需按业务重建。
 
 ## 内存计量与容量规划
 
@@ -151,6 +244,19 @@ export GO_MEMORY_LIMIT_BYTES=2147483648
 
 设了之后，Go 运行时会在接近上限时加大回收力度（内存压力转成 CPU 开销），
 而不是等着被 OOM killer 杀掉。
+
+rc6 完整报告补充了 256B、50 连接、2 客户端线程的 P=16 对拍：QLite
+SET/GET 为 1,109,385/1,175,641 req/s，分别达到 Redis 7.2.5 的
+116.8%/105.9%。这里 P=16 表示每连接的 Pipeline 深度，不是 16 个线程。
+
+同机 95 万个 3-byte key 对拍中，QLite RSS 增量为 151.14MiB，
+Redis 7.2.5 为 105.30MiB，放大率已由 rc4 的 1.88x 收敛至 1.435x
+（rc3 为 2.98x）。970,000 × 2KiB 原始二进制值的 RDB v2 重载耗时由
+12.983 秒降到 2.627 秒，峰值 RSS 由 3.91GiB 降到 2.04GiB；dump 峰值
+只比稳态高 169.36MiB。P=1 长跑仍为 Redis 的 62.8%/67.5%，是下一轮明确
+目标。完整参数、延迟与重载结果可通过
+[`test/perf_optimization_test.rb`](test/perf_optimization_test.rb) 复跑，或查看
+[`reports/perf-optimization-1.15.0-rc6.md`](reports/perf-optimization-1.15.0-rc6.md)。
 
 ## REST API
 
@@ -187,6 +293,12 @@ ruby test/p0_regression_test.rb
 # 功能端到端：事务、WATCH、列表与有序集合命令
 ruby test/feature_test.rb
 
+# 差分测试：同样的命令分别发给真 Redis 与 qlite，逐字节比对（含错误文案）
+ruby test/compat_test.rb
+
+# AOF 重放：kill -9 打死进程后按 AOF 恢复，验证不确定命令已固化成确定形式
+ruby test/aof_replay_test.rb
+
 # 报告输出到 reports/*.{json,md}
 ```
 
@@ -194,10 +306,13 @@ Go 单元测试：
 
 ```bash
 go test -race ./...
+
+# 交集计数性能回归（旧物化路径与只计数路径同机对比）
+go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 ```
 
 ## 版本
 
-当前版本：1.8.0-rc1
+当前版本：1.15.0-rc6
 
 详见 [CHANGELOG.md](CHANGELOG.md)

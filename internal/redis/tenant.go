@@ -38,15 +38,30 @@ type TenantStore struct {
 
 	CreatedAt time.Time
 
-	// txMu 是事务屏障：普通命令持读锁，EXEC 持写锁，
+	// txMu 是事务屏障：普通命令持读锁，EXEC 持写锁（锁全部分片），
 	// 从而保证事务内的命令之间不会插入其他连接的命令。
-	txMu sync.RWMutex
+	txMu txBarrier
 
 	// watch 维护 WATCH 的反向索引
 	watch watchRegistry
 
 	// blocking 维护 BLPOP 等阻塞命令的等待队列
 	blocking blockingRegistry
+
+	// scripts 是 EVAL/EVALSHA 的脚本缓存。按租户隔离：一个租户的
+	// SCRIPT FLUSH 不该清掉别人的缓存，EVALSHA 也不该命中别人加载的脚本。
+	scripts *scriptCache
+
+	// expiredKeys 是累计因 TTL 到期被回收的 key 数。与 evictedKeys 分开统计：
+	// 过期是业务预期内的，淘汰是配额不足的信号，混在一起会掩盖真正的问题。
+	expiredKeys atomic.Int64
+
+	// pendingEvictions 是本次命令执行期间淘汰掉的 key（锁内收集）。
+	// 复制要求淘汰必须以显式 DEL 传播——LRU 抽样是随机的，主从各自淘汰
+	// 必然分叉。不能在淘汰现场直接追加 AOF：Rewrite 持文件锁后会取
+	// tenant 读锁做快照，反向加锁即死锁；因此这里只记录，
+	// 由 dispatch 在释放 tenant 锁之后、追加本命令之前统一落成 DEL。
+	pendingEvictions []evictedKey
 
 	// aofMu 串行化本租户「执行命令 + 追加 AOF」，保证落盘顺序与内存变更顺序
 	// 一致。按租户而非全局加锁：重放按 instanceID 分派，租户之间的相对顺序
@@ -56,10 +71,14 @@ type TenantStore struct {
 
 // NewTenantStore 创建新的租户存储
 func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) *TenantStore {
+	// TenantStore 也可在包外单独构造；同步一次限流时钟，避免没有 manager
+	// collector 的短生命周期用法从零秒窗口起步。
+	startRateClock()
 	ts := &TenantStore{
 		InstanceID: instanceID,
 		Password:   password,
 		CreatedAt:  time.Now(),
+		scripts:    newScriptCache(),
 	}
 	ts.memoryLimit.Store(memoryLimit)
 	ts.qpsLimit.Store(int64(qpsLimit))
@@ -166,7 +185,7 @@ func (ts *TenantStore) GetKeyCount() int {
 	defer ts.mu.RUnlock()
 	n := 0
 	for i := 0; i < NumDBs; i++ {
-		n += len(ts.dbs[i].keys)
+		n += len(ts.dbs[i].entries)
 	}
 	return n
 }
@@ -186,18 +205,37 @@ type TenantManager struct {
 	mu      sync.RWMutex
 	tenants map[string]*TenantStore
 
+	// tenantIndex 是只读快照，供每条 Redis 命令的租户查找使用。
+	// 租户增删/恢复属于低频控制面操作，发布时复制一次 map；数据面因此
+	// 只做 atomic load + map lookup，不再让所有连接争抢同一把 RWMutex。
+	tenantIndex atomic.Pointer[tenantIndex]
+
 	collector *expirationCollector
 }
+
+type tenantIndex map[string]*TenantStore
 
 // NewTenantManager 创建租户管理器并启动全局过期回收器。
 // 调用方应在退出前调用 Close 停止回收 goroutine。
 func NewTenantManager() *TenantManager {
+	startRateClock()
 	tm := &TenantManager{
 		tenants: make(map[string]*TenantStore),
 	}
+	tm.publishTenantIndexUnsafe()
 	tm.collector = newExpirationCollector(tm)
 	tm.collector.start()
 	return tm
+}
+
+// publishTenantIndexUnsafe 发布当前租户表的不可变副本。调用方必须持有 tm.mu
+// 写锁，或像构造函数一样尚未把 tm 暴露给其他 goroutine。
+func (tm *TenantManager) publishTenantIndexUnsafe() {
+	index := make(tenantIndex, len(tm.tenants))
+	for id, tenant := range tm.tenants {
+		index[id] = tenant
+	}
+	tm.tenantIndex.Store(&index)
 }
 
 // Close 停止后台过期回收，供进程退出时调用。
@@ -217,15 +255,17 @@ func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit i
 	}
 
 	tm.tenants[instanceID] = NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	tm.publishTenantIndexUnsafe()
 	return nil
 }
 
 // GetTenant 获取租户
 func (tm *TenantManager) GetTenant(instanceID string) (*TenantStore, error) {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-
-	tenant, exists := tm.tenants[instanceID]
+	index := tm.tenantIndex.Load()
+	if index == nil {
+		return nil, ErrTenantNotFound
+	}
+	tenant, exists := (*index)[instanceID]
 	if !exists {
 		return nil, ErrTenantNotFound
 	}
@@ -241,6 +281,7 @@ func (tm *TenantManager) DeleteTenant(instanceID string) error {
 		return ErrTenantNotFound
 	}
 	delete(tm.tenants, instanceID)
+	tm.publishTenantIndexUnsafe()
 	return nil
 }
 
@@ -290,6 +331,7 @@ func (tm *TenantManager) SetTenant(tenant *TenantStore) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	tm.tenants[tenant.InstanceID] = tenant
+	tm.publishTenantIndexUnsafe()
 }
 
 // Lock 锁定租户（用于持久化）

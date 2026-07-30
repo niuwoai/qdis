@@ -44,9 +44,9 @@ func TestSetExpireOptions(t *testing.T) {
 		args    []string
 		wantTTL string
 	}{
-		{"EX 秒", []string{"k", "v", "EX", "100"}, "99"},
-		{"PX 毫秒", []string{"k", "v", "PX", "100000"}, "99"},
-		{"PXAT 绝对毫秒", []string{"k", "v", "PXAT", itoa(int(time.Now().Add(100 * time.Second).UnixMilli()))}, "99"},
+		{"EX 秒", []string{"k", "v", "EX", "100"}, "100"},
+		{"PX 毫秒", []string{"k", "v", "PX", "100000"}, "100"},
+		{"PXAT 绝对毫秒", []string{"k", "v", "PXAT", itoa(int(time.Now().Add(100 * time.Second).UnixMilli()))}, "100"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,7 +65,8 @@ func TestSetClearsTTLUnlessKeepTTL(t *testing.T) {
 	run(s, tenant, db, "SET", "k", "v", "EX", "100")
 
 	run(s, tenant, db, "SET", "k", "v2", "KEEPTTL")
-	if ttl, _ := run(s, tenant, db, "TTL", "k"); ttl != "99" {
+	// TTL 与 Redis 一致按毫秒四舍五入，刚设置的 100 秒读回就是 100
+	if ttl, _ := run(s, tenant, db, "TTL", "k"); ttl != "100" {
 		t.Fatalf("KEEPTTL 应保留过期时间，实际 TTL=%s", ttl)
 	}
 
@@ -122,8 +123,8 @@ func TestSetEXAndGetSet(t *testing.T) {
 	if reply, _ := run(s, tenant, db, "SETEX", "k", "50", "v"); reply != "OK" {
 		t.Fatalf("SETEX 失败: %q", reply)
 	}
-	if ttl, _ := run(s, tenant, db, "TTL", "k"); ttl != "49" {
-		t.Fatalf("SETEX 的 TTL 期望 49，实际 %s", ttl)
+	if ttl, _ := run(s, tenant, db, "TTL", "k"); ttl != "50" {
+		t.Fatalf("SETEX 的 TTL 期望 50（Redis 按毫秒四舍五入），实际 %s", ttl)
 	}
 	if reply, _ := run(s, tenant, db, "SETEX", "k", "0", "v"); !strings.Contains(reply, "invalid expire time") {
 		t.Fatalf("SETEX 0 应报错，实际 %q", reply)

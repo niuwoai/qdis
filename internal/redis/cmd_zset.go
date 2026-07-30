@@ -3,7 +3,6 @@ package redis
 import (
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -32,14 +31,13 @@ func normalizeRankRange(start, stop, length int) (int, int, bool) {
 	return start, stop, true
 }
 
-// writeZMembers 输出成员列表，withScores 时按 member/score 交替输出。
+// writeZMembers 输出成员列表。
+//
+// withScores 的形态两种协议下不同：RESP2 是扁平交替数组，
+// RESP3 是二元组数组且分值为 double 类型，交给 writeScoredMembers 统一处理。
 func writeZMembers(conn redcon.Conn, members []ZMember, withScores bool) {
 	if withScores {
-		conn.WriteArray(len(members) * 2)
-		for _, m := range members {
-			conn.WriteBulkString(m.Member)
-			conn.WriteBulkString(formatScore(m.Score))
-		}
+		writeScoredMembers(conn, members)
 		return
 	}
 	conn.WriteArray(len(members))
@@ -51,7 +49,7 @@ func writeZMembers(conn redcon.Conn, members []ZMember, withScores bool) {
 // zsetForRead 在读锁下取出有序集合，并处理过期与类型校验。
 // 返回 nil 表示响应已写出，调用方应直接返回。
 func (s *Server) zsetForRead(conn redcon.Conn, db *RedisDB, key string, empty func()) *SortedSet {
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		empty()
 		return nil
 	}
@@ -59,7 +57,7 @@ func (s *Server) zsetForRead(conn redcon.Conn, db *RedisDB, key string, empty fu
 		conn.WriteError(ErrMsgWrongType)
 		return nil
 	}
-	zset, ok := db.sortedsetKeys[key]
+	zset, ok := db.zsetVal(key)
 	if !ok {
 		empty()
 		return nil
@@ -70,7 +68,7 @@ func (s *Server) zsetForRead(conn redcon.Conn, db *RedisDB, key string, empty fu
 // cmdZAdd 处理 ZADD 命令
 func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 || len(args)%2 != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'ZADD' command")
+		conn.WriteError(errWrongArgs("ZADD"))
 		return
 	}
 
@@ -97,7 +95,7 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 
-	zset, exists := db.sortedsetKeys[key]
+	zset, exists := db.zsetVal(key)
 	if !exists {
 		zset = NewSortedSet()
 	}
@@ -120,10 +118,12 @@ func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 	}
 	if !exists {
-		db.sortedsetKeys[key] = zset
-		db.setKeyTypeUnsafe(key, TypeZSet)
+		db.setKeyTypeUnsafe(key, TypeZSet).obj = zset
 	}
 	tenant.usedBytes += totalDelta
+	// 唤醒等在这个 key 上的 BZPOPMIN/BZMPOP。不发这个信号的话，
+	// 阻塞的消费者只能等到超时才发现有新数据。
+	tenant.blocking.signalReady(db.index, key, added)
 	conn.WriteInt(added)
 }
 
@@ -139,7 +139,7 @@ func (s *Server) cmdZRevRange(conn redcon.Conn, db *RedisDB, args []string) {
 
 func (s *Server) zrangeByRank(conn redcon.Conn, db *RedisDB, args []string, reverse bool) {
 	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZRANGE' command")
+		conn.WriteError(errWrongArgs("ZRANGE"))
 		return
 	}
 	key := args[0]
@@ -195,7 +195,7 @@ func (s *Server) cmdZRevRangeByScore(conn redcon.Conn, db *RedisDB, args []strin
 
 func (s *Server) zrangeByScore(conn redcon.Conn, db *RedisDB, args []string, reverse bool) {
 	if len(args) < 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZRANGEBYSCORE' command")
+		conn.WriteError(errWrongArgs("ZRANGEBYSCORE"))
 		return
 	}
 	key := args[0]
@@ -259,7 +259,7 @@ func (s *Server) zrangeByScore(conn redcon.Conn, db *RedisDB, args []string, rev
 // cmdZRem 处理 ZREM 命令
 func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'ZREM' command")
+		conn.WriteError(errWrongArgs("ZREM"))
 		return
 	}
 	key := args[0]
@@ -273,7 +273,7 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	zset, ok := db.sortedsetKeys[key]
+	zset, ok := db.zsetVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -289,7 +289,6 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if zset.Len() == 0 {
-		delete(db.sortedsetKeys, key)
 		db.dropEmptyCollectionUnsafe(key)
 	}
 	tenant.usedBytes -= freedBytes
@@ -302,7 +301,7 @@ func (s *Server) cmdZRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdZCard 处理 ZCARD 命令
 func (s *Server) cmdZCard(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'ZCARD' command")
+		conn.WriteError(errWrongArgs("ZCARD"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -318,7 +317,7 @@ func (s *Server) cmdZCard(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdZScore 处理 ZSCORE 命令
 func (s *Server) cmdZScore(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'ZSCORE' command")
+		conn.WriteError(errWrongArgs("ZSCORE"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -333,13 +332,13 @@ func (s *Server) cmdZScore(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteNull()
 		return
 	}
-	conn.WriteBulkString(formatScore(score))
+	writeDouble(conn, score)
 }
 
 // cmdZCount 处理 ZCOUNT 命令
 func (s *Server) cmdZCount(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZCOUNT' command")
+		conn.WriteError(errWrongArgs("ZCOUNT"))
 		return
 	}
 	min, ok := parseScoreBound(args[1])
@@ -375,7 +374,7 @@ func (s *Server) cmdZRevRank(conn redcon.Conn, db *RedisDB, args []string) {
 
 func (s *Server) zrank(conn redcon.Conn, db *RedisDB, args []string, reverse bool) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'ZRANK' command")
+		conn.WriteError(errWrongArgs("ZRANK"))
 		return
 	}
 	db.tenant.mu.RLock()
@@ -396,7 +395,7 @@ func (s *Server) zrank(conn redcon.Conn, db *RedisDB, args []string, reverse boo
 // cmdZIncrBy 处理 ZINCRBY 命令
 func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'ZINCRBY' command")
+		conn.WriteError(errWrongArgs("ZINCRBY"))
 		return
 	}
 	key, member := args[0], args[2]
@@ -415,7 +414,7 @@ func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		return
 	}
 
-	zset, exists := db.sortedsetKeys[key]
+	zset, exists := db.zsetVal(key)
 	if !exists {
 		zset = NewSortedSet()
 	}
@@ -432,8 +431,7 @@ func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	newScore := current + delta
 	zset.Add(member, newScore)
 	if !exists {
-		db.sortedsetKeys[key] = zset
-		db.setKeyTypeUnsafe(key, TypeZSet)
+		db.setKeyTypeUnsafe(key, TypeZSet).obj = zset
 	}
-	conn.WriteBulkString(formatScore(newScore))
+	writeDouble(conn, newScore)
 }

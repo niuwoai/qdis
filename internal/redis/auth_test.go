@@ -7,11 +7,12 @@ import (
 
 func TestConnStatsDoNotDropAuthenticatedIdleConnection(t *testing.T) {
 	conn := &mockConn{}
+	// lastUsed 打点已随热路径优化移除（写而不读，白付 time.Now）；
+	// 本用例的意图不变：长时间闲置的连接不能丢失认证上下文。
 	ctx := &connCtx{
 		instanceID:    "tenant-a",
 		authenticated: true,
 		remoteAddr:    "127.0.0.1:12345",
-		lastUsed:      time.Now().Add(-time.Hour).UnixNano(),
 	}
 	setConnCtx(conn, ctx)
 	defer removeConnCtx(conn)

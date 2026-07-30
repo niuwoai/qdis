@@ -2,6 +2,7 @@ package redis
 
 import (
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -30,20 +31,34 @@ type subscriber struct {
 	dc         redcon.DetachedConn
 	origConn   redcon.Conn // connCtxs 的 key 是原始连接，清理时必须用它
 	instanceID string
+	// resp3 决定推送帧用 `>`（push）还是 `*`（array）。
+	// 帧在这里是手工编码的，绕过了 dispatch 的连接包装，因此要自己记住。
+	resp3 bool
 
 	outbox chan []byte
 	done   chan struct{}
 	once   sync.Once
 }
 
-func newSubscriber(dc redcon.DetachedConn, origConn redcon.Conn, instanceID string) *subscriber {
+func newSubscriber(dc redcon.DetachedConn, origConn redcon.Conn, instanceID string, resp3 bool) *subscriber {
 	return &subscriber{
 		dc:         dc,
 		origConn:   origConn,
 		instanceID: instanceID,
+		resp3:      resp3,
 		outbox:     make(chan []byte, subscriberOutboxSize),
 		done:       make(chan struct{}),
 	}
+}
+
+// appendPushHeader 写出推送帧的头部：RESP3 用 `>`，RESP2 退化成普通数组。
+func (sub *subscriber) appendPushHeader(b []byte, n int) []byte {
+	if sub.resp3 {
+		b = append(b, '>')
+		b = strconv.AppendInt(b, int64(n), 10)
+		return append(b, '\r', '\n')
+	}
+	return redcon.AppendArray(b, n)
 }
 
 // enqueue 把一个已编码完成的 RESP 帧投递给该订阅者。
@@ -180,7 +195,7 @@ func (c *bufferConn) take() []byte {
 // pushMessage 编码并投递一条 SUBSCRIBE 推送。
 func (sub *subscriber) pushMessage(channel, message string) bool {
 	var b []byte
-	b = redcon.AppendArray(b, 3)
+	b = sub.appendPushHeader(b, 3)
 	b = redcon.AppendBulkString(b, "message")
 	b = redcon.AppendBulkString(b, channel)
 	b = redcon.AppendBulkString(b, message)
@@ -190,7 +205,7 @@ func (sub *subscriber) pushMessage(channel, message string) bool {
 // pushPMessage 编码并投递一条 PSUBSCRIBE 推送。
 func (sub *subscriber) pushPMessage(pattern, channel, message string) bool {
 	var b []byte
-	b = redcon.AppendArray(b, 4)
+	b = sub.appendPushHeader(b, 4)
 	b = redcon.AppendBulkString(b, "pmessage")
 	b = redcon.AppendBulkString(b, pattern)
 	b = redcon.AppendBulkString(b, channel)

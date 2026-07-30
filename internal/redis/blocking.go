@@ -70,6 +70,20 @@ func (r *blockingRegistry) unregister(w *listWaiter) {
 	}
 }
 
+// waiterCount 返回当前被阻塞的连接数（供 INFO 暴露）。
+// 同一连接监听多个 key 时会在多个队列里各出现一次，这里按连接去重。
+func (r *blockingRegistry) waiterCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen := make(map[*listWaiter]struct{})
+	for _, queue := range r.queues {
+		for _, w := range queue {
+			seen[w] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
 // signalReady 唤醒等待该 key 的前 n 个连接（按 FIFO）。
 // 调用方必须已持有 tenant 写锁，这样「元素入列」与「唤醒」对等待者而言是原子的。
 func (r *blockingRegistry) signalReady(dbIndex int, key string, n int) {
@@ -122,7 +136,7 @@ func (s *Server) cmdBRPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 // blockingPop 是 BLPOP / BRPOP 的共同实现。
 func (s *Server) blockingPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, front bool, cmdName string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for '" + cmdName + "' command")
+		conn.WriteError(errWrongArgs(cmdName))
 		return
 	}
 	keys := args[:len(args)-1]
@@ -152,7 +166,7 @@ func (s *Server) blockingPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 // cmdBLMove 处理 BLMOVE 命令
 func (s *Server) cmdBLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 5 {
-		conn.WriteError("ERR wrong number of arguments for 'BLMOVE' command")
+		conn.WriteError(errWrongArgs("BLMOVE"))
 		return
 	}
 	fromFront, ok := parseListSide(args[2])
@@ -171,7 +185,7 @@ func (s *Server) cmdBLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 // cmdBRPopLPush 处理 BRPOPLPUSH 命令（等价于 BLMOVE src dst RIGHT LEFT）
 func (s *Server) cmdBRPopLPush(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'BRPOPLPUSH' command")
+		conn.WriteError(errWrongArgs("BRPOPLPUSH"))
 		return
 	}
 	s.blockingMove(conn, tenant, db, args[0], args[1], false, true, args[2])
@@ -215,12 +229,13 @@ func (s *Server) waitForList(
 	timeout time.Duration,
 	attempt func(waiter *listWaiter) (*blockingPopResult, bool, string),
 ) (*blockingPopResult, string) {
-	// MULTI 内不阻塞：Redis 语义是立刻按非阻塞版本返回，
-	// 否则整个事务会连同租户屏障一起卡住。
+	// 事务内与脚本内都不阻塞：Redis 语义是立刻按非阻塞版本返回，
+	// 否则整个租户会连同屏障一起卡住。
 	//
-	// 这里直接调 attempt 而不走 attemptWithLocks：EXEC 已经持有事务屏障的
-	// 写锁与 AOF 顺序锁，再取一次读锁会自锁（Go 的 RWMutex 不可重入）。
-	if tx := getConnCtx(conn).tx; tx != nil && tx.inMulti {
+	// 这里直接调 attempt 而不走 attemptWithLocks：调用方（EXEC 或脚本入口）
+	// 已经持有事务屏障的写锁与 AOF 顺序锁，再取一次读锁会自锁
+	//（Go 的 RWMutex 不可重入）。
+	if shouldNotBlock(conn) {
 		result, ok, errMsg := attempt(nil)
 		if errMsg != "" {
 			return nil, errMsg
@@ -273,8 +288,10 @@ func (s *Server) attemptWithLocks(
 	attempt func(waiter *listWaiter) (*blockingPopResult, bool, string),
 	waiter *listWaiter,
 ) (*blockingPopResult, bool, string) {
-	tenant.txMu.RLock()
-	defer tenant.txMu.RUnlock()
+	// 阻塞命令频率低，固定用 0 号片即可：读者持任意一片都与 EXEC 正确互斥，
+	// 分片只是性能手段，不影响互斥语义
+	txShard := tenant.txMu.RLock(0)
+	defer tenant.txMu.RUnlock(txShard)
 
 	if s.aof != nil {
 		s.aof.RLock()
@@ -306,7 +323,7 @@ func (s *Server) tryPopFromAny(tenant *TenantStore, db *RedisDB, keys []string, 
 			tenant.mu.Unlock()
 			return nil, false, ErrMsgWrongType
 		}
-		list, exists := db.listKeys[key]
+		list, exists := db.listVal(key)
 		if !exists || list.Len() == 0 {
 			continue
 		}
@@ -348,7 +365,7 @@ func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, d
 		return nil, false, ErrMsgWrongType
 	}
 
-	src, exists := db.listKeys[srcKey]
+	src, exists := db.listVal(srcKey)
 	if !exists || src.Len() == 0 {
 		if waiter != nil {
 			tenant.blocking.register(waiter)
@@ -366,7 +383,7 @@ func (s *Server) tryMoveBetweenLists(tenant *TenantStore, db *RedisDB, srcKey, d
 
 	dst := src
 	if dstKey != srcKey {
-		if existing, found := db.listKeys[dstKey]; found {
+		if existing, found := db.listVal(dstKey); found {
 			dst = existing
 		} else {
 			dst = NewList()
@@ -412,6 +429,7 @@ func (s *Server) recordBlockingPop(tenant *TenantStore, dbIndex int, key string,
 	if s.aof == nil {
 		return
 	}
+	s.appendEvictions(tenant)
 	cmd := popCommandName(front)
 	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, cmd, []string{key}); err != nil {
 		logAOFFailure(tenant.InstanceID, cmd, err)
@@ -423,6 +441,7 @@ func (s *Server) recordBlockingMove(tenant *TenantStore, dbIndex int, srcKey, ds
 	if s.aof == nil {
 		return
 	}
+	s.appendEvictions(tenant)
 	args := []string{srcKey, dstKey, sideName(fromFront), sideName(toFront)}
 	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, "LMOVE", args); err != nil {
 		logAOFFailure(tenant.InstanceID, "LMOVE", err)
@@ -438,7 +457,8 @@ func writeNullArray(conn redcon.Conn) {
 // isBlockingCommand 报告命令是否可能阻塞。
 func isBlockingCommand(cmd string) bool {
 	switch cmd {
-	case "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH":
+	case "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH",
+		"BLMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX":
 		return true
 	}
 	return false

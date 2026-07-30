@@ -16,7 +16,7 @@ import (
 //	go test ./internal/redis -run XXX -bench Concurrent -cpu 1,2,4,8 -benchtime 300ms
 
 // benchServer 构造一个不受配额干扰的租户（限额调到足够大）
-func benchServer(b *testing.B) (*Server, *TenantStore, *RedisDB) {
+func benchServer(b testing.TB) (*Server, *TenantStore, *RedisDB) {
 	b.Helper()
 	m := NewTenantManager()
 	if err := m.CreateTenant("bench", "p", 1<<40, 1<<30, 1<<30); err != nil {

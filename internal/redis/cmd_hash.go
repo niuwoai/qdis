@@ -2,7 +2,6 @@ package redis
 
 import (
 	"strconv"
-	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -10,7 +9,7 @@ import (
 // cmdHGet 处理 HGET 命令
 func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HGET' command")
+		conn.WriteError(errWrongArgs("HGET"))
 		return
 	}
 	key := args[0]
@@ -20,7 +19,7 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
+	if db.keyExpiredNowUnsafe(key) {
 		conn.WriteNull()
 		return
 	}
@@ -28,7 +27,7 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashKeys[key]
+	hash, ok := db.hashVal(key)
 	if !ok {
 		conn.WriteNull()
 		return
@@ -46,7 +45,7 @@ func (s *Server) cmdHGet(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHSet 处理 HSET 命令
 func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 3 || len(args)%2 != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HSET' command")
+		conn.WriteError(errWrongArgs("HSET"))
 		return
 	}
 	key := args[0]
@@ -58,7 +57,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, exists := db.hashKeys[key]
+	hash, exists := db.hashVal(key)
 	if !exists {
 		hash = make(map[string]string)
 	}
@@ -91,8 +90,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		hash[field] = value
 	}
 	if !exists {
-		db.hashKeys[key] = hash
-		db.setKeyTypeUnsafe(key, TypeHash)
+		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -101,7 +99,7 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdHGetAll 处理 HGETALL 命令
 func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 	if len(args) != 1 {
-		conn.WriteError("ERR wrong number of arguments for 'HGETALL' command")
+		conn.WriteError(errWrongArgs("HGETALL"))
 		return
 	}
 	key := args[0]
@@ -110,21 +108,22 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
-	if db.isKeyExpiredUnsafe(key, time.Now()) {
-		conn.WriteArray(0)
+	if db.keyExpiredNowUnsafe(key) {
+		writeMapLen(conn, 0)
 		return
 	}
 	if db.wrongTypeUnsafe(key, TypeHash) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashKeys[key]
+	hash, ok := db.hashVal(key)
 	if !ok {
-		conn.WriteArray(0)
+		writeMapLen(conn, 0)
 		return
 	}
 
-	conn.WriteArray(len(hash) * 2)
+	// RESP3 下是 map 类型，RESP2 下退化成扁平的键值数组
+	writeMapLen(conn, len(hash))
 	for field, value := range hash {
 		conn.WriteBulkString(field)
 		conn.WriteBulkString(value)
@@ -134,7 +133,7 @@ func (s *Server) cmdHGetAll(conn redcon.Conn, db *RedisDB, args []string) {
 // cmdHDel 处理 HDEL 命令
 func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
-		conn.WriteError("ERR wrong number of arguments for 'HDEL' command")
+		conn.WriteError(errWrongArgs("HDEL"))
 		return
 	}
 	key := args[0]
@@ -147,7 +146,7 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashKeys[key]
+	hash, ok := db.hashVal(key)
 	if !ok {
 		conn.WriteInt(0)
 		return
@@ -164,7 +163,6 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	if len(hash) == 0 {
-		delete(db.hashKeys, key)
 		db.dropEmptyCollectionUnsafe(key)
 	}
 	tenant.usedBytes -= freedBytes
@@ -178,7 +176,7 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 // cmdHIncrBy 处理 HINCRBY 命令
 func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) != 3 {
-		conn.WriteError("ERR wrong number of arguments for 'HINCRBY' command")
+		conn.WriteError(errWrongArgs("HINCRBY"))
 		return
 	}
 	key := args[0]
@@ -195,11 +193,11 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	if _, ok := db.hashKeys[key]; !ok {
-		db.hashKeys[key] = make(map[string]string)
-		db.setKeyTypeUnsafe(key, TypeHash)
+	hash, ok := db.hashVal(key)
+	if !ok {
+		hash = make(map[string]string)
+		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
 	}
-	hash := db.hashKeys[key]
 
 	var val int64
 	if strVal, exists := hash[field]; exists {

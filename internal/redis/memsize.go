@@ -4,20 +4,22 @@ package redis
 //
 // usedBytes 是租户配额与淘汰策略的判定依据，因此它必须尽量贴近**进程真实的
 // 堆占用**，而不只是 key 与 value 的字节数之和。下面这些常量由
-// TestMeasureMemoryOverhead 用 runtime.ReadMemStats 实测标定（Apple M2 / Go 1.25，
+// TestMeasureMemoryOverhead 用 runtime.ReadMemStats 实测标定（Apple M2 / Go 1.26，
 // 10 万条量级），扣除原始字节后得到的单条容器开销：
 //
-//	string        163.3 B/key      → keyOverheadBytes
-//	string+TTL    226.1 B/key      → 额外 62.8 B，见 ttlOverheadBytes
-//	hash 字段      89.6 B/field     → 扣掉摊薄的 key 开销后约 73 B
-//	list 元素      25.8 B/element   → 扣掉摊薄后约 24 B
-//	set 成员       69.5 B/member    → 扣掉摊薄后约 53 B
-//	zset 成员     130.3 B/member    → 扣掉摊薄后约 114 B（map 与 btree 双份索引）
-//	stream 条目   389.5 B/entry     → 扣掉摊薄后约 388 B（每条自带一个 map）
+//	string         93.9 B/key      → keyOverheadBytes
+//	string+TTL     128.8 B/key      → 额外约 35 B，见 ttlOverheadBytes
+//	hash 字段      83.0 B/field     → 含每 10 个字段摊薄的一份 key 开销
+//	list 元素      24.9 B/element   → 含每 100 个元素摊薄的一份 key 开销
+//	set 成员       63.0 B/member    → 含每 10 个成员摊薄的一份 key 开销
+//	zset 成员     123.8 B/member    → map 与 btree 双份索引
+//	stream 条目    89.6 B/entry     → 字段是扁平切片，不再是 map
 //
-// 开销之所以这么高：一个 key 会同时被 db.keys、db.stringKeys、db.orderPos
-// 三个 map 和 db.order、db.lruClock 两个切片引用，每处都要付 map 桶、
-// string header（16 字节）以及 size class 向上取整的代价。
+// key 开销主要来自 entries map、独立 entry 对象与 order 索引。entry 的类型
+// 与 order 下标已压入 meta，过期时刻移入原有 TTL 索引；结构体从最初的 80
+// 字节依次降到 64、48 字节。order 也由 16 B/string 槽压成约 9 B 的
+// pointer+uint8 length，长 key 才使用稀疏长度表。TestEntryMetadataStaysCompact
+// 会阻止 entry 再次跨档。
 //
 // 重新标定的时机：改动 RedisDB 的容器结构、或升级 Go 导致 map 实现变化时，
 // 跑 TestMeasureMemoryOverhead 看新的实测值。该用例会在偏差超过 1.5 倍时失败。
@@ -26,9 +28,12 @@ package redis
 // 目标是让「上限 64 MB」对应的真实占用落在同一个数量级，而不是差 3 倍以上。
 const (
 	// keyOverheadBytes 是每个 key 在各索引容器中的固定成本，不含 key 本身的字节
-	keyOverheadBytes = 160
+	keyOverheadBytes = 96
+	// longOrderKeyOverheadBytes 是长度超过 254 B 后稀疏长度表的摊销成本。
+	// 常见短 key 不支付这笔费用；32 B 也覆盖了 side map 的低装载率与桶头。
+	longOrderKeyOverheadBytes = 32
 	// ttlOverheadBytes 是 db.ttl 中一条过期记录的成本
-	ttlOverheadBytes = 64
+	ttlOverheadBytes = 40
 	// hashFieldOverheadBytes 是 hash 中一个字段的成本，不含字段名与值的字节
 	hashFieldOverheadBytes = 72
 	// listElementOverheadBytes 是列表中一个元素的成本（环形缓冲的一个槽位）
@@ -37,9 +42,17 @@ const (
 	setMemberOverheadBytes = 56
 	// zsetMemberOverheadBytes 是有序集合中一个成员的成本，含 btree 索引那一份
 	zsetMemberOverheadBytes = 112
-	// streamEntryOverheadBytes 是 Stream 中一个条目的成本；偏高是因为每个条目
-	// 都自带一个 map[string]string 存字段
-	streamEntryOverheadBytes = 384
+	// streamEntryOverheadBytes 是 Stream 中一个条目的成本。
+	// 字段从 map[string]string 改成扁平的 []string 后这个数大幅下降——
+	// 原来的 384 里绝大部分是那个 map 的桶开销。按 TestMeasureMemoryOverhead
+	// 实测的每条 ~90B 标定。
+	streamEntryOverheadBytes = 80
+	// streamPendingOverheadBytes 是 PEL 中一条待确认记录的成本。
+	// 消费组必须计量：一个长期不 ACK 的消费者会让 PEL 一直涨，
+	// 不算进配额的话租户内存会被悄悄突破。
+	streamPendingOverheadBytes = 120
+	// streamConsumerOverheadBytes 是一个消费者自身的固定成本
+	streamConsumerOverheadBytes = 200
 	// scoreBytes 是有序集合分值（float64）占用的字节
 	scoreBytes = 8
 )
@@ -51,12 +64,25 @@ const (
 
 // keyBaseSize 是一个 key 的固有成本（不含值）。
 func keyBaseSize(key string) int64 {
-	return int64(len(key)) + keyOverheadBytes
+	size := int64(len(key)) + keyOverheadBytes
+	if len(key) > compactOrderMaxKeyLen {
+		size += longOrderKeyOverheadBytes
+	}
+	return size
 }
 
 // stringValueSize 是 string 类型值的成本。
 func stringValueSize(value string) int64 {
 	return int64(len(value))
+}
+
+// stringBufSize 按 cap 计量 string 的存储成本。
+//
+// 用 cap 而不是 len：APPEND 走 Go 的 append，容量是倍增的，真实占用可能是
+// 长度的两倍。只记 len 的话，反复追加的租户能悄悄突破配额。
+// 非 APPEND 的写入都按精确大小分配，cap 等于 len，口径与改造前一致。
+func stringBufSize(buf []byte) int64 {
+	return int64(cap(buf))
 }
 
 // hashFieldSize 是 hash 中一个字段的成本。
@@ -79,11 +105,40 @@ func zsetMemberSize(member string) int64 {
 	return int64(len(member)) + scoreBytes + zsetMemberOverheadBytes
 }
 
-// streamEntrySize 是 Stream 中一个条目的成本。
-func streamEntrySize(id string, fields map[string]string) int64 {
-	size := int64(len(id)) + streamEntryOverheadBytes
-	for field, value := range fields {
-		size += int64(len(field) + len(value))
+// streamFlatEntrySize 按扁平字段切片计算条目成本。
+//
+// ID 的字节数按位数算而不是 id.String()：这个函数在 XADD 的写路径上，
+// 为了量一下长度就分配一个字符串是白花的开销。
+func streamFlatEntrySize(id StreamID, fields []string) int64 {
+	size := streamIDLen(id) + streamEntryOverheadBytes
+	for _, f := range fields {
+		size += int64(len(f))
+	}
+	return size
+}
+
+// streamIDLen 是 ID 字符串形式的字节数（"ms-seq"）。
+func streamIDLen(id StreamID) int64 {
+	return int64(decimalLen(id.Ms)) + 1 + int64(decimalLen(id.Seq))
+}
+
+func decimalLen(v uint64) int {
+	n := 1
+	for v >= 10 {
+		v /= 10
+		n++
+	}
+	return n
+}
+
+// streamGroupSize 是消费组状态的成本：PEL 条目与消费者各自的固定开销。
+// 消费组能把内存吃掉不少——一个长期不 ACK 的消费者会让 PEL 一直涨，
+// 不计量的话租户配额会被悄悄突破。
+func streamGroupSize(g *StreamGroup) int64 {
+	size := int64(len(g.Name)) + streamEntryOverheadBytes
+	size += int64(len(g.Pending)) * streamPendingOverheadBytes
+	for name := range g.Consumers {
+		size += int64(len(name)) + streamConsumerOverheadBytes
 	}
 	return size
 }
@@ -130,7 +185,10 @@ func zsetTotalSize(zset *SortedSet) int64 {
 func streamTotalSize(stream *Stream) int64 {
 	var size int64
 	for _, entry := range stream.Entries {
-		size += streamEntrySize(entry.ID, entry.Fields)
+		size += streamFlatEntrySize(entry.ID, entry.Fields)
+	}
+	for _, g := range stream.Groups {
+		size += streamGroupSize(g)
 	}
 	return size
 }
