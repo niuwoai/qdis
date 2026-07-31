@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.0-rc3] - 2026-07-31
+
+### Fixed
+- AOF 恢复现在可安全忽略进程崩溃或断电留下的末尾半条 JSON 记录；仅对无换行的
+  最后一条损坏记录容错，文件中段或已有换行的损坏记录仍拒绝加载。
+- 新增 `memory` 与 `disk_kv` 双租户组合灾难恢复测试，覆盖 RDB 基线、AOF 增量、
+  String 与集合类型、存储模式隔离及 AOF torn write。
+
+### Added
+- 新增持久化、灾难恢复与主从运维文档，并提供 `qdis.service` systemd 单元：
+  以非 root 用户运行、限制 384MiB 内存并启用基础沙箱加固。
+
 ## [1.16.0-rc2] - 2026-07-31
 
 ### Performance

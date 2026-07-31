@@ -44,7 +44,7 @@ docker login harbor.vibapp.net:30083
 
 默认推送：
 
-- `harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc2`
+- `harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc3`
 - `harbor.vibapp.net:30083/tokenhub/qdis:latest`
 
 Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
@@ -334,6 +334,6 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.16.0-rc2
+当前版本：1.16.0-rc3
 
 详见 [CHANGELOG.md](CHANGELOG.md)

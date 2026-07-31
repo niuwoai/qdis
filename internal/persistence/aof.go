@@ -500,6 +500,13 @@ func (a *AOF) Replay() error {
 		return err
 	}
 	defer f.Close()
+	unterminatedTail := false
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+		var last [1]byte
+		if _, readErr := f.ReadAt(last[:], info.Size()-1); readErr == nil {
+			unterminatedTail = last[0] != '\n'
+		}
+	}
 
 	scanner := bufio.NewScanner(f)
 	buf := make([]byte, 0, 1024*1024)
@@ -513,6 +520,13 @@ func (a *AOF) Replay() error {
 		}
 		var entry AOFEntry
 		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			// 进程崩溃或断电可能只留下最后半条记录。仅当损坏记录确实是
+			// 文件末尾且没有换行时忽略；文件中段损坏仍必须拒绝启动，
+			// 否则会静默跳过已经确认过的写入。
+			if unterminatedTail && !scanner.Scan() && scanner.Err() == nil {
+				logger.Warn("ignored torn final AOF record", "path", a.path, "line", line)
+				return nil
+			}
 			return fmt.Errorf("aof replay line %d: %w", line, err)
 		}
 		if err := a.replayEntry(entry); err != nil {

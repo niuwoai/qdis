@@ -4,7 +4,7 @@
 
 ## 版本
 
-- 当前版本：1.16.0-rc2
+- 当前版本：1.16.0-rc3
 
 ## 设计思路
 
@@ -28,6 +28,10 @@ QLite Redis 是一个轻量级多租户 Redis 兼容服务。每个租户通过�
 - 资源限制：内存限制、QPS 限制、TPS 写入限制、单 IP 连接数限制。
 - 持久化：v3 长度前缀二进制 RDB 记录流，保存租户存储模式并兼容读取 v2；支持多租户、多数据库与任意二进制
   Redis 字符串；兼容读取 v1 JSON 快照。
+- 灾难恢复：RDB 基线加 AOF 增量、主快照损坏回退 `.bak`、AOF 末尾 torn write
+  容错；运维边界与恢复演练见 `docs/DISASTER-RECOVERY.md`。
+- 主从复制：支持 RDB bootstrap、AOF 流、epoch/offset 断点续传、从节点只读和
+  手动 promote；暂不支持 Sentinel、Cluster 与自动选主。
 - 控制 API：租户管理、健康检查、全局状态和租户状态查询。
 - 可观测性：控制 API 响应头暴露 `X-QLite-Version`。
 - 部署：支持预编译 linux/amd64 容器发布到 Harbor，以及 K8s 单节点
