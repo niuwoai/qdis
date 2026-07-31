@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 ### Added
 - 新增持久化、灾难恢复与主从运维文档，并提供 `qdis.service` systemd 单元：
   以非 root 用户运行、限制 384MiB 内存并启用基础沙箱加固。
+- README 同步最新功能与压测数据：新增 memory / disk_kv 两种模式的性能对拍
+  章节；仓库地址迁移至 `https://github.com/niuwoai/qdis`。
 
 ## [1.16.0-rc2] - 2026-07-31
 

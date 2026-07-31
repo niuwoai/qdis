@@ -4,11 +4,16 @@
 
 ## 特性
 
-- ✅ 多租户隔离：每个 Redis 实例独立 keyspace
-- ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）
-- ✅ REST 控制 API：创建、删除、查询租户
-- ✅ RDB 持久化：v2 二进制流快照（兼容读取 v1 JSON）
-- ✅ RESP 协议：兼容标准 Redis 客户端
+- ✅ 多租户隔离：每个 Redis 实例独立 keyspace，`AUTH username password` 认证，
+  每租户支持 `SELECT 0-15` 多逻辑库
+- ✅ 租户级存储模式：默认 `disk_kv` 将 String value 落盘 Pebble（key/类型/TTL
+  与复杂结构仍在内存）；可显式选择 `memory` 保持纯内存
+- ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）、单 IP 连接数
+- ✅ 持久化与灾备：RDB v3 二进制快照（兼容读取 v2/v1）+ AOF 增量（torn write
+  容错、自动 rewrite）+ 主从热复制（RDB bootstrap、AOF 流、断点续传、手动 promote）
+- ✅ 完整命令面：String / Hash / List / Set / ZSet / Stream / Pub-Sub / GEO /
+  SORT / Lua 脚本（EVAL），RESP2 与 RESP3，与真实 Redis 逐字节差分对拍
+- ✅ REST 控制 API：创建、删除、查询租户与统计、健康检查
 
 ## 快速开始
 
@@ -278,6 +283,48 @@ Redis 7.2.5 为 105.30MiB，放大率已由 rc4 的 1.88x 收敛至 1.435x
 目标。完整参数、延迟与重载结果可通过
 [`test/perf_optimization_test.rb`](test/perf_optimization_test.rb) 复跑，或查看
 [`reports/perf-optimization-1.15.0-rc6.md`](reports/perf-optimization-1.15.0-rc6.md)。
+
+## 性能压测
+
+以下数据均为与**同机 Redis 7.2.5（关闭 RDB/AOF）** 对拍。除注明外：Apple
+M2 / 24 GiB、50 连接、`GOGC=100`、8 GiB Go 软上限；P=16 表示每连接的
+Pipeline 深度。完整口径见
+[`reports/perf-bottleneck-1.15.0-rc7.md`](reports/perf-bottleneck-1.15.0-rc7.md)
+与
+[`reports/perf-official-aligned-1.15.0-rc3.md`](reports/perf-official-aligned-1.15.0-rc3.md)。
+
+### memory 模式（纯内存）与 Redis 相当
+
+| 场景 | 命令 | QLite (req/s) | Redis 7.2.5 (req/s) | QLite / Redis |
+|------|------|------:|------:|------:|
+| 256B、无流水线（P=1） | SET | 144,538 | 217,202 | 66.5% |
+| 256B、无流水线（P=1） | GET | 146,925 | 197,887 | 74.2% |
+| 256B、流水线 P=16 | SET | 1,329,787 | 1,428,163 | 93.1% |
+| 256B、流水线 P=16 | GET | 1,664,447 | 1,666,111 | 99.9% |
+| 3B、100 万随机 key、P=16 | SET | 911,577 | 906,892 | 100.5% |
+| 3B、100 万随机 key、P=16 | GET | 1,571,503 | 1,075,269 | 146.1% |
+
+带流水线的高吞吐形态下 GET 与 Redis 基本持平（99.9%～146%）、SET 达到
+93%～100%；无流水线的单往返 P=1 约为 Redis 的 2/3～3/4，差距主要在单命令
+往返路径。2GB 热数据集（三轮中位数）P=1 为 Redis 的 79.5%～88.5%，
+P=16 GET 为 95.2%～129.5%、SET 为 77.1%。`EVAL` 端到端约慢 1.6～1.9 倍
+（gopher-lua 解释器代价，见「支持的命令」）。
+
+### disk_kv 模式（String 落盘 Pebble）
+
+`disk_kv` 只把 String value 移到 Pebble，key/类型/TTL 元数据与
+Hash/List/Set/ZSet/Stream 仍在内存，适合大 value、低常驻内存场景。
+1.16.0-rc2 移除了租户级 Pebble 全局互斥锁，Pebble I/O 可并发执行。
+同机 20 万随机 key、256B value、50 连接、P=16 复测：
+
+| 指标 | 优化前 | 优化后 |
+|------|------:|------:|
+| GET 吞吐 | 54,301 req/s | 226,706 req/s（4.17x） |
+| 平均延迟 | 13.729 ms | 3.257 ms |
+| P99 延迟 | 27.343 ms | 10.847 ms |
+
+String value 落盘后不再计入常驻内存；磁盘 IO 不能替代 RDB/AOF 备份，
+灾备边界见 [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md)。
 
 ## REST API
 
