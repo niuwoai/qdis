@@ -6,7 +6,7 @@ import (
 )
 
 // Version 当前版本号
-var Version = "1.15.0-rc6"
+var Version = "1.15.0-rc7"
 
 // Config 配置
 type Config struct {
@@ -22,6 +22,7 @@ type Config struct {
 	// GoMemoryLimitBytes 是交给 Go 运行时的软内存上限（GOMEMLIMIT）；
 	// 0 表示不设置，沿用 Go 的默认行为
 	GoMemoryLimitBytes int64
+	DiskKVPath        string
 
 	// AOFAutoRewriteBytes 是 AOF 自动 rewrite 的触发阈值（字节）；
 	// 0 表示不自动 rewrite。同时要求相对上次基线至少翻倍才会真的触发。
@@ -52,6 +53,7 @@ func Load() *Config {
 		AOFFsync:            getEnv("AOF_FSYNC", "everysec"),
 
 		GoMemoryLimitBytes: getEnvInt64("GO_MEMORY_LIMIT_BYTES", 0),
+		DiskKVPath:        getEnv("DISK_KV_PATH", "./data/disk-kv"),
 
 		AOFAutoRewriteBytes: int64(getEnvInt("AOF_AUTO_REWRITE_BYTES", 64*1024*1024)),
 

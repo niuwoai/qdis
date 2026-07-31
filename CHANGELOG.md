@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.0-rc7] - 2026-07-30
+
+### Added
+- 新增宿主机预编译、Docker 仅打包产物的容器发布流程；默认将 linux/amd64
+  的版本标签与 `latest` 推送到
+  `harbor.vibapp.net:30083/tokenhub/qdis`，并回读远端 manifest 校验
+  digest 与平台。
+- 新增 Kubernetes 单节点 StatefulSet 清单，包含 20GiB 独占 PVC、Redis
+  与控制面 ClusterIP Service、启动/就绪/存活探针、非 root 只读根文件系统、
+  8GiB Pod 内存限制和 6GiB Go 软内存上限。
+- 新增 K8s Secret 与 Harbor imagePullSecret 配置说明；真实控制 token 和
+  Harbor 凭据不进入 Git。
+
 ## [1.15.0-rc6] - 2026-07-30
 
 ### Added

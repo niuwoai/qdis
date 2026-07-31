@@ -4,7 +4,7 @@
 
 ## 版本
 
-- 当前版本：1.15.0-rc6
+- 当前版本：1.15.0-rc7
 
 ## 设计思路
 
@@ -26,6 +26,8 @@ QLite Redis 是一个轻量级多租户 Redis 兼容服务。每个租户通过�
   Redis 字符串；兼容读取 v1 JSON 快照。
 - 控制 API：租户管理、健康检查、全局状态和租户状态查询。
 - 可观测性：控制 API 响应头暴露 `X-QLite-Version`。
+- 部署：支持预编译 linux/amd64 容器发布到 Harbor，以及 K8s 单节点
+  StatefulSet、PVC、健康探针与 Secret 注入。
 
 ## 当前优化重点
 

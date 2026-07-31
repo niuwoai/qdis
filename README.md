@@ -32,6 +32,25 @@ export PERSISTENCE_INTERVAL=5
 ./qlite-redis
 ```
 
+### Docker 与 Kubernetes
+
+容器镜像使用宿主机预编译的 linux/amd64 二进制，Docker 构建过程不下载 Go
+依赖或重新编译：
+
+```bash
+docker login harbor.vibapp.net:30083
+./deploy/publish-harbor.sh
+```
+
+默认推送：
+
+- `harbor.vibapp.net:30083/tokenhub/qdis:1.15.0-rc7`
+- `harbor.vibapp.net:30083/tokenhub/qdis:latest`
+
+Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
+[deploy/k8s/README.md](deploy/k8s/README.md)。不要直接增加副本数；高可用需
+按主从复制模式分别部署实例。
+
 ## 配置
 
 | 环境变量 | 默认值 | 说明 |
@@ -313,6 +332,6 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.15.0-rc6
+当前版本：1.15.0-rc7
 
 详见 [CHANGELOG.md](CHANGELOG.md)
