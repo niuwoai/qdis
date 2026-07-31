@@ -336,6 +336,9 @@ func (s *Server) cmdBitField(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 	}
 	if needLen > len(cur) {
 		delta := int64(needLen-len(cur)) + db.newKeyBaseCharge(key)
+		if tenant.StorageMode() == StorageModeDiskKV {
+			delta = db.newKeyBaseCharge(key)
+		}
 		if !tenant.hasRoomUnsafe(delta) {
 			conn.WriteError(errMsgMemoryLimit)
 			return

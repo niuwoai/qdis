@@ -398,6 +398,10 @@ func (s *Server) cmdMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	// 直接把值搬过去，不做深拷贝——原 entry 随即被删除，
 	// 不会出现两个 entry 共享同一块 buffer 的情况（见 entry.buf 不变式第 2 条）
 	buf, obj, typ := e.buf, e.obj, e.valueType()
+	if typ == TypeString && tenant.storageMode == StorageModeDiskKV {
+		buf, _ = db.stringBytes(key)
+		_ = tenant.diskKV.set(dst.index, key, buf)
+	}
 	expireAt := int64(0)
 	if e.hasTTL() {
 		expireAt = db.ttlKeys[key]
@@ -405,7 +409,10 @@ func (s *Server) cmdMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	db.deleteKeyUnsafe(key)
 
 	ne := dst.setKeyTypeUnsafe(key, typ)
-	ne.buf, ne.obj = buf, obj
+	if typ != TypeString || tenant.storageMode == StorageModeMemory {
+		ne.buf = buf
+	}
+	ne.obj = obj
 	dst.tenant.usedBytes += dst.estimateEntryMemoryUnsafe(key, ne) - keyBaseSize(key)
 	if expireAt != 0 {
 		dst.setTTLUnsafe(key, time.Unix(0, expireAt))

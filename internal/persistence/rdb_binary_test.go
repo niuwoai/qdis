@@ -162,6 +162,40 @@ func TestBinarySnapshotRoundTripsArbitraryBytes(t *testing.T) {
 	}
 }
 
+func TestBinarySnapshotRoundTripsDiskKVTenant(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dump.rdb")
+	source := redis.NewTenantManager()
+	if err := source.CreateTenantWithStorageMode("disk-tenant", "secret", 1<<20, 100, 100, redis.StorageModeDiskKV); err != nil {
+		t.Fatal(err)
+	}
+	if err := redis.ReplayCommand(source, "disk-tenant", 0, "SET", []string{"session", "disk-value"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRDB(path, 1, source).Dump(); err != nil {
+		t.Fatalf("Dump() error = %v", err)
+	}
+	source.Close()
+
+	target := redis.NewTenantManager()
+	defer target.Close()
+	if err := NewRDB(path, 1, target).Load(); err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	tenant, err := target.GetTenant("disk-tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tenant.StorageMode() != redis.StorageModeDiskKV {
+		t.Fatalf("storage mode = %q", tenant.StorageMode())
+	}
+	tenant.RLock()
+	got := tenant.GetDBForPersistence(0).GetStringKeys()["session"]
+	tenant.RUnlock()
+	if got != "disk-value" {
+		t.Fatalf("restored value = %q", got)
+	}
+}
+
 func TestBinarySnapshotUsesAbsoluteExpiration(t *testing.T) {
 	source := redis.NewTenantManager()
 	defer source.Close()

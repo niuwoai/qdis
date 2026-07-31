@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	rdbBinaryVersion uint16 = 2
+	rdbBinaryVersion uint16 = 3
 
 	rdbBinaryTenantRecord byte = 0x01
 	rdbBinaryEndRecord    byte = 0xff
@@ -148,6 +148,7 @@ func (w *binarySnapshotWriter) tenant(snapshot *tenantWriteSnapshot) {
 	w.int64(int64(snapshot.qpsLimit))
 	w.int64(int64(snapshot.tpsLimit))
 	w.string(snapshot.maxmemoryPolicy)
+	w.string(snapshot.storageMode)
 
 	indexes := make([]int, 0, len(snapshot.databases))
 	for index := range snapshot.databases {

@@ -3,7 +3,7 @@
 当前清单部署单个 QLite Redis 主节点，镜像固定为：
 
 ```text
-harbor.vibapp.net:30083/tokenhub/qdis:1.15.0-rc7
+harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc2
 ```
 
 不要直接把 `StatefulSet.spec.replicas` 调大。每个 QLite Redis 进程拥有独立的

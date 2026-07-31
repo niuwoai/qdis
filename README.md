@@ -44,7 +44,7 @@ docker login harbor.vibapp.net:30083
 
 默认推送：
 
-- `harbor.vibapp.net:30083/tokenhub/qdis:1.15.0-rc7`
+- `harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc2`
 - `harbor.vibapp.net:30083/tokenhub/qdis:latest`
 
 Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
@@ -69,6 +69,7 @@ Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
 | REPLICA_OF | - | 非空即以从节点启动，值为主节点控制 API 地址（如 http://10.0.0.1:16380）|
 | MASTER_TOKEN | 同 CONTROL_TOKEN | 从节点访问主节点控制 API 的 token |
 | GO_MEMORY_LIMIT_BYTES | 0（不设置） | 进程级 Go 软内存上限，见「内存计量与容量规划」 |
+| DISK_KV_PATH | ./data/disk-kv | `disk_kv` 租户的 Pebble 数据目录 |
 | GOGC | 100（Go 默认） | GC 目标百分比；50 属于内存优先压测档，2GB 实测会显著降低 RSS，但吞吐与 P99 代价较大，不建议未经压测直接用于生产 |
 
 安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
@@ -89,7 +90,8 @@ curl -X POST http://127.0.0.1:16380/api/v1/tenants \
     "memory_limit_bytes": 67108864,
     "qps_limit": 500,
     "tps_limit": 100,
-    "maxmemory_policy": "allkeys-lru"
+    "maxmemory_policy": "allkeys-lru",
+    "storage_mode": "memory"
   }'
 ```
 
@@ -332,6 +334,6 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.15.0-rc7
+当前版本：1.16.0-rc2
 
 详见 [CHANGELOG.md](CHANGELOG.md)

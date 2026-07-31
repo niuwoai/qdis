@@ -349,6 +349,11 @@ func exactBytes(s string) []byte {
 
 // replaceStringBufUnsafe 把 key 的值整体换成 buf（buf 的所有权移交给 entry）。
 func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool) {
+	if db.tenant.storageMode == StorageModeDiskKV {
+		if err := db.tenant.diskKV.set(db.index, key, buf); err == nil {
+			buf = nil
+		}
+	}
 	if e, ok := db.entries[key]; ok {
 		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e) - keyBaseSize(key)
 		hadTTL := e.hasTTL()
@@ -368,7 +373,9 @@ func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool)
 	} else {
 		db.setKeyTypeUnsafe(key, TypeString).buf = buf
 	}
-	db.tenant.usedBytes += stringBufSize(buf)
+	if db.tenant.storageMode == StorageModeMemory || buf != nil {
+		db.tenant.usedBytes += stringBufSize(buf)
+	}
 }
 
 // appendStringEntryUnsafe 在原 buffer 上向后追加，返回追加后的总长度。
@@ -378,6 +385,12 @@ func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool)
 // 上不变式第 1 条要保住的东西。
 // key 不存在或类型不符时由调用方先处理；这里假定已完成校验与配额检查。
 func (db *RedisDB) appendStringEntryUnsafe(key, suffix string) int {
+	if db.tenant.storageMode == StorageModeDiskKV {
+		current, _ := db.stringVal(key)
+		value := current + suffix
+		db.replaceStringBufUnsafe(key, exactBytes(value), false)
+		return len(value)
+	}
 	e, ok := db.entries[key]
 	if !ok {
 		// 首次写入：按精确大小建 buffer，与 SET 的口径一致
@@ -396,6 +409,10 @@ func (db *RedisDB) appendStringEntryUnsafe(key, suffix string) int {
 // setStringEntryUnsafe 用于整值替换：与 Redis 一致地清掉原有 TTL
 // （KEEPTTL/EX 由调用方随后重设）。
 func (db *RedisDB) setStringEntryUnsafe(key, value string) {
+	if db.tenant.storageMode == StorageModeDiskKV {
+		db.writeStringEntryUnsafe(key, value, true)
+		return
+	}
 	db.writeStringEntryUnsafe(key, db.canonicalTinyValueUnsafe(value), true)
 }
 

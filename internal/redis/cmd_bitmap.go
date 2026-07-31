@@ -76,6 +76,9 @@ func (s *Server) cmdSetBit(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		newLen = need
 	}
 	delta := int64(newLen-len(cur)) + db.newKeyBaseCharge(key)
+	if tenant.StorageMode() == StorageModeDiskKV {
+		delta = db.newKeyBaseCharge(key)
+	}
 	if !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
@@ -355,7 +358,11 @@ func (s *Server) cmdBitOp(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	}
 
 	oldSize := db.estimateKeyMemoryUnsafe(dst)
-	if !tenant.hasRoomUnsafe(int64(maxLen) + db.newKeyBaseCharge(dst) - oldSize) {
+	delta := int64(maxLen) + db.newKeyBaseCharge(dst) - oldSize
+	if tenant.StorageMode() == StorageModeDiskKV {
+		delta = db.newKeyBaseCharge(dst) - oldSize
+	}
+	if !tenant.hasRoomUnsafe(delta) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}

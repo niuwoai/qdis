@@ -2,6 +2,7 @@ package redis
 
 import (
 	"crypto/subtle"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,7 +67,9 @@ type TenantStore struct {
 	// aofMu 串行化本租户「执行命令 + 追加 AOF」，保证落盘顺序与内存变更顺序
 	// 一致。按租户而非全局加锁：重放按 instanceID 分派，租户之间的相对顺序
 	// 不影响任何一个租户的最终状态。
-	aofMu sync.Mutex
+	aofMu       sync.Mutex
+	storageMode StorageMode
+	diskKV      *tenantDiskKV
 }
 
 // NewTenantStore 创建新的租户存储
@@ -75,10 +78,11 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 	// collector 的短生命周期用法从零秒窗口起步。
 	startRateClock()
 	ts := &TenantStore{
-		InstanceID: instanceID,
-		Password:   password,
-		CreatedAt:  time.Now(),
-		scripts:    newScriptCache(),
+		InstanceID:  instanceID,
+		Password:    password,
+		CreatedAt:   time.Now(),
+		scripts:     newScriptCache(),
+		storageMode: StorageModeMemory,
 	}
 	ts.memoryLimit.Store(memoryLimit)
 	ts.qpsLimit.Store(int64(qpsLimit))
@@ -87,6 +91,32 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 		ts.dbs[i] = newRedisDB(ts, i)
 	}
 	return ts
+}
+
+func (ts *TenantStore) StorageMode() StorageMode { return ts.storageMode }
+
+func (ts *TenantStore) SetStorageMode(mode StorageMode) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if mode == ts.storageMode {
+		return nil
+	}
+	if ts.GetKeyCountUnsafe() != 0 {
+		return errors.New("storage_mode can only be changed for an empty tenant")
+	}
+	ts.storageMode = mode
+	if mode == StorageModeDiskKV {
+		ts.diskKV = newTenantDiskKV(ts.InstanceID)
+	}
+	return nil
+}
+
+func (ts *TenantStore) GetKeyCountUnsafe() int {
+	n := 0
+	for i := 0; i < NumDBs; i++ {
+		n += len(ts.dbs[i].entries)
+	}
+	return n
 }
 
 // GetDB 获取指定索引的数据库（0-15）
@@ -115,7 +145,9 @@ func (ts *TenantStore) EstimateMemory(key string, value interface{}) int64 {
 	size := keyBaseSize(key)
 	switch v := value.(type) {
 	case string:
-		size += stringValueSize(v)
+		if ts.storageMode == StorageModeMemory {
+			size += stringValueSize(v)
+		}
 	case map[string]string:
 		size += hashTotalSize(v)
 	case *List:
@@ -198,6 +230,9 @@ func (ts *TenantStore) Flush() {
 		ts.dbs[i] = newRedisDB(ts, i)
 	}
 	ts.usedBytes = 0
+	if ts.diskKV != nil {
+		_ = ts.diskKV.clearAll()
+	}
 }
 
 // TenantManager 管理所有租户
@@ -243,10 +278,21 @@ func (tm *TenantManager) Close() {
 	if tm.collector != nil {
 		tm.collector.stop()
 	}
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	for _, tenant := range tm.tenants {
+		if tenant.diskKV != nil {
+			_ = tenant.diskKV.close()
+		}
+	}
 }
 
 // CreateTenant 创建租户
 func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
+	return tm.CreateTenantWithStorageMode(instanceID, password, memoryLimit, qpsLimit, tpsLimit, StorageModeMemory)
+}
+
+func (tm *TenantManager) CreateTenantWithStorageMode(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int, mode StorageMode) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
@@ -254,7 +300,11 @@ func (tm *TenantManager) CreateTenant(instanceID, password string, memoryLimit i
 		return ErrTenantExists
 	}
 
-	tm.tenants[instanceID] = NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	tenant := NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	if err := tenant.SetStorageMode(mode); err != nil {
+		return err
+	}
+	tm.tenants[instanceID] = tenant
 	tm.publishTenantIndexUnsafe()
 	return nil
 }
@@ -277,8 +327,12 @@ func (tm *TenantManager) DeleteTenant(instanceID string) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	if _, exists := tm.tenants[instanceID]; !exists {
+	tenant, exists := tm.tenants[instanceID]
+	if !exists {
 		return ErrTenantNotFound
+	}
+	if tenant.diskKV != nil {
+		_ = tenant.diskKV.destroy()
 	}
 	delete(tm.tenants, instanceID)
 	tm.publishTenantIndexUnsafe()

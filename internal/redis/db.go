@@ -145,6 +145,16 @@ func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 // 的场合用它——拿走的是一份独立的字符串，不受后续 APPEND 影响。
 func (db *RedisDB) stringVal(key string) (string, bool) {
 	if e, ok := db.entries[key]; ok && e.valueType() == TypeString {
+		if db.tenant.storageMode == StorageModeDiskKV {
+			value, err := db.tenant.diskKV.get(db.index, key)
+			if err == nil && value != nil {
+				return string(value), true
+			}
+			if e.buf != nil {
+				return string(e.buf), true
+			}
+			return "", false
+		}
 		return string(e.buf), true
 	}
 	return "", false
@@ -158,6 +168,16 @@ func (db *RedisDB) stringVal(key string) (string, bool) {
 // 大值上这个零拷贝很关键：BITCOUNT 扫一个 512MB 的位图不该先复制一遍。
 func (db *RedisDB) stringBytes(key string) ([]byte, bool) {
 	if e, ok := db.entries[key]; ok && e.valueType() == TypeString {
+		if db.tenant.storageMode == StorageModeDiskKV {
+			value, err := db.tenant.diskKV.get(db.index, key)
+			if err == nil && value != nil {
+				return value, true
+			}
+			if e.buf != nil {
+				return e.buf, true
+			}
+			return nil, false
+		}
 		return e.buf, true
 	}
 	return nil, false
@@ -243,7 +263,9 @@ func (db *RedisDB) estimateEntryMemoryUnsafe(key string, e *entry) int64 {
 
 	switch e.valueType() {
 	case TypeString:
-		size += stringBufSize(e.buf)
+		if db.tenant.storageMode == StorageModeMemory || e.buf != nil {
+			size += stringBufSize(e.buf)
+		}
 	case TypeHash:
 		size += hashTotalSize(e.obj.(map[string]string))
 	case TypeList:
@@ -278,6 +300,9 @@ func (db *RedisDB) deleteKeyUnsafe(key string) bool {
 	delete(db.entries, key)
 	if e.hasTTL() {
 		delete(db.ttlKeys, key)
+	}
+	if e.valueType() == TypeString && db.tenant.storageMode == StorageModeDiskKV {
+		_ = db.tenant.diskKV.delete(db.index, key)
 	}
 	db.unlinkKeyOrderUnsafe(e)
 	db.tenant.usedBytes -= freedBytes
@@ -324,7 +349,9 @@ func (db *RedisDB) GetStringKeys() map[string]string {
 	m := make(map[string]string)
 	for k, e := range db.entries {
 		if e.valueType() == TypeString {
-			m[k] = string(e.buf)
+			if value, ok := db.stringVal(k); ok {
+				m[k] = value
+			}
 		}
 	}
 	return m
@@ -422,7 +449,7 @@ func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) {
 		}
 		switch e.valueType() {
 		case TypeString:
-			item.StringBytes = e.buf
+			item.StringBytes, _ = db.stringBytes(key)
 		case TypeHash:
 			item.Hash = e.obj.(map[string]string)
 		case TypeList:
@@ -459,6 +486,9 @@ func (db *RedisDB) ResetForPersistence(expectedKeys int) {
 	db.longOrderKeyLens = nil
 	db.ttlKeys = make(map[string]int64)
 	db.tinyValues = nil
+	if db.tenant.diskKV != nil {
+		_ = db.tenant.diskKV.clearDB(db.index)
+	}
 }
 
 // LoadEntryForPersistence 把一条已经解码的记录直接挂入最终 keyspace。
@@ -477,7 +507,13 @@ func (db *RedisDB) LoadEntryForPersistence(item PersistenceEntry) bool {
 	e := newEntry(len(db.order), typ, currentLRUClock())
 	switch typ {
 	case TypeString:
-		e.buf = db.canonicalTinyBytesUnsafe(item.StringBytes)
+		if db.tenant.storageMode == StorageModeDiskKV {
+			if err := db.tenant.diskKV.set(db.index, item.Key, item.StringBytes); err != nil {
+				return false
+			}
+		} else {
+			e.buf = db.canonicalTinyBytesUnsafe(item.StringBytes)
+		}
 	case TypeHash:
 		if item.Hash == nil {
 			return false
@@ -558,6 +594,10 @@ func (db *RedisDB) attachLoaded(key string, typ valueType, set func(e *entry)) {
 func (db *RedisDB) SetStringKeys(m map[string]string) {
 	for k, v := range m {
 		db.attachLoaded(k, TypeString, func(e *entry) {
+			if db.tenant.storageMode == StorageModeDiskKV {
+				_ = db.tenant.diskKV.set(db.index, k, []byte(v))
+				return
+			}
 			e.buf = exactBytes(db.canonicalTinyValueUnsafe(v))
 		})
 	}

@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.0-rc2] - 2026-07-31
+
+### Performance
+- 移除 `disk_kv` 普通 GET/SET 路径上的租户级 Pebble 全局互斥锁。Pebble I/O
+  现在可并发执行，数据库首次打开使用独立短锁，关闭和删除租户继续通过生命周期
+  写锁等待在途请求，避免并发访问已关闭数据库。
+- 新增 32 路并发磁盘读取 race 覆盖，验证同一热点 Key 并发读取的数据完整性。
+- 同机 20 万随机 Key、256B value、50 连接复测：P=16 GET 从优化前
+  54,301 提升到 226,706 req/s（4.17 倍），平均延迟从 13.729ms 降至
+  3.257ms，P99 从 27.343ms 降至 10.847ms。
+
+### Fixed
+- 修复 AOF 手写 JSON 编码器漏写 `storage_mode`，导致 `disk_kv` 租户仅靠 AOF
+  恢复时错误退回 `memory` 的问题；新增 AOF、RDB 与 DUMP/RESTORE 专项往返测试。
+
+## [1.16.0-rc1] - 2026-07-31
+
+### Added
+- 新增租户级 `storage_mode`：新建租户默认使用 `disk_kv`，普通 String value
+  存入 Pebble；显式指定 `memory` 可保留原有纯内存行为，Hash、List、Set、
+  ZSet 与 Stream 仍驻留内存。
+- 新增 `DISK_KV_PATH` 配置，Kubernetes 默认使用 PVC 下的 `/data/disk-kv`。
+
+### Changed
+- RDB 二进制格式升级到 v3 并持久化租户存储模式，同时兼容读取 v2 快照；
+  AOF 租户创建记录同步保存 `storage_mode`。旧 RDB/AOF 未记录该字段时继续
+  按 `memory` 恢复，避免升级时未经声明地改变存量租户延迟特征。
+
 ## [1.15.0-rc7] - 2026-07-30
 
 ### Added

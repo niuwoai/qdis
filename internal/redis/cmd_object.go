@@ -58,10 +58,11 @@ func objectEncodingUnsafe(db *RedisDB, key string) (string, bool) {
 	}
 	switch e.valueType() {
 	case TypeString:
+		value, _ := db.stringBytes(key)
 		switch {
-		case isIntegerString(string(e.buf)):
+		case isIntegerString(string(value)):
 			return "int", true
-		case len(e.buf) <= embstrMaxLen:
+		case len(value) <= embstrMaxLen:
 			return "embstr", true
 		default:
 			return "raw", true

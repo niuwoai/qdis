@@ -80,6 +80,7 @@ type AOFEntry struct {
 	MemoryLimitBytes int64    `json:"memory_limit_bytes,omitempty"`
 	QPSLimit         int      `json:"qps_limit,omitempty"`
 	TPSLimit         int      `json:"tps_limit,omitempty"`
+	StorageMode      string   `json:"storage_mode,omitempty"`
 	DB               int      `json:"db,omitempty"`
 	Command          string   `json:"command,omitempty"`
 	Args             []string `json:"args,omitempty"`
@@ -324,6 +325,10 @@ func (a *AOF) AppendTenantCreateLocked(instanceID, password string, memoryLimit 
 	return a.appendLocked(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit})
 }
 
+func (a *AOF) AppendTenantCreateWithStorageLocked(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int, mode redis.StorageMode) error {
+	return a.appendLocked(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit, StorageMode: string(mode)})
+}
+
 func (a *AOF) AppendTenantUpdate(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string) error {
 	a.seqMu.Lock()
 	defer a.seqMu.Unlock()
@@ -524,7 +529,15 @@ func (a *AOF) replayEntry(entry AOFEntry) error {
 func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 	switch entry.Type {
 	case "tenant_create":
-		err := manager.CreateTenant(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit)
+		mode := redis.StorageModeMemory
+		if entry.StorageMode != "" {
+			parsed, ok := redis.ParseStorageMode(entry.StorageMode)
+			if !ok {
+				return fmt.Errorf("invalid storage mode %q", entry.StorageMode)
+			}
+			mode = parsed
+		}
+		err := manager.CreateTenantWithStorageMode(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit, mode)
 		if err == redis.ErrTenantExists {
 			return nil
 		}
