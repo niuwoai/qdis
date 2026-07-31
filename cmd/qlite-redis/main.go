@@ -38,8 +38,10 @@ func main() {
 		AuthMaxFailures:    cfg.AuthMaxFailures,
 		AuthLockoutSeconds: cfg.AuthLockoutSeconds,
 	})
+	redis.ConfigureDiskKVBasePath(cfg.DiskKVPath)
 
 	manager := redis.NewTenantManager()
+	defer manager.Close()
 	isReplica := cfg.ReplicaOf != ""
 	if isReplica {
 		redis.ReplicaMode.Store(true)

@@ -31,6 +31,7 @@ type CreateTenantRequest struct {
 	TPSLimit         int    `json:"tps_limit"`
 	// MaxmemoryPolicy 留空表示 noeviction，取值同 Redis 的 maxmemory-policy
 	MaxmemoryPolicy string `json:"maxmemory_policy,omitempty"`
+	StorageMode     string `json:"storage_mode,omitempty"`
 }
 
 // UpdateTenantRequest 更新租户请求
@@ -49,6 +50,7 @@ type TenantResponse struct {
 	QPSLimit         int       `json:"qps_limit"`
 	TPSLimit         int       `json:"tps_limit"`
 	MaxmemoryPolicy  string    `json:"maxmemory_policy"`
+	StorageMode      string    `json:"storage_mode"`
 	Status           string    `json:"status"`
 	CreatedAt        time.Time `json:"created_at"`
 }
@@ -62,6 +64,7 @@ type StatsResponse struct {
 	QPSLimit         int    `json:"qps_limit"`
 	TPSLimit         int    `json:"tps_limit"`
 	MaxmemoryPolicy  string `json:"maxmemory_policy"`
+	StorageMode      string `json:"storage_mode"`
 	// EvictedKeys 累计因内存上限被淘汰的 key 数量，持续增长说明配额偏紧
 	EvictedKeys int64 `json:"evicted_keys"`
 }
@@ -172,13 +175,18 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 			strings.Join(redis.EvictionPolicyNames(), ", "))
 		return
 	}
+	storageMode, ok := redis.ParseStorageMode(req.StorageMode)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid storage_mode, must be disk_kv or memory")
+		return
+	}
 
 	if h.aof != nil {
 		h.aof.Lock()
 		defer h.aof.Unlock()
 	}
 
-	err := h.manager.CreateTenant(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit)
+	err := h.manager.CreateTenantWithStorageMode(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, storageMode)
 	if err != nil {
 		if err == redis.ErrTenantExists {
 			w.Header().Set("Content-Type", "application/json")
@@ -192,7 +200,7 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.aof != nil {
-		if err := h.aof.AppendTenantCreateLocked(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit); err != nil {
+		if err := h.aof.AppendTenantCreateWithStorageLocked(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, storageMode); err != nil {
 			logger.Error("failed to append AOF tenant_create", "error", err, "instance_id", req.InstanceID)
 		}
 	}
@@ -205,6 +213,7 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 		QPSLimit:         req.QPSLimit,
 		TPSLimit:         req.TPSLimit,
 		MaxmemoryPolicy:  policy.String(),
+		StorageMode:      string(storageMode),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
 	}
@@ -293,6 +302,7 @@ func (h *Handlers) GetTenant(w http.ResponseWriter, r *http.Request) {
 		QPSLimit:         tenant.GetQPSLimit(),
 		TPSLimit:         tenant.GetTPSLimit(),
 		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
+		StorageMode:      string(tenant.StorageMode()),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
 	}
@@ -334,6 +344,7 @@ func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
 		QPSLimit:         tenant.GetQPSLimit(),
 		TPSLimit:         tenant.GetTPSLimit(),
 		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
+		StorageMode:      string(tenant.StorageMode()),
 		EvictedKeys:      tenant.EvictedKeys(),
 	}
 
@@ -461,6 +472,7 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		QPSLimit:         tenant.GetQPSLimit(),
 		TPSLimit:         tenant.GetTPSLimit(),
 		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
+		StorageMode:      string(tenant.StorageMode()),
 		Status:           "active",
 		CreatedAt:        tenant.CreatedAt,
 	}

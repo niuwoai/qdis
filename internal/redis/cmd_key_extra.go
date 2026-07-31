@@ -138,6 +138,11 @@ func (db *RedisDB) renameEntryUnsafe(src, dst string) {
 		db.deleteKeyUnsafe(dst)
 	}
 	e := db.entries[src]
+	if e.valueType() == TypeString && db.tenant.storageMode == StorageModeDiskKV {
+		value, _ := db.stringBytes(src)
+		_ = db.tenant.diskKV.set(db.index, dst, value)
+		_ = db.tenant.diskKV.delete(db.index, src)
+	}
 	delete(db.entries, src)
 	if e.hasTTL() {
 		expireAt := db.ttlKeys[src]
@@ -315,8 +320,16 @@ func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		db.deleteKeyUnsafe(dst)
 	}
 	str, obj := cloneValue(e)
+	if e.valueType() == TypeString && tenant.storageMode == StorageModeDiskKV {
+		str, _ = db.stringVal(src)
+	}
 	ne := db.setKeyTypeUnsafe(dst, e.valueType())
-	ne.buf, ne.obj = exactBytes(str), obj
+	if e.valueType() == TypeString && tenant.storageMode == StorageModeDiskKV {
+		_ = tenant.diskKV.set(db.index, dst, []byte(str))
+	} else {
+		ne.buf = exactBytes(str)
+	}
+	ne.obj = obj
 	// 值的成本记账（setKeyTypeUnsafe 只记了 key 固定成本）
 	tenant.usedBytes += newSize - keyBaseSize(dst)
 	if expireAt != 0 {

@@ -80,6 +80,7 @@ type AOFEntry struct {
 	MemoryLimitBytes int64    `json:"memory_limit_bytes,omitempty"`
 	QPSLimit         int      `json:"qps_limit,omitempty"`
 	TPSLimit         int      `json:"tps_limit,omitempty"`
+	StorageMode      string   `json:"storage_mode,omitempty"`
 	DB               int      `json:"db,omitempty"`
 	Command          string   `json:"command,omitempty"`
 	Args             []string `json:"args,omitempty"`
@@ -324,6 +325,10 @@ func (a *AOF) AppendTenantCreateLocked(instanceID, password string, memoryLimit 
 	return a.appendLocked(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit})
 }
 
+func (a *AOF) AppendTenantCreateWithStorageLocked(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int, mode redis.StorageMode) error {
+	return a.appendLocked(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit, StorageMode: string(mode)})
+}
+
 func (a *AOF) AppendTenantUpdate(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string) error {
 	a.seqMu.Lock()
 	defer a.seqMu.Unlock()
@@ -495,6 +500,13 @@ func (a *AOF) Replay() error {
 		return err
 	}
 	defer f.Close()
+	unterminatedTail := false
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+		var last [1]byte
+		if _, readErr := f.ReadAt(last[:], info.Size()-1); readErr == nil {
+			unterminatedTail = last[0] != '\n'
+		}
+	}
 
 	scanner := bufio.NewScanner(f)
 	buf := make([]byte, 0, 1024*1024)
@@ -508,6 +520,13 @@ func (a *AOF) Replay() error {
 		}
 		var entry AOFEntry
 		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			// 进程崩溃或断电可能只留下最后半条记录。仅当损坏记录确实是
+			// 文件末尾且没有换行时忽略；文件中段损坏仍必须拒绝启动，
+			// 否则会静默跳过已经确认过的写入。
+			if unterminatedTail && !scanner.Scan() && scanner.Err() == nil {
+				logger.Warn("ignored torn final AOF record", "path", a.path, "line", line)
+				return nil
+			}
 			return fmt.Errorf("aof replay line %d: %w", line, err)
 		}
 		if err := a.replayEntry(entry); err != nil {
@@ -524,7 +543,15 @@ func (a *AOF) replayEntry(entry AOFEntry) error {
 func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 	switch entry.Type {
 	case "tenant_create":
-		err := manager.CreateTenant(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit)
+		mode := redis.StorageModeMemory
+		if entry.StorageMode != "" {
+			parsed, ok := redis.ParseStorageMode(entry.StorageMode)
+			if !ok {
+				return fmt.Errorf("invalid storage mode %q", entry.StorageMode)
+			}
+			mode = parsed
+		}
+		err := manager.CreateTenantWithStorageMode(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit, mode)
 		if err == redis.ErrTenantExists {
 			return nil
 		}

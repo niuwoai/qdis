@@ -59,11 +59,11 @@ type dumpStreamEntry struct {
 }
 
 // buildDumpPayload 把一个 entry 转成可序列化的形态。
-func buildDumpPayload(e *entry) (dumpPayload, bool) {
+func buildDumpPayload(db *RedisDB, key string, e *entry) (dumpPayload, bool) {
 	p := dumpPayload{Type: e.valueType().String()}
 	switch e.valueType() {
 	case TypeString:
-		p.Str = string(e.buf)
+		p.Str, _ = db.stringVal(key)
 	case TypeList:
 		p.List = e.obj.(*List).ToSlice()
 	case TypeSet:
@@ -156,7 +156,7 @@ func (s *Server) cmdDump(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteNull()
 		return
 	}
-	p, ok := buildDumpPayload(e)
+	p, ok := buildDumpPayload(db, args[0], e)
 	if !ok {
 		conn.WriteError(ErrMsgWrongType)
 		return

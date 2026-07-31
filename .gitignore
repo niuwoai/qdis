@@ -4,6 +4,9 @@ qlite-redis-linux
 qlite-redis-linux-amd64
 *.exe
 
+# 构建产物输出目录
+/dist/
+
 # 持久化文件
 dump.rdb
 *.rdb

@@ -17,7 +17,7 @@ func TestAppendEntryLineRoundTrip(t *testing.T) {
 		// 空 Args 与零值字段（omitempty 分支）
 		{Type: "tenant_delete", AtUnixNano: 42, InstanceID: "gone"},
 		{Type: "tenant_create", AtUnixNano: 7, InstanceID: "t2", Password: "p@ss",
-			MemoryLimitBytes: 1 << 30, QPSLimit: 500, TPSLimit: 100},
+			MemoryLimitBytes: 1 << 30, QPSLimit: 500, TPSLimit: 100, StorageMode: "disk_kv"},
 		// 需要转义的字符串：引号、反斜杠、控制字符、换行
 		{Type: "redis", AtUnixNano: 9, InstanceID: "t1", Command: "SET",
 			Args: []string{`he said "hi"`, `back\slash`, "line1\nline2", "tab\there", "\x00\x01"}},

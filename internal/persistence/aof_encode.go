@@ -44,6 +44,10 @@ func appendEntryLine(dst []byte, e *AOFEntry) []byte {
 		dst = append(dst, `,"tps_limit":`...)
 		dst = strconv.AppendInt(dst, int64(e.TPSLimit), 10)
 	}
+	if e.StorageMode != "" {
+		dst = append(dst, `,"storage_mode":`...)
+		dst = appendJSONString(dst, e.StorageMode)
+	}
 	if e.DB != 0 {
 		dst = append(dst, `,"db":`...)
 		dst = strconv.AppendInt(dst, int64(e.DB), 10)

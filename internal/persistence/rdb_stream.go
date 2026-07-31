@@ -56,6 +56,7 @@ type tenantWriteSnapshot struct {
 	qpsLimit         int
 	tpsLimit         int
 	maxmemoryPolicy  string
+	storageMode      string
 	databases        map[int]dbWriteSnapshot
 }
 
@@ -110,6 +111,7 @@ func (r *RDB) collectTenantWriteSnapshot(instanceID string) *tenantWriteSnapshot
 		qpsLimit:         tenant.QPSLimitUnsafe(),
 		tpsLimit:         tenant.TPSLimitUnsafe(),
 		maxmemoryPolicy:  tenant.EvictionPolicy().String(),
+		storageMode:      string(tenant.StorageMode()),
 		databases:        make(map[int]dbWriteSnapshot),
 	}
 	nowNano := time.Now().UnixNano()

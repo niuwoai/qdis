@@ -2,6 +2,59 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.0-rc3] - 2026-07-31
+
+### Fixed
+- AOF 恢复现在可安全忽略进程崩溃或断电留下的末尾半条 JSON 记录；仅对无换行的
+  最后一条损坏记录容错，文件中段或已有换行的损坏记录仍拒绝加载。
+- 新增 `memory` 与 `disk_kv` 双租户组合灾难恢复测试，覆盖 RDB 基线、AOF 增量、
+  String 与集合类型、存储模式隔离及 AOF torn write。
+
+### Added
+- 新增持久化、灾难恢复与主从运维文档，并提供 `qdis.service` systemd 单元：
+  以非 root 用户运行、限制 384MiB 内存并启用基础沙箱加固。
+
+## [1.16.0-rc2] - 2026-07-31
+
+### Performance
+- 移除 `disk_kv` 普通 GET/SET 路径上的租户级 Pebble 全局互斥锁。Pebble I/O
+  现在可并发执行，数据库首次打开使用独立短锁，关闭和删除租户继续通过生命周期
+  写锁等待在途请求，避免并发访问已关闭数据库。
+- 新增 32 路并发磁盘读取 race 覆盖，验证同一热点 Key 并发读取的数据完整性。
+- 同机 20 万随机 Key、256B value、50 连接复测：P=16 GET 从优化前
+  54,301 提升到 226,706 req/s（4.17 倍），平均延迟从 13.729ms 降至
+  3.257ms，P99 从 27.343ms 降至 10.847ms。
+
+### Fixed
+- 修复 AOF 手写 JSON 编码器漏写 `storage_mode`，导致 `disk_kv` 租户仅靠 AOF
+  恢复时错误退回 `memory` 的问题；新增 AOF、RDB 与 DUMP/RESTORE 专项往返测试。
+
+## [1.16.0-rc1] - 2026-07-31
+
+### Added
+- 新增租户级 `storage_mode`：新建租户默认使用 `disk_kv`，普通 String value
+  存入 Pebble；显式指定 `memory` 可保留原有纯内存行为，Hash、List、Set、
+  ZSet 与 Stream 仍驻留内存。
+- 新增 `DISK_KV_PATH` 配置，Kubernetes 默认使用 PVC 下的 `/data/disk-kv`。
+
+### Changed
+- RDB 二进制格式升级到 v3 并持久化租户存储模式，同时兼容读取 v2 快照；
+  AOF 租户创建记录同步保存 `storage_mode`。旧 RDB/AOF 未记录该字段时继续
+  按 `memory` 恢复，避免升级时未经声明地改变存量租户延迟特征。
+
+## [1.15.0-rc7] - 2026-07-30
+
+### Added
+- 新增宿主机预编译、Docker 仅打包产物的容器发布流程；默认将 linux/amd64
+  的版本标签与 `latest` 推送到
+  `harbor.vibapp.net:30083/tokenhub/qdis`，并回读远端 manifest 校验
+  digest 与平台。
+- 新增 Kubernetes 单节点 StatefulSet 清单，包含 20GiB 独占 PVC、Redis
+  与控制面 ClusterIP Service、启动/就绪/存活探针、非 root 只读根文件系统、
+  8GiB Pod 内存限制和 6GiB Go 软内存上限。
+- 新增 K8s Secret 与 Harbor imagePullSecret 配置说明；真实控制 token 和
+  Harbor 凭据不进入 Git。
+
 ## [1.15.0-rc6] - 2026-07-30
 
 ### Added

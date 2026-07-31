@@ -44,6 +44,47 @@ func TestAOFReplayRestoresTenantAndRedisWrites(t *testing.T) {
 	}
 }
 
+func TestAOFReplayRestoresDiskKVModeAndValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	manager := redis.NewTenantManager()
+	defer manager.Close()
+	aof := NewAOF(path, AOFSyncAlways, manager)
+	if err := aof.Open(); err != nil {
+		t.Fatal(err)
+	}
+	aof.Lock()
+	err := aof.AppendTenantCreateWithStorageLocked("disk-tenant", "secret", 1<<20, 100, 100, redis.StorageModeDiskKV)
+	aof.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.AppendRedis("disk-tenant", 0, "SET", []string{"session", "aof-value"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	replayed := redis.NewTenantManager()
+	defer replayed.Close()
+	if err := NewAOF(path, AOFSyncAlways, replayed).Replay(); err != nil {
+		t.Fatal(err)
+	}
+	tenant, err := replayed.GetTenant("disk-tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tenant.StorageMode() != redis.StorageModeDiskKV {
+		t.Fatalf("storage mode = %q", tenant.StorageMode())
+	}
+	tenant.RLock()
+	got := tenant.GetDBForPersistence(0).GetStringKeys()["session"]
+	tenant.RUnlock()
+	if got != "aof-value" {
+		t.Fatalf("replayed value = %q", got)
+	}
+}
+
 func TestAOFRewriteDumpsRDBAndTruncatesLog(t *testing.T) {
 	dir := t.TempDir()
 	aofPath := filepath.Join(dir, "appendonly.aof")

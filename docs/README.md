@@ -13,6 +13,7 @@
 | [MEMORY_LEAK_REVIEW.md](MEMORY_LEAK_REVIEW.md) | 内存泄漏与长期运行自检报告 |
 | [SECURITY.md](SECURITY.md) | 安全防护说明（DDoS、暴力破解等） |
 | [LOGGING.md](LOGGING.md) | 日志配置与收集说明 |
+| [DISASTER-RECOVERY.md](DISASTER-RECOVERY.md) | 租户存储、RDB/AOF、灾难恢复与主从运维 |
 
 ## 快速参考
 

@@ -322,7 +322,9 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 			return
 		}
 		val = parsed
-		oldSize = stringValueSize(strVal)
+		if tenant.StorageMode() == StorageModeMemory {
+			oldSize = stringValueSize(strVal)
+		}
 	}
 
 	// 溢出检测：Redis 对越界递增返回错误而不是回绕
@@ -333,14 +335,16 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 	val += delta
 
 	newVal := strconv.FormatInt(val, 10)
-	newSize := stringValueSize(newVal)
+	newSize := int64(0)
+	if tenant.StorageMode() == StorageModeMemory {
+		newSize = stringValueSize(newVal)
+	}
 	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + newSize - oldSize) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
 
-	db.setKeyTypeUnsafe(key, TypeString).buf = exactBytes(newVal)
-	tenant.usedBytes += newSize - oldSize
+	db.updateStringEntryUnsafe(key, newVal)
 	conn.WriteInt64(val)
 }
 

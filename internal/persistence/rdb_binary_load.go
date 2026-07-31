@@ -80,9 +80,10 @@ func decodeBinaryRDB(in *bufio.Reader, fileSize int64) (decodedRDB, error) {
 	if err != nil {
 		return decodedRDB{}, err
 	}
-	if version != rdbBinaryVersion {
+	if version != 2 && version != rdbBinaryVersion {
 		return decodedRDB{}, fmt.Errorf("unsupported RDB version %d", version)
 	}
+	reader.version = version
 	flags, err := reader.uint16()
 	if err != nil {
 		return decodedRDB{}, err
@@ -128,6 +129,7 @@ type binarySnapshotReader struct {
 	in        *bufio.Reader
 	checksum  hash.Hash64
 	remaining int64
+	version   uint16
 	scratch   [8]byte
 }
 
@@ -308,9 +310,24 @@ func (r *binarySnapshotReader) tenant(loadNow time.Time) (*redis.TenantStore, er
 	if err != nil {
 		return nil, fmt.Errorf("tenant %q eviction policy: %w", instanceID, err)
 	}
+	storageMode := redis.StorageModeMemory
+	if r.version >= 3 {
+		modeName, modeErr := r.string()
+		if modeErr != nil {
+			return nil, fmt.Errorf("tenant %q storage mode: %w", instanceID, modeErr)
+		}
+		parsed, ok := redis.ParseStorageMode(modeName)
+		if !ok {
+			return nil, fmt.Errorf("tenant %q invalid storage mode %q", instanceID, modeName)
+		}
+		storageMode = parsed
+	}
 
 	memoryLimit, qpsLimit, tpsLimit := persistenceLimits(memoryLimit, int(qpsValue), int(tpsValue))
 	tenant := redis.NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	if err := tenant.SetStorageMode(storageMode); err != nil {
+		return nil, err
+	}
 	if policy, ok := redis.ParseEvictionPolicy(policyName); ok {
 		tenant.SetEvictionPolicy(policy)
 	}
