@@ -1,10 +1,10 @@
 # QLite Redis Product Overview
 
-> 最后更新：2026-07-31
+> 最后更新：2026-08-02
 
 ## 版本
 
-- 当前版本：1.16.0-rc3
+- 当前版本：1.16.0-rc4
 
 ## 设计思路
 
@@ -34,7 +34,7 @@ QLite Redis 是一个轻量级多租户 Redis 兼容服务。每个租户通过�
   手动 promote；暂不支持 Sentinel、Cluster 与自动选主。
 - 控制 API：租户管理、健康检查、全局状态和租户状态查询。
 - 可观测性：控制 API 响应头暴露 `X-QLite-Version`。
-- 部署：支持预编译 linux/amd64 容器发布到 Harbor，以及 K8s 单节点
+- 部署：支持预编译 linux/amd64 容器构建与自定义镜像仓库发布，以及 K8s 单节点
   StatefulSet、PVC、健康探针与 Secret 注入。
 
 ## 当前优化重点

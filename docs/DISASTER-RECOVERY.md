@@ -1,6 +1,6 @@
 # QDis 持久化、灾难恢复与主从运维
 
-本文面向 `1.16.0-rc3`。目标是说明 `memory`、`disk_kv` 两类租户的数据落点、
+本文面向 `1.16.0-rc4`。目标是说明 `memory`、`disk_kv` 两类租户的数据落点、
 恢复顺序、可接受的数据损失窗口，以及当前主从能力的边界。
 
 ## 1. 两种租户存储模式
@@ -79,7 +79,7 @@ DISK_KV_PATH=/var/lib/qdis/disk-kv
 4. 先测试正常重启，再测试 `SIGKILL`，最后在副本上测试 RDB 主文件损坏回退。
 5. 恢复后核对租户模式、数据、TTL、租户隔离与 AOF 位点。
 
-`1.16.0-rc3` 的自动化回归已覆盖双租户 RDB+AOF 恢复、String/Hash/List、模式
+`1.16.0-rc4` 的自动化回归已覆盖双租户 RDB+AOF 恢复、String/Hash/List、模式
 隔离、AOF 末尾半条记录，以及完整损坏记录必须失败。其他数据类型、DUMP/RESTORE、
 RDB `.bak` 回退和 AOF rewrite 由持久化测试集覆盖。
 

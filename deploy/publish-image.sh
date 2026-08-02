@@ -2,11 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-REGISTRY="${REGISTRY:-harbor.vibapp.net:30083}"
-IMAGE_REPO="${IMAGE_REPO:-tokenhub/qdis}"
+REGISTRY="${REGISTRY:-}"
+IMAGE_REPO="${IMAGE_REPO:-qdis}"
 PLATFORM="${PLATFORM:-linux/amd64}"
 GO_BINARY="${GO_BINARY:-qlite-redis-linux-amd64}"
-PUSH="${PUSH:-1}"
+PUSH="${PUSH:-0}"
 PUSH_LATEST="${PUSH_LATEST:-1}"
 
 need_command() {
@@ -53,13 +53,22 @@ if [[ -z "$VERSION" ]]; then
   exit 3
 fi
 
-if [[ "$PLATFORM" != "linux/amd64" ]]; then
-  echo "unsupported PLATFORM=$PLATFORM; this release script packages linux/amd64" >&2
+if [[ "$PUSH" == "1" && -z "$REGISTRY" ]]; then
+  echo "REGISTRY is required when PUSH=1" >&2
   exit 4
 fi
 
-IMAGE="${IMAGE:-${REGISTRY}/${IMAGE_REPO}:${VERSION}}"
-LATEST_IMAGE="${LATEST_IMAGE:-${REGISTRY}/${IMAGE_REPO}:latest}"
+if [[ "$PLATFORM" != "linux/amd64" ]]; then
+  echo "unsupported PLATFORM=$PLATFORM; this release script packages linux/amd64" >&2
+  exit 5
+fi
+
+IMAGE_PREFIX="${IMAGE_REPO}"
+if [[ -n "$REGISTRY" ]]; then
+  IMAGE_PREFIX="${REGISTRY}/${IMAGE_REPO}"
+fi
+IMAGE="${IMAGE:-${IMAGE_PREFIX}:${VERSION}}"
+LATEST_IMAGE="${LATEST_IMAGE:-${IMAGE_PREFIX}:latest}"
 
 cd "$ROOT_DIR"
 
@@ -72,7 +81,7 @@ binary_description="$(file "$GO_BINARY")"
 echo "binary: $binary_description"
 if ! grep -Eq 'x86-64|x86_64' <<<"$binary_description"; then
   echo "binary architecture mismatch: expected linux/amd64" >&2
-  exit 5
+  exit 6
 fi
 
 docker_args=(
@@ -106,7 +115,7 @@ if [[ "$PUSH" == "1" ]]; then
   if [[ -z "$version_digest" ]] ||
     ! grep -Eq "Platform:[[:space:]]+$PLATFORM([[:space:]]|$)" <<<"$version_manifest"; then
     echo "remote manifest verification failed for $IMAGE" >&2
-    exit 6
+    exit 7
   fi
 
   if [[ "$PUSH_LATEST" == "1" ]]; then
@@ -115,7 +124,7 @@ if [[ "$PUSH" == "1" ]]; then
     latest_digest="$(sed -n 's/^Digest:[[:space:]]*//p' <<<"$latest_manifest" | head -n 1)"
     if [[ "$version_digest" != "$latest_digest" ]]; then
       echo "remote digest mismatch: version=$version_digest latest=$latest_digest" >&2
-      exit 7
+      exit 8
     fi
   fi
   echo "verified remote digest: $version_digest ($PLATFORM)"

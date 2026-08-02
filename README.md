@@ -40,17 +40,18 @@ export PERSISTENCE_INTERVAL=5
 ### Docker 与 Kubernetes
 
 容器镜像使用宿主机预编译的 linux/amd64 二进制，Docker 构建过程不下载 Go
-依赖或重新编译：
+依赖或重新编译。构建本地镜像：
 
 ```bash
-docker login harbor.vibapp.net:30083
-./deploy/publish-harbor.sh
+PUSH=0 IMAGE_REPO=qdis ./deploy/publish-image.sh
 ```
 
-默认推送：
+推送到自有镜像仓库时，显式提供仓库地址与镜像路径：
 
-- `harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc3`
-- `harbor.vibapp.net:30083/tokenhub/qdis:latest`
+```bash
+REGISTRY=registry.example.com IMAGE_REPO=your-org/qdis \
+  ./deploy/publish-image.sh
+```
 
 Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
 [deploy/k8s/README.md](deploy/k8s/README.md)。不要直接增加副本数；高可用需
@@ -381,6 +382,6 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.16.0-rc3
+当前版本：1.16.0-rc4
 
 详见 [CHANGELOG.md](CHANGELOG.md)

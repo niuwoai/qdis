@@ -1,9 +1,9 @@
 # QLite Redis Kubernetes 部署
 
-当前清单部署单个 QLite Redis 主节点，镜像固定为：
+当前清单部署单个 QLite Redis 主节点，默认使用本地镜像：
 
 ```text
-harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc3
+qdis:1.16.0-rc4
 ```
 
 不要直接把 `StatefulSet.spec.replicas` 调大。每个 QLite Redis 进程拥有独立的
@@ -24,18 +24,12 @@ kubectl -n qdis create secret generic qlite-redis-secret \
   --from-literal=CONTROL_TOKEN='<replace-with-a-strong-random-token>'
 ```
 
-Harbor 为私有仓库时，还需创建拉取凭据：
-
-```bash
-kubectl -n qdis create secret docker-registry harbor-vibapp \
-  --docker-server=harbor.vibapp.net:30083 \
-  --docker-username='<harbor-username>' \
-  --docker-password='<harbor-password>'
-```
-
 `secret.example.yaml` 只用于展示结构，不能直接用于生产。
 
 ## 3. 部署
+
+部署前可将 `deploy/k8s/qlite.yaml` 中的 `qdis:1.16.0-rc4` 替换为你已发布的
+镜像地址。私有镜像仓库的拉取凭据请按所在 Kubernetes 平台的文档配置。
 
 ```bash
 kubectl apply -f deploy/k8s/qlite.yaml

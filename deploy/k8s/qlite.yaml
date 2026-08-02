@@ -99,8 +99,6 @@ spec:
       terminationGracePeriodSeconds: 120
       nodeSelector:
         kubernetes.io/arch: amd64
-      imagePullSecrets:
-        - name: harbor-vibapp
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -111,7 +109,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: qlite-redis
-          image: harbor.vibapp.net:30083/tokenhub/qdis:1.16.0-rc3
+          image: qdis:1.16.0-rc4
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
