@@ -97,10 +97,10 @@ func (r *RDB) Load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	decoded, exists, primaryErr := decodeRDBFile(r.path)
+	decoded, exists, primaryErr := decodeRDBFile(r.path, r.manager)
 	if primaryErr != nil {
 		bakPath := backupPath(r.path)
-		backup, backupExists, backupErr := decodeRDBFile(bakPath)
+		backup, backupExists, backupErr := decodeRDBFile(bakPath, r.manager)
 		if backupErr != nil {
 			return fmt.Errorf("failed to load RDB and backup: primary=%w backup=%v", primaryErr, backupErr)
 		}

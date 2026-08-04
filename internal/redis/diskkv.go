@@ -49,9 +49,9 @@ type tenantDiskKV struct {
 	path      string
 }
 
-func newTenantDiskKV(instanceID string) *tenantDiskKV {
+func newTenantDiskKV(instanceID, basePath string) *tenantDiskKV {
 	sum := sha256.Sum256([]byte(instanceID))
-	return &tenantDiskKV{path: filepath.Join(diskKVBasePath, hex.EncodeToString(sum[:16]))}
+	return &tenantDiskKV{path: filepath.Join(basePath, hex.EncodeToString(sum[:16]))}
 }
 
 func (s *tenantDiskKV) databaseUnsafe() (*pebble.DB, error) {

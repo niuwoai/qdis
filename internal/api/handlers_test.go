@@ -114,7 +114,7 @@ func TestRewriteAOFCompactsLog(t *testing.T) {
 		t.Fatalf("AOF Open() error = %v", err)
 	}
 	defer aof.Close()
-	if err := aof.AppendTenantCreate("old-tenant", "old", 4096, 100, 100); err != nil {
+	if err := aof.AppendTenantCreate("tenant-a", "secret", 4096, 100, 100); err != nil {
 		t.Fatalf("AppendTenantCreate() error = %v", err)
 	}
 	rdb := persistence.NewRDB(filepath.Join(dir, "dump.rdb"), 1, manager)

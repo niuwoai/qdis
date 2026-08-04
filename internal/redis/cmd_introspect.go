@@ -35,20 +35,66 @@ func (s *Server) cmdEcho(conn redcon.Conn, args []string) {
 // 会让部分客户端把它当成致命错误。
 func (s *Server) cmdHello(conn redcon.Conn, args []string) {
 	cctx := getConnCtx(conn)
+
+	// HELLO [protover [AUTH username password] [SETNAME clientname]]
+	// protover 缺省时仅返回服务器信息，不切换协议。
+	proto := cctx.proto
+	idx := 0
 	if len(args) > 0 {
-		ver, err := strconv.Atoi(args[0])
-		if err != nil || (ver != 2 && ver != 3) {
+		if ver, err := strconv.Atoi(args[0]); err == nil {
+			if ver != 2 && ver != 3 {
+				conn.WriteError("NOPROTO unsupported protocol version")
+				return
+			}
+			proto = ver
+			idx = 1
+		} else if up := strings.ToUpper(args[0]); up != "AUTH" && up != "SETNAME" {
 			conn.WriteError("NOPROTO unsupported protocol version")
 			return
 		}
-		// 协商结果记在连接上，dispatch 据此决定是否包 RESP3 的写出层。
-		// 注意本条 HELLO 的回复也要按新版本发出——客户端从这一刻起
-		// 就按新协议解析了。
-		cctx.proto = ver
-		if ver == 3 {
-			cctx.resp3.Conn = conn
-			conn = &cctx.resp3
+	}
+
+	// 解析 AUTH / SETNAME 子参数。AUTH 与 AUTH 命令共用同一套校验，
+	// 必须在写出 HELLO 成功回复之前完成认证，否则 go-redis 等客户端会因
+	// HELLO 返回成功而跳过单独 AUTH，导致连接实际未认证、后续命令 NOAUTH。
+	var authUsername, authPassword, setName string
+	hasAuth, hasSetName := false, false
+	for i := idx; i < len(args); i++ {
+		switch strings.ToUpper(args[i]) {
+		case "AUTH":
+			if hasAuth || i+2 >= len(args) {
+				conn.WriteError(errWrongArgs("HELLO"))
+				return
+			}
+			hasAuth = true
+			authUsername, authPassword = args[i+1], args[i+2]
+			i += 2
+		case "SETNAME":
+			if hasSetName || i+1 >= len(args) {
+				conn.WriteError(errWrongArgs("HELLO"))
+				return
+			}
+			hasSetName = true
+			setName = args[i+1]
+			i += 1
+		default:
+			conn.WriteError("ERR Syntax error in HELLO arguments")
+			return
 		}
+	}
+	if hasAuth && !s.authenticateCredentials(conn, authUsername, authPassword) {
+		return
+	}
+
+	// 认证通过（或无需认证）后再提交协议版本，避免失败时残留半协商状态。
+	// 注意本条 HELLO 的回复也要按新版本发出——客户端从这一刻起按新协议解析。
+	cctx.proto = proto
+	if proto == 3 {
+		cctx.resp3.Conn = conn
+		conn = &cctx.resp3
+	}
+	if setName != "" {
+		cctx.name = setName
 	}
 
 	// RESP3 下 HELLO 回的是 map，RESP2 下是扁平的 key-value 数组

@@ -28,7 +28,7 @@ type decodedRDB struct {
 	tenants []*redis.TenantStore
 }
 
-func decodeRDBFile(path string) (decodedRDB, bool, error) {
+func decodeRDBFile(path string, manager *redis.TenantManager) (decodedRDB, bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -45,21 +45,21 @@ func decodeRDBFile(path string) (decodedRDB, bool, error) {
 	buffered := bufio.NewReaderSize(file, rdbReaderBufferBytes)
 	prefix, _ := buffered.Peek(len(rdbBinaryMagic))
 	if len(prefix) == len(rdbBinaryMagic) && bytes.Equal(prefix, rdbBinaryMagic[:]) {
-		decoded, decodeErr := decodeBinaryRDB(buffered, stat.Size())
+		decoded, decodeErr := decodeBinaryRDB(buffered, stat.Size(), manager)
 		if decodeErr != nil {
 			return decodedRDB{}, true, fmt.Errorf("failed to decode RDB v%d: %w", rdbBinaryVersion, decodeErr)
 		}
 		return decoded, true, nil
 	}
 
-	decoded, decodeErr := decodeLegacyJSONRDB(buffered)
+	decoded, decodeErr := decodeLegacyJSONRDB(buffered, manager)
 	if decodeErr != nil {
 		return decodedRDB{}, true, fmt.Errorf("failed to decode legacy JSON RDB: %w", decodeErr)
 	}
 	return decoded, true, nil
 }
 
-func decodeBinaryRDB(in *bufio.Reader, fileSize int64) (decodedRDB, error) {
+func decodeBinaryRDB(in *bufio.Reader, fileSize int64, manager *redis.TenantManager) (decodedRDB, error) {
 	if fileSize < int64(len(rdbBinaryMagic)+2+2+8+1+rdbChecksumBytes) {
 		return decodedRDB{}, io.ErrUnexpectedEOF
 	}
@@ -67,6 +67,7 @@ func decodeBinaryRDB(in *bufio.Reader, fileSize int64) (decodedRDB, error) {
 		in:        in,
 		checksum:  crc64.New(rdbChecksumTable),
 		remaining: fileSize,
+		manager:   manager,
 	}
 
 	magic, err := reader.bodyBytes(len(rdbBinaryMagic))
@@ -130,6 +131,7 @@ type binarySnapshotReader struct {
 	checksum  hash.Hash64
 	remaining int64
 	version   uint16
+	manager   *redis.TenantManager
 	scratch   [8]byte
 }
 
@@ -324,7 +326,7 @@ func (r *binarySnapshotReader) tenant(loadNow time.Time) (*redis.TenantStore, er
 	}
 
 	memoryLimit, qpsLimit, tpsLimit := persistenceLimits(memoryLimit, int(qpsValue), int(tpsValue))
-	tenant := redis.NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	tenant := r.manager.NewTenantForPersistence(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
 	if err := tenant.SetStorageMode(storageMode); err != nil {
 		return nil, err
 	}

@@ -69,6 +69,48 @@ func TestHelloProtocolNegotiation(t *testing.T) {
 	}
 }
 
+func TestHelloAuthAuthenticatesBeforeRESP3Reply(t *testing.T) {
+	m := newTxManager(t)
+	sess := newTxSession(t, m, "t")
+	sess.conn.ctx = &connCtx{remoteAddr: "192.0.2.10:1000", id: int(connSeq.Add(1))}
+
+	r := sess.send("HELLO", "3", "AUTH", "t", "p", "SETNAME", "go-redis")
+	if len(r.errs) != 0 {
+		t.Fatalf("HELLO 3 AUTH 应成功，实际 %v", r.errs)
+	}
+	cctx := getConnCtx(sess.conn)
+	if !cctx.authenticated || cctx.instanceID != "t" {
+		t.Fatalf("HELLO AUTH 未认证连接: authenticated=%v instance=%q", cctx.authenticated, cctx.instanceID)
+	}
+	if cctx.proto != 3 || cctx.name != "go-redis" {
+		t.Fatalf("HELLO 协商状态错误: proto=%d name=%q", cctx.proto, cctx.name)
+	}
+}
+
+func TestHelloAuthFailureAndSyntaxErrorDoNotCommitState(t *testing.T) {
+	m := newTxManager(t)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "wrong password", args: []string{"HELLO", "3", "AUTH", "t", "wrong"}},
+		{name: "trailing syntax error", args: []string{"HELLO", "3", "AUTH", "t", "p", "BOGUS"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newTxSession(t, m, "t")
+			sess.conn.ctx = &connCtx{remoteAddr: "192.0.2.20:1000", id: int(connSeq.Add(1))}
+			r := sess.send(tc.args...)
+			if len(r.errs) == 0 {
+				t.Fatalf("无效 HELLO AUTH 应报错，实际 %v", r.items)
+			}
+			cctx := getConnCtx(sess.conn)
+			if cctx.authenticated || cctx.proto == 3 {
+				t.Fatalf("失败后残留连接状态: authenticated=%v proto=%d", cctx.authenticated, cctx.proto)
+			}
+		})
+	}
+}
+
 func TestClientSubcommands(t *testing.T) {
 	m := newTxManager(t)
 	sess := newTxSession(t, m, "t")

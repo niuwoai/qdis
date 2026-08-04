@@ -3,7 +3,9 @@ package persistence
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"qlite-redis/internal/redis"
 )
@@ -101,8 +103,11 @@ func TestAOFRewriteDumpsRDBAndTruncatesLog(t *testing.T) {
 	if err := aof.Open(); err != nil {
 		t.Fatalf("Open() error = %v", err)
 	}
-	if err := aof.AppendTenantCreate("old-tenant", "old", 4096, 100, 100); err != nil {
+	if err := aof.AppendTenantCreate("tenant-a", "secret", 4096, 100, 100); err != nil {
 		t.Fatalf("AppendTenantCreate() error = %v", err)
+	}
+	if err := aof.AppendRedis("tenant-a", 0, "SET", []string{"k", "v"}); err != nil {
+		t.Fatalf("AppendRedis() error = %v", err)
 	}
 	rdb := NewRDB(rdbPath, 1, manager)
 
@@ -141,7 +146,185 @@ func TestAOFRewriteDumpsRDBAndTruncatesLog(t *testing.T) {
 	if got != "v" {
 		t.Fatalf("replayed value = %q, want v", got)
 	}
-	if _, err := replayManager.GetTenant("old-tenant"); err != redis.ErrTenantNotFound {
-		t.Fatalf("old tenant error = %v, want ErrTenantNotFound", err)
+}
+
+func TestAOFRewriteAllowsWritesAfterBoundaryAndRetainsTail(t *testing.T) {
+	dir := t.TempDir()
+	aofPath := filepath.Join(dir, "appendonly.aof")
+	rdbPath := filepath.Join(dir, "dump.rdb")
+	manager := redis.NewTenantManager()
+	defer manager.Close()
+	if err := manager.CreateTenant("tenant-a", "secret", 1<<20, 1000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	aof := NewAOF(aofPath, AOFSyncAlways, manager)
+	if err := aof.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer aof.Close()
+	if err := aof.AppendTenantCreate("tenant-a", "secret", 1<<20, 1000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := redis.ReplayCommand(manager, "tenant-a", 0, "RPUSH", []string{"events", "before"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.AppendRedis("tenant-a", 0, "RPUSH", []string{"events", "before"}); err != nil {
+		t.Fatal(err)
+	}
+
+	boundaryCaptured := make(chan struct{})
+	resumeRewrite := make(chan struct{})
+	var hookOnce sync.Once
+	aof.rewriteBoundaryHook = func() {
+		hookOnce.Do(func() { close(boundaryCaptured) })
+		<-resumeRewrite
+	}
+	rewriteDone := make(chan error, 1)
+	go func() { rewriteDone <- aof.Rewrite(NewRDB(rdbPath, 1, manager)) }()
+	select {
+	case <-boundaryCaptured:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rewrite did not capture its boundary")
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		aof.RLock()
+		defer aof.RUnlock()
+		if err := redis.ReplayCommand(manager, "tenant-a", 0, "RPUSH", []string{"events", "after"}); err != nil {
+			writeDone <- err
+			return
+		}
+		writeDone <- aof.AppendRedis("tenant-a", 0, "RPUSH", []string{"events", "after"})
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("online write blocked while rewrite folded the AOF prefix")
+	}
+	close(resumeRewrite)
+	if err := <-rewriteDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := redis.NewTenantManager()
+	defer restored.Close()
+	if err := NewRDB(rdbPath, 1, restored).Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewAOF(aofPath, AOFSyncAlways, restored).Replay(); err != nil {
+		t.Fatal(err)
+	}
+	tenant, err := restored.GetTenant("tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant.RLock()
+	events := tenant.GetDBForPersistence(0).GetListKeys()["events"]
+	tenant.RUnlock()
+	if events == nil || events.Len() != 2 {
+		t.Fatalf("restored events = %#v, want two entries", events)
+	}
+	if first, _ := events.At(0); first != "before" {
+		t.Fatalf("first event = %q", first)
+	}
+	if second, _ := events.At(1); second != "after" {
+		t.Fatalf("second event = %q", second)
+	}
+}
+
+func TestAOFRewriteUsesIsolatedStorageForDiskKVTenant(t *testing.T) {
+	dir := t.TempDir()
+	aofPath := filepath.Join(dir, "appendonly.aof")
+	rdbPath := filepath.Join(dir, "dump.rdb")
+	manager := redis.NewTenantManagerForPersistence(filepath.Join(dir, "live-disk-kv"))
+	defer manager.Close()
+	if err := manager.CreateTenantWithStorageMode("disk-tenant", "secret", 1<<20, 1000, 1000, redis.StorageModeDiskKV); err != nil {
+		t.Fatal(err)
+	}
+	aof := NewAOF(aofPath, AOFSyncAlways, manager)
+	if err := aof.Open(); err != nil {
+		t.Fatal(err)
+	}
+	aof.Lock()
+	err := aof.AppendTenantCreateWithStorageLocked("disk-tenant", "secret", 1<<20, 1000, 1000, redis.StorageModeDiskKV)
+	aof.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := redis.ReplayCommand(manager, "disk-tenant", 0, "SET", []string{"session", "persisted"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.AppendRedis("disk-tenant", 0, "SET", []string{"session", "persisted"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.Rewrite(NewRDB(rdbPath, 1, manager)); err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := redis.NewTenantManagerForPersistence(filepath.Join(dir, "restored-disk-kv"))
+	defer restored.Close()
+	if err := NewRDB(rdbPath, 1, restored).Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewAOF(aofPath, AOFSyncAlways, restored).Replay(); err != nil {
+		t.Fatal(err)
+	}
+	tenant, err := restored.GetTenant("disk-tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tenant.StorageMode() != redis.StorageModeDiskKV {
+		t.Fatalf("storage mode = %q", tenant.StorageMode())
+	}
+	tenant.RLock()
+	got := tenant.GetDBForPersistence(0).GetStringKeys()["session"]
+	tenant.RUnlock()
+	if got != "persisted" {
+		t.Fatalf("restored disk value = %q", got)
+	}
+}
+
+func TestAOFCloseWaitsForRewrite(t *testing.T) {
+	dir := t.TempDir()
+	manager := redis.NewTenantManager()
+	defer manager.Close()
+	aof := NewAOF(filepath.Join(dir, "appendonly.aof"), AOFSyncAlways, manager)
+	if err := aof.Open(); err != nil {
+		t.Fatal(err)
+	}
+
+	boundaryCaptured := make(chan struct{})
+	resumeRewrite := make(chan struct{})
+	aof.rewriteBoundaryHook = func() {
+		close(boundaryCaptured)
+		<-resumeRewrite
+	}
+	rewriteDone := make(chan error, 1)
+	go func() { rewriteDone <- aof.Rewrite(NewRDB(filepath.Join(dir, "dump.rdb"), 1, manager)) }()
+	<-boundaryCaptured
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- aof.Close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before rewrite completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(resumeRewrite)
+	if err := <-rewriteDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
 	}
 }

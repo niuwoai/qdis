@@ -109,7 +109,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: qlite-redis
-          image: qdis:1.16.0-rc4
+          image: qdis:1.16.0-rc5
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

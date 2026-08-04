@@ -482,7 +482,7 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-// RewriteAOF 将当前状态写入 RDB 并清空 AOF 增量日志
+// RewriteAOF 将边界状态折叠进 RDB，并保留边界后的 AOF 增量
 func (h *Handlers) RewriteAOF(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)

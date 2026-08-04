@@ -24,7 +24,7 @@ const (
 // v1 的字符串已经受 JSON UTF-8 规则约束，无法还原历史上被替换的无效字节；
 // 但这条兼容路径不会再额外复制整份文件或整张按类型分表。成功 Dump 成 v2
 // 后，后续读写都走原始字节安全的二进制记录流。
-func decodeLegacyJSONRDB(in io.Reader) (decodedRDB, error) {
+func decodeLegacyJSONRDB(in io.Reader, manager *redis.TenantManager) (decodedRDB, error) {
 	decoder := json.NewDecoder(in)
 	if err := expectJSONDelimiter(decoder, '{', "RDB root"); err != nil {
 		return decodedRDB{}, err
@@ -43,7 +43,7 @@ func decodeLegacyJSONRDB(in io.Reader) (decodedRDB, error) {
 				return decodedRDB{}, fmt.Errorf("legacy RDB version: %w", err)
 			}
 		case "tenants":
-			tenants, err := decodeLegacyTenants(decoder, seenTenants)
+			tenants, err := decodeLegacyTenants(decoder, seenTenants, manager)
 			if err != nil {
 				return decodedRDB{}, err
 			}
@@ -68,6 +68,7 @@ func decodeLegacyJSONRDB(in io.Reader) (decodedRDB, error) {
 func decodeLegacyTenants(
 	decoder *json.Decoder,
 	seen map[string]struct{},
+	manager *redis.TenantManager,
 ) ([]*redis.TenantStore, error) {
 	present, err := beginJSONObject(decoder, "tenants")
 	if err != nil || !present {
@@ -83,7 +84,7 @@ func decodeLegacyTenants(
 			return nil, fmt.Errorf("legacy RDB repeats tenant %q", instanceID)
 		}
 		seen[instanceID] = struct{}{}
-		tenant, err := decodeLegacyTenant(decoder, instanceID)
+		tenant, err := decodeLegacyTenant(decoder, instanceID, manager)
 		if err != nil {
 			return nil, fmt.Errorf("legacy tenant %q: %w", instanceID, err)
 		}
@@ -95,7 +96,7 @@ func decodeLegacyTenants(
 	return tenants, nil
 }
 
-func decodeLegacyTenant(decoder *json.Decoder, instanceID string) (*redis.TenantStore, error) {
+func decodeLegacyTenant(decoder *json.Decoder, instanceID string, manager *redis.TenantManager) (*redis.TenantStore, error) {
 	present, err := beginJSONObject(decoder, "tenant")
 	if err != nil {
 		return nil, err
@@ -104,7 +105,7 @@ func decodeLegacyTenant(decoder *json.Decoder, instanceID string) (*redis.Tenant
 		return nil, fmt.Errorf("tenant data is null")
 	}
 
-	tenant := redis.NewTenantStore(
+	tenant := manager.NewTenantForPersistence(
 		instanceID,
 		"",
 		legacyDefaultMemoryLimit,

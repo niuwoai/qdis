@@ -48,6 +48,12 @@ func main() {
 	}
 
 	// 加载持久化数据（从节点启动即全量重同步，本地快照仅作 promote 后的基线）
+	if cfg.AOFEnabled && !isReplica {
+		if err := persistence.RecoverAOFRewrite(cfg.AOFPath, cfg.PersistencePath); err != nil {
+			logger.Error("failed to recover interrupted AOF rewrite", "error", err)
+			os.Exit(1)
+		}
+	}
 	rdb := persistence.NewRDB(cfg.PersistencePath, cfg.PersistenceInterval, manager)
 	if !isReplica {
 		if err := rdb.Load(); err != nil {
@@ -68,10 +74,14 @@ func main() {
 			os.Exit(1)
 		}
 		aof.EnableAutoRewrite(cfg.AOFAutoRewriteBytes, rdb)
-		defer aof.Close()
 		logger.Info("AOF enabled", "path", cfg.AOFPath, "fsync", cfg.AOFFsync)
 	}
-	rdb.Start()
+	// AOF 开启时，RDB 必须只由 Rewrite 在同一提交事务里更新。独立的周期
+	// Dump 会生成“较新 RDB + 仍含完整历史的 AOF”，重启后对 INCR/RPUSH/XADD
+	// 等非幂等命令双重回放。未开启 AOF 时仍沿用周期快照。
+	if aof == nil {
+		rdb.Start()
+	}
 
 	// Redis 协议服务器
 	redisSrv := redis.NewServer(cfg.RedisListenAddr, manager)
@@ -120,6 +130,12 @@ func main() {
 	}
 	redisSrv.Stop()
 	apiSrv.Stop()
-	rdb.Stop()      // 显式调用，不依赖 defer；确保快照在进程退出前保存
+	if aof != nil {
+		if err := aof.Close(); err != nil {
+			logger.Error("failed to close AOF", "error", err)
+		}
+	} else {
+		rdb.Stop() // 无 AOF 时，停机前固化最后一份快照
+	}
 	manager.Close() // 停止后台过期回收
 }

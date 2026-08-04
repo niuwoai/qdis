@@ -1,6 +1,6 @@
 # QDis 持久化、灾难恢复与主从运维
 
-本文面向 `1.16.0-rc4`。目标是说明 `memory`、`disk_kv` 两类租户的数据落点、
+本文面向 `1.16.0-rc5`。目标是说明 `memory`、`disk_kv` 两类租户的数据落点、
 恢复顺序、可接受的数据损失窗口，以及当前主从能力的边界。
 
 ## 1. 两种租户存储模式
@@ -34,7 +34,10 @@
   临时文件 fsync、旧快照备份、原子 rename 和目录 fsync。
 - 主 RDB 损坏时自动尝试同目录的 `.bak`；主文件和备份都损坏时拒绝启动。
 - AOF 记录租户控制面变更与成功的数据写命令，启动时先加载 RDB，再重放 AOF。
-- AOF rewrite 先生成新 RDB 基线，再清空已合并的 AOF 增量。
+- AOF rewrite 在隔离 manager 中折叠旧 RDB 与边界前 AOF，边界后的在线写继续
+  进入尾部；新 RDB 与尾部 AOF 使用事务标记成对切换，崩溃后自动回滚或前滚。
+- AOF 开启时禁用独立周期 RDB dump，RDB 只随 rewrite 更新；否则较新 RDB 与
+  完整 AOF 历史会让非幂等命令在重启时重复执行。AOF 关闭时仍周期保存 RDB。
 - 进程崩溃留下的“文件末尾无换行半条 AOF”会被忽略；文件中段或完整行损坏仍
   拒绝加载，避免静默跳过已确认写入。
 - `DUMP/RESTORE` 对两种租户均可用，但载荷是 QDis 私有格式，不保证能被原生
@@ -66,10 +69,11 @@ DISK_KV_PATH=/var/lib/qdis/disk-kv
 
 主节点启动时按以下顺序恢复：
 
-1. 加载主 RDB；失败时尝试 `.bak`。
-2. 重放 AOF 增量；仅容忍末尾 torn write。
-3. 打开 AOF 继续追加。
-4. 启动 Redis 协议端口和控制 API。
+1. 检查 AOF rewrite 事务标记；未提交事务回滚，已提交事务完成清理。
+2. 加载主 RDB；失败时尝试 `.bak`。
+3. 重放 AOF 增量；仅容忍末尾 torn write。
+4. 打开 AOF 继续追加。
+5. 启动 Redis 协议端口和控制 API。
 
 建议演练流程：
 
@@ -79,9 +83,10 @@ DISK_KV_PATH=/var/lib/qdis/disk-kv
 4. 先测试正常重启，再测试 `SIGKILL`，最后在副本上测试 RDB 主文件损坏回退。
 5. 恢复后核对租户模式、数据、TTL、租户隔离与 AOF 位点。
 
-`1.16.0-rc4` 的自动化回归已覆盖双租户 RDB+AOF 恢复、String/Hash/List、模式
-隔离、AOF 末尾半条记录，以及完整损坏记录必须失败。其他数据类型、DUMP/RESTORE、
-RDB `.bak` 回退和 AOF rewrite 由持久化测试集覆盖。
+`1.16.0-rc5` 的自动化回归已覆盖双租户 RDB+AOF 恢复、String/Hash/List、模式
+隔离、AOF 末尾半条记录、rewrite 期间并发尾部写、双文件切换崩溃恢复，以及
+完整损坏记录必须失败。其他数据类型、DUMP/RESTORE 与 RDB `.bak` 回退由持久化
+测试集覆盖。
 
 仓库提供 `deploy/qdis.service` 与 `deploy/qdis.env.example` 作为单机 systemd
 部署基线。示例使用 384MiB systemd 硬限制和 320MiB Go 软限制。

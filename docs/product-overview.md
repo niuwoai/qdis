@@ -1,10 +1,10 @@
 # QLite Redis Product Overview
 
-> 最后更新：2026-08-02
+> 最后更新：2026-08-05
 
 ## 版本
 
-- 当前版本：1.16.0-rc4
+- 当前版本：1.16.0-rc5
 
 ## 设计思路
 
@@ -51,7 +51,11 @@ QLite Redis 是一个轻量级多租户 Redis 兼容服务。每个租户通过�
 - Stream 快照字段会深拷贝，亚秒级 TTL 保存时向上取整，避免重启后变成永久 key。
 - 控制 API 支持鉴权导出当前 RDB 快照，主快照缺失时可导出 `.bak` 备份。
 - 可选 AOF append-only log 会记录租户控制变更与成功写命令，支持 `always/everysec/no` fsync 策略并在启动时回放。
-- AOF rewrite 会先写入最新 RDB 基线并清空 AOF 增量日志，避免长期运行时日志无限增长。
+- AOF rewrite 在隔离 manager 中离线折叠旧 RDB 与已固化 AOF 前缀，仅在边界
+  固化和双文件切换时短暂阻塞写入；边界后的在线写保留为新 AOF 尾部。RDB/AOF
+  通过事务标记成对切换，进程崩溃后可确定回滚或前滚。
+- AOF 模式下不会再独立周期 dump RDB，避免较新 RDB 与完整 AOF 历史在重启时
+  重复叠加；无 AOF 模式仍按配置周期保存 RDB。
 - `SINTERCARD` / `ZINTERCARD` 直接从最小输入统计交集，支持 `LIMIT` 提前停止，
   不再构造各输入副本与完整交集；常见输入数量下计数路径为零堆分配。
 - 每个 key 的类型、迭代位置与 TTL 标志压入 32 位元数据，过期时刻移入现有

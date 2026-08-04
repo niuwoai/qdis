@@ -3,7 +3,7 @@
 当前清单部署单个 QLite Redis 主节点，默认使用本地镜像：
 
 ```text
-qdis:1.16.0-rc4
+qdis:1.16.0-rc5
 ```
 
 不要直接把 `StatefulSet.spec.replicas` 调大。每个 QLite Redis 进程拥有独立的
@@ -28,7 +28,7 @@ kubectl -n qdis create secret generic qlite-redis-secret \
 
 ## 3. 部署
 
-部署前可将 `deploy/k8s/qlite.yaml` 中的 `qdis:1.16.0-rc4` 替换为你已发布的
+部署前可将 `deploy/k8s/qlite.yaml` 中的 `qdis:1.16.0-rc5` 替换为你已发布的
 镜像地址。私有镜像仓库的拉取凭据请按所在 Kubernetes 平台的文档配置。
 
 ```bash
@@ -55,8 +55,8 @@ curl http://127.0.0.1:16380/api/v1/health
   不超过 3GiB；修改 Pod 限制时应同步修改 `GO_MEMORY_LIMIT_BYTES`。
 - PVC 默认 20GiB。原子 RDB 保存可能同时存在主文件、`.bak` 和 `.tmp`，
   还需给 AOF 与 rewrite 留空间。
-- Pod 收到 SIGTERM 后会保存 RDB；`terminationGracePeriodSeconds` 当前为
-  120 秒，大数据集应按实测 dump 时间继续放宽。
+- Pod 收到 SIGTERM 后，无 AOF 模式会保存 RDB；AOF 模式只 flush/sync 增量，
+  不在停机路径触发全量 rewrite。`terminationGracePeriodSeconds` 当前为 120 秒。
 - Redis 与控制面 Service 默认都是 ClusterIP。需要公网暴露 Redis 时，另建
   LoadBalancer/Ingress TCP 配置，并配套 NetworkPolicy 或云安全组。
 - 清单固定为 linux/amd64 镜像，因此使用

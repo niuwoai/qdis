@@ -15,13 +15,6 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 		return
 	}
 
-	// AUTH 失败过多则锁定
-	if globalGuard.IsAuthLocked(conn.RemoteAddr()) {
-		logger.Warn("AUTH rejected: IP locked", "remote", conn.RemoteAddr())
-		conn.WriteError("ERR too many authentication failures, try again later")
-		return
-	}
-
 	var username, password string
 	if len(args) == 1 {
 		// AUTH password (旧格式)
@@ -33,12 +26,27 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 		password = args[1]
 	}
 
-	// username 作为 instance_id
+	if s.authenticateCredentials(conn, username, password) {
+		conn.WriteString("OK")
+	}
+}
+
+// authenticateCredentials 校验用户名/密码并在成功时认证连接；失败时向 conn
+// 写入错误并返回 false。HELLO 的 AUTH 子参数与 AUTH 命令共用同一套校验：
+// 必须在写出 HELLO 成功回复之前完成认证，否则 go-redis 等客户端会因 HELLO
+// 返回成功而跳过单独 AUTH，导致连接实际未认证、后续命令 NOAUTH。
+func (s *Server) authenticateCredentials(conn redcon.Conn, username, password string) bool {
+	if globalGuard.IsAuthLocked(conn.RemoteAddr()) {
+		logger.Warn("AUTH rejected: IP locked", "remote", conn.RemoteAddr())
+		conn.WriteError("ERR too many authentication failures, try again later")
+		return false
+	}
+
 	tenant, err := s.manager.GetTenant(username)
 	if err != nil {
 		globalGuard.RecordAuthFailure(conn.RemoteAddr())
 		conn.WriteError("ERR invalid password")
-		return
+		return false
 	}
 
 	if !tenant.CheckPassword(password) {
@@ -47,13 +55,12 @@ func (s *Server) cmdAuth(conn redcon.Conn, args []string) {
 		} else {
 			conn.WriteError("ERR invalid password")
 		}
-		return
+		return false
 	}
 
-	// 认证成功，清除失败记录
 	globalGuard.RecordAuthSuccess(conn.RemoteAddr())
 	authenticate(conn, username)
-	conn.WriteString("OK")
+	return true
 }
 
 // cmdSelect 处理 SELECT 命令（选择数据库 0-15）

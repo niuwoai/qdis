@@ -70,10 +70,15 @@ type TenantStore struct {
 	aofMu       sync.Mutex
 	storageMode StorageMode
 	diskKV      *tenantDiskKV
+	diskKVBase  string
 }
 
 // NewTenantStore 创建新的租户存储
 func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) *TenantStore {
+	return newTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit, diskKVBasePath)
+}
+
+func newTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int, diskBasePath string) *TenantStore {
 	// TenantStore 也可在包外单独构造；同步一次限流时钟，避免没有 manager
 	// collector 的短生命周期用法从零秒窗口起步。
 	startRateClock()
@@ -83,6 +88,7 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 		CreatedAt:   time.Now(),
 		scripts:     newScriptCache(),
 		storageMode: StorageModeMemory,
+		diskKVBase:  diskBasePath,
 	}
 	ts.memoryLimit.Store(memoryLimit)
 	ts.qpsLimit.Store(int64(qpsLimit))
@@ -106,7 +112,7 @@ func (ts *TenantStore) SetStorageMode(mode StorageMode) error {
 	}
 	ts.storageMode = mode
 	if mode == StorageModeDiskKV {
-		ts.diskKV = newTenantDiskKV(ts.InstanceID)
+		ts.diskKV = newTenantDiskKV(ts.InstanceID, ts.diskKVBase)
 	}
 	return nil
 }
@@ -237,8 +243,9 @@ func (ts *TenantStore) Flush() {
 
 // TenantManager 管理所有租户
 type TenantManager struct {
-	mu      sync.RWMutex
-	tenants map[string]*TenantStore
+	mu         sync.RWMutex
+	tenants    map[string]*TenantStore
+	diskKVBase string
 
 	// tenantIndex 是只读快照，供每条 Redis 命令的租户查找使用。
 	// 租户增删/恢复属于低频控制面操作，发布时复制一次 map；数据面因此
@@ -253,14 +260,34 @@ type tenantIndex map[string]*TenantStore
 // NewTenantManager 创建租户管理器并启动全局过期回收器。
 // 调用方应在退出前调用 Close 停止回收 goroutine。
 func NewTenantManager() *TenantManager {
+	return newTenantManager(diskKVBasePath, true)
+}
+
+// NewTenantManagerForPersistence 创建使用独立磁盘 KV 根目录、且不启动过期
+// 回收 goroutine 的 manager。它只供后台持久化折叠使用，避免临时实例打开
+// 或改写在线租户的 Pebble，也避免清理临时目录时与 collector 竞态。
+func NewTenantManagerForPersistence(basePath string) *TenantManager {
+	return newTenantManager(basePath, false)
+}
+
+func newTenantManager(basePath string, startCollector bool) *TenantManager {
 	startRateClock()
 	tm := &TenantManager{
-		tenants: make(map[string]*TenantStore),
+		tenants:    make(map[string]*TenantStore),
+		diskKVBase: basePath,
 	}
 	tm.publishTenantIndexUnsafe()
-	tm.collector = newExpirationCollector(tm)
-	tm.collector.start()
+	if startCollector {
+		tm.collector = newExpirationCollector(tm)
+		tm.collector.start()
+	}
 	return tm
+}
+
+// NewTenantForPersistence 按 manager 的磁盘根目录构造尚未安装的租户。
+// RDB 解码先完整校验快照，再通过 SetTenant 原子安装，因此构造与安装分开。
+func (tm *TenantManager) NewTenantForPersistence(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) *TenantStore {
+	return newTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit, tm.diskKVBase)
 }
 
 // publishTenantIndexUnsafe 发布当前租户表的不可变副本。调用方必须持有 tm.mu
@@ -300,7 +327,7 @@ func (tm *TenantManager) CreateTenantWithStorageMode(instanceID, password string
 		return ErrTenantExists
 	}
 
-	tenant := NewTenantStore(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	tenant := tm.NewTenantForPersistence(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
 	if err := tenant.SetStorageMode(mode); err != nil {
 		return err
 	}

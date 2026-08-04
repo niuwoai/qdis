@@ -39,6 +39,9 @@ type AOF struct {
 	manager *redis.TenantManager
 
 	seqMu sync.RWMutex
+	// rewriteMu 串行化手动与自动 rewrite。seqMu 只在两个极短的边界窗口
+	// 持有，不能再兼任整个后台折叠过程的互斥锁。
+	rewriteMu sync.Mutex
 
 	writeMu  sync.Mutex
 	file     *os.File
@@ -46,7 +49,7 @@ type AOF struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	// epoch 是复制世代号：Rewrite 清空文件、令一切历史位点失效，因此每次
+	// epoch 是复制世代号：Rewrite 丢弃已折叠前缀、令一切历史位点失效，因此每次
 	// Rewrite 递增。从节点带 (epoch, offset) 续传，epoch 不符即全量重同步。
 	// written 是文件已写入字节数，即复制位点。notify 在每次追加后关闭重建，
 	// 供复制流 tail 等待新数据。三者由 writeMu 保护。
@@ -64,12 +67,16 @@ type AOF struct {
 	flushErr error
 
 	// 自动 rewrite：AOF 只增不减，长跑必然涨到撑爆磁盘。
-	// 达到阈值且相对上次基线增长足够多时触发一次「快照 + 清空增量」。
+	// 达到阈值且相对上次基线增长足够多时触发一次「离线折叠 + 保留尾部」。
 	autoRewriteBytes int64
 	lastRewriteSize  int64
 	lastRewriteAt    time.Time
 	rewriteRunning   atomic.Bool
 	rdbForRewrite    *RDB
+
+	// rewriteBoundaryHook 仅供同包测试在边界固化后暂停后台折叠，验证在线
+	// 写入不会被长时间锁住。生产实例保持 nil。
+	rewriteBoundaryHook func()
 }
 
 type AOFEntry struct {
@@ -136,7 +143,8 @@ func (a *AOF) maybeAutoRewrite() {
 	if a.lastRewriteSize > 0 && a.written < a.lastRewriteSize {
 		return
 	}
-	// 冷却窗口：每次 rewrite 都是一次全量 RDB dump，会短暂阻塞写入。
+	// 冷却窗口：每次 rewrite 都要离线重建并编码全量 keyspace。虽然不再长时间
+	// 阻塞写入，持续占用 CPU、内存与磁盘仍会反过来挤压在线流量。
 	// 写入猛时 AOF 会反复触顶，没有这道闸就会变成不断做全量快照
 	// （实测阈值设小时一分钟内触发十余次）。宁可让 AOF 暂时超出阈值，
 	// 也不能让 rewrite 本身成为负载。
@@ -238,6 +246,10 @@ func (a *AOF) flushLocked() error {
 }
 
 func (a *AOF) Close() error {
+	// 后台 rewrite 在大文件上可能运行较久；必须等它完成再摘掉 file，
+	// 否则它会在最终切换阶段撞上 "aof is not open" 并留下暂存文件。
+	a.rewriteMu.Lock()
+	defer a.rewriteMu.Unlock()
 	a.writeMu.Lock()
 	if a.ticker != nil {
 		a.ticker.Stop()
@@ -416,43 +428,6 @@ func (a *AOF) appendEntry(entry AOFEntry) error {
 // appendLocked 供控制面路径使用，调用方已持有 seqMu 写锁。
 func (a *AOF) appendLocked(entry AOFEntry) error {
 	return a.appendEntry(entry)
-}
-
-func (a *AOF) Rewrite(rdb *RDB) error {
-	if rdb == nil {
-		return errors.New("rdb is required for aof rewrite")
-	}
-	// rewrite 会截断整个文件，必须独占顺序屏障，阻塞所有数据命令的追加
-	a.seqMu.Lock()
-	defer a.seqMu.Unlock()
-	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
-	if a.file == nil {
-		return errors.New("aof is not open")
-	}
-	if err := rdb.Dump(); err != nil {
-		return err
-	}
-	// pending 里的条目效果已包含在刚落盘的快照中，直接丢弃；
-	// 若先落盘再截断，反而会在新纪元的文件里留下旧数据
-	a.pending = a.pending[:0]
-	if err := a.file.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := a.file.Seek(0, 0); err != nil {
-		return err
-	}
-	a.epoch++
-	a.written = 0
-	// 记录基线 = 本次快照的数据规模。下次要等增量长到「阈值」且「基线的
-	// 一倍」以上才再触发，因此数据量越大、rewrite 越稀疏。
-	// 若取阈值本身作基线，增量一到阈值就会再次触发，大数据集会被反复全量
-	// 快照——实测 7 次/分钟即由此而来。
-	a.lastRewriteSize = a.baselineSize()
-	a.lastRewriteAt = time.Now()
-	close(a.notify)
-	a.notify = make(chan struct{})
-	return a.syncLocked()
 }
 
 // Position 返回当前复制世代号与位点（文件字节偏移）。

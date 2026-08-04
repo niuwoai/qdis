@@ -17,7 +17,7 @@ import (
 // 的唯一收口，文件字节偏移即位点，Rewrite 递增世代号（epoch）。
 //
 //	POST /api/v1/replication/bootstrap
-//	  触发一次 AOF rewrite（最新 RDB 基线 + 清空增量，短暂阻塞写），
+//	  触发一次 AOF rewrite（RDB 基线 + 边界后的 AOF 尾部），
 //	  返回 {epoch, offset:0}。从节点随后经 GET /api/v1/rdb/export 拉快照。
 //	GET  /api/v1/replication/stream?epoch=E&offset=N
 //	  NDJSON 长连接：从位点 N 起回放 AOF 行并持续追尾。
@@ -33,14 +33,16 @@ func (s *Server) handleReplicationBootstrap(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusServiceUnavailable, "replication requires RDB persistence")
 		return
 	}
-	// Rewrite 让「快照 + 空增量」成为原子对：快照落盘的瞬间位点归零
+	// Rewrite 让「边界快照 + 边界后尾部」成为原子对。后台折叠期间在线写
+	// 仍会进入新 AOF，因此 bootstrap 必须从新世代的 0 开始拉流，不能返回
+	// 当前文件末尾；否则会跳过快照边界后的全部写入。
 	if err := s.aof.Rewrite(s.rdb); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "aof rewrite failed: "+err.Error())
 		return
 	}
-	epoch, offset := s.aof.Position()
+	epoch, _ := s.aof.Position()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"epoch": epoch, "offset": offset})
+	json.NewEncoder(w).Encode(map[string]any{"epoch": epoch, "offset": int64(0)})
 }
 
 // handleReplicationStream 处理 GET /api/v1/replication/stream

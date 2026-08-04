@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.0-rc5] - 2026-08-05
+
+### Fixed
+- AOF rewrite 改为在隔离 manager 中离线折叠“旧 RDB + 已固化 AOF 前缀”，
+  GB 级 keyspace 的重放、编码与落盘不再全程持有全局 `seqMu`；切换时保留边界
+  后的在线写入，并用事务标记保证 RDB/AOF 双文件崩溃恢复一致。
+- AOF 模式不再独立执行周期 RDB dump，避免重启时把较新 RDB 与完整 AOF 历史
+  叠加，导致 `INCR`、`RPUSH`、`XADD` 等非幂等命令重复回放。
+- 修复 `HELLO 3 AUTH username password` 返回成功却未认证连接的问题；RESP3
+  客户端（包括 go-redis v9）现在可在 HELLO 握手中完成认证与 `SETNAME`。
+- 后台 AOF rewrite 与停机关闭互斥，防止关闭文件后 rewrite 留下未完成暂存文件；
+  `disk_kv` 租户的离线折叠使用独立 Pebble 目录，不接触在线数据文件。
+
 ## [1.16.0-rc4] - 2026-08-02
 
 ### Security
