@@ -397,7 +397,10 @@ X-API-Key: < CONTROL_TOKEN >
 | 路径 | `/api/v1/aof/rewrite` |
 | 认证 | 是 |
 
-在 AOF 开启时，将当前内存状态写入 RDB 基线快照，然后清空 AOF 增量日志。执行期间会短暂阻塞持久化写命令，确保 RDB 与 AOF 边界一致。
+在 AOF 开启时，将历史日志折叠为 RDB 基线快照并截断 AOF 增量日志。
+自 1.17.0 起 rewrite 不再全程阻塞写命令：历史前缀在隔离环境中离线折叠，
+在线写入照常追加；仅「固化边界」与「原子切换双文件」两个短窗口持有全局
+写锁，切换以事务标记保证崩溃后 RDB/AOF 一致恢复。
 
 **响应 200**
 
@@ -410,7 +413,47 @@ X-API-Key: < CONTROL_TOKEN >
 | 状态码 | 说明 |
 |--------|------|
 | 503 | AOF 未开启 |
+| 409 | 已有一次 rewrite 在执行 |
 | 500 | rewrite 失败 |
+
+---
+
+### 3.10 AOF 运行时配置
+
+| 项目 | 值 |
+|------|-----|
+| 方法 | GET / PUT |
+| 路径 | `/api/v1/aof/config` |
+| 认证 | 是 |
+
+查询与运行时调整自动 rewrite 阈值，无需重启进程。压测或大批量导入前可将
+`auto_rewrite_bytes` 设为 `0` 关闭自动 rewrite，完成后恢复原值并手动执行
+一次 `POST /api/v1/aof/rewrite` 收敛磁盘占用。该调整只在进程内生效，重启
+后回到环境变量 `AOF_AUTO_REWRITE_BYTES` 的值。
+
+**PUT 请求体**
+
+```json
+{"auto_rewrite_bytes": 0}
+```
+
+**响应 200**（GET 与 PUT 相同）
+
+```json
+{
+  "auto_rewrite_bytes": 67108864,
+  "rewrite_running": false,
+  "last_rewrite_at": "2026-08-07T14:40:09+08:00",
+  "aof_bytes": 1048576
+}
+```
+
+**错误响应**
+
+| 状态码 | 说明 |
+|--------|------|
+| 503 | AOF 未开启 |
+| 400 | 请求体缺 `auto_rewrite_bytes` 或值为负 |
 
 ---
 
@@ -448,6 +491,16 @@ curl http://localhost:16380/api/v1/rdb/export \
 # 压缩 AOF 日志
 curl -X POST http://localhost:16380/api/v1/aof/rewrite \
   -H "X-API-Key: your-token"
+
+# 查询 AOF 运行时配置
+curl http://localhost:16380/api/v1/aof/config \
+  -H "X-API-Key: your-token"
+
+# 压测期临时关闭自动 rewrite（0 = 关闭；重启后恢复环境变量值）
+curl -X PUT http://localhost:16380/api/v1/aof/config \
+  -H "X-API-Key: your-token" \
+  -H "Content-Type: application/json" \
+  -d '{"auto_rewrite_bytes":0}'
 ```
 
 ### 4.2 连接 Redis

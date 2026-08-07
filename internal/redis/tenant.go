@@ -99,6 +99,17 @@ func newTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 	return ts
 }
 
+// WithAOFBarrier 在持有本租户 aofMu 的情况下执行 fn。
+//
+// aofMu 把「执行命令 + 追加 AOF」整体串行化，持有它期间不存在改了内存但
+// 尚未落盘（或反之）的半截命令对。测试用它按 server.dispatch 的加锁顺序
+// 模拟在线写路径。
+func (ts *TenantStore) WithAOFBarrier(fn func()) {
+	ts.aofMu.Lock()
+	defer ts.aofMu.Unlock()
+	fn()
+}
+
 func (ts *TenantStore) StorageMode() StorageMode { return ts.storageMode }
 
 func (ts *TenantStore) SetStorageMode(mode StorageMode) error {

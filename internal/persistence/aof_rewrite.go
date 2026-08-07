@@ -92,12 +92,15 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	if rdb == nil {
 		return errors.New("rdb is required for aof rewrite")
 	}
+	// 手动触发（控制 API）与自动触发可能并发：后到者直接返回，控制面映射
+	// 为 409，不排队重复执行。
+	if !a.rewriteRunning.CompareAndSwap(false, true) {
+		return ErrRewriteInProgress
+	}
+	defer a.rewriteRunning.Store(false)
+	// rewriteMu 仅用于 Close 等待在途 rewrite 收尾；互斥由上面的 CAS 保证。
 	a.rewriteMu.Lock()
 	defer a.rewriteMu.Unlock()
-	ownsRunningFlag := a.rewriteRunning.CompareAndSwap(false, true)
-	if ownsRunningFlag {
-		defer a.rewriteRunning.Store(false)
-	}
 	if exists, err := pathExists(newRewritePaths(rdb.Path(), a.path).manifest); err != nil {
 		return err
 	} else if exists {

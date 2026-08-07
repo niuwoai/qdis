@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -496,13 +497,81 @@ func (h *Handlers) RewriteAOF(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.aof.Rewrite(h.rdb); err != nil {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
+		if errors.Is(err, persistence.ErrRewriteInProgress) {
+			w.WriteHeader(http.StatusConflict)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+// AOFConfigResponse 是 AOF 运行时配置与状态。
+type AOFConfigResponse struct {
+	AutoRewriteBytes int64  `json:"auto_rewrite_bytes"`
+	RewriteRunning   bool   `json:"rewrite_running"`
+	LastRewriteAt    string `json:"last_rewrite_at,omitempty"`
+	AOFBytes         int64  `json:"aof_bytes"`
+}
+
+// AOFConfigUpdateRequest 是 PUT /api/v1/aof/config 的请求体。
+// 用指针区分「未提供」与「显式设 0（关闭自动 rewrite）」。
+type AOFConfigUpdateRequest struct {
+	AutoRewriteBytes *int64 `json:"auto_rewrite_bytes"`
+}
+
+// AOFConfig 处理 GET/PUT /api/v1/aof/config：
+// 查询与运行时调整自动 rewrite 阈值，无需重启进程。
+func (h *Handlers) AOFConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if h.aof == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "AOF is not enabled"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		// 直接落到下方的公共响应
+	case http.MethodPut:
+		var req AOFConfigUpdateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON body: " + err.Error()})
+			return
+		}
+		if req.AutoRewriteBytes == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "auto_rewrite_bytes is required"})
+			return
+		}
+		if *req.AutoRewriteBytes < 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "auto_rewrite_bytes must be >= 0 (0 disables auto rewrite)"})
+			return
+		}
+		h.aof.SetAutoRewriteBytes(*req.AutoRewriteBytes)
+		logger.Info("aof auto rewrite threshold updated", "bytes", *req.AutoRewriteBytes)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	minBytes, running, lastAt, aofBytes := h.aof.AutoRewriteStatus()
+	resp := AOFConfigResponse{
+		AutoRewriteBytes: minBytes,
+		RewriteRunning:   running,
+		AOFBytes:         aofBytes,
+	}
+	if !lastAt.IsZero() {
+		resp.LastRewriteAt = lastAt.Format(time.RFC3339)
+	}
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(resp)
 }
 
 // Status 状态接口：返回空间占用、进程内存、磁盘、CPU 负载、当前 QPS；或按 instance_id 返回指定租户

@@ -388,6 +388,6 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.16.0-rc6
+当前版本：1.17.0-rc2
 
 详见 [CHANGELOG.md](CHANGELOG.md)

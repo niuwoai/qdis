@@ -26,9 +26,10 @@ const (
 //
 // 锁分两层，各自职责明确：
 //
-//   - seqMu 是顺序屏障。控制面变更（建/删/改租户、rewrite）取写锁，
-//     数据命令取读锁。它保证 tenant_create 一定排在该租户的数据命令之前
+//   - seqMu 是顺序屏障。控制面变更（建/删/改租户）取写锁，数据命令与
+//     rewrite 取读锁。它保证 tenant_create 一定排在该租户的数据命令之前
 //     ——否则重放会因为租户不存在而失败——同时让不同租户的数据命令并行落盘。
+//     rewrite 取读锁是为了冻结租户集合，同时不阻塞数据命令（见 Rewrite）。
 //   - writeMu 只保护文件写入本身，临界区内不做 JSON 编码。
 //
 // 单个租户内部「执行命令 + 追加 AOF」的顺序由 TenantStore.aofMu 保证，
@@ -86,6 +87,9 @@ type AOF struct {
 	// rewriteTailCopyHook 仅供测试在锁外尾部追赶阶段暂停复制。
 	rewriteTailCopyHook func(start, end int64)
 }
+
+// ErrRewriteInProgress 表示已有一次 rewrite 在执行。
+var ErrRewriteInProgress = errors.New("aof rewrite already in progress")
 
 type AOFEntry struct {
 	Type             string   `json:"type"`
@@ -155,6 +159,22 @@ func (a *AOF) ConfigureRewritePacing(batchEntries int, pause time.Duration) {
 	a.rewriteReplayPause = pause
 }
 
+// SetAutoRewriteBytes 运行时调整自动 rewrite 阈值；0 表示关闭自动 rewrite。
+// 只改阈值，不动 RDB 绑定：启动时没有 EnableAutoRewrite 过（无 RDB）的话，
+// 改了阈值也不会触发。
+func (a *AOF) SetAutoRewriteBytes(minBytes int64) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	a.autoRewriteBytes = minBytes
+}
+
+// AutoRewriteStatus 返回当前自动 rewrite 配置与运行状态，供控制面查询。
+func (a *AOF) AutoRewriteStatus() (minBytes int64, running bool, lastRewriteAt time.Time, aofBytes int64) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return a.autoRewriteBytes, a.rewriteRunning.Load(), a.lastRewriteAt, a.written + int64(len(a.pending))
+}
+
 // autoRewriteCooldown 让后台折叠的占空比不超过约 50%。大 keyspace 上一次
 // rewrite 越慢，下一次等待越久；小数据集仍使用固定的一分钟下限。
 // 调用方需已持有 writeMu。
@@ -197,16 +217,18 @@ func (a *AOF) maybeAutoRewrite() {
 	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < a.autoRewriteCooldown() {
 		return
 	}
-	if !a.rewriteRunning.CompareAndSwap(false, true) {
-		return // 已有一次在跑
+	if a.rewriteRunning.Load() {
+		return // 已有一次在跑；真正的互斥由 Rewrite 内部的 CAS 保证
 	}
 	// 失败也需要退避；否则磁盘已经追不上写入时，每次 flush 都会立刻再启动
 	// 一轮昂贵折叠，形成 rewrite 风暴。成功提交会把时间更新为完成时刻。
 	a.lastRewriteAt = time.Now()
 	rdb, before := a.rdbForRewrite, a.written
 	go func() {
-		defer a.rewriteRunning.Store(false)
 		if err := a.Rewrite(rdb); err != nil {
+			if errors.Is(err, ErrRewriteInProgress) {
+				return // 与另一次触发撞车，让先到的跑
+			}
 			logger.Error("auto aof rewrite failed", "error", err, "path", a.path)
 			return
 		}
