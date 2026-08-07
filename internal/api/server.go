@@ -88,8 +88,8 @@ func (s *Server) Start() error {
 
 	// 其他接口需要认证
 	apiHandler := AuthMiddleware(s.token)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// POST/PATCH 限制请求体大小
-		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+		// POST/PATCH/PUT 限制请求体大小
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
 		path := r.URL.Path
@@ -111,6 +111,10 @@ func (s *Server) Start() error {
 		}
 		if path == "/api/v1/aof/rewrite" && r.Method == http.MethodPost {
 			handlers.RewriteAOF(w, r)
+			return
+		}
+		if path == "/api/v1/aof/config" {
+			handlers.AOFConfig(w, r)
 			return
 		}
 		if path == "/api/v1/replication/bootstrap" && r.Method == http.MethodPost {

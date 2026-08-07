@@ -38,6 +38,13 @@ var (
 // 避免 ListTenants 与并发删除之间的竞态，也让前一个租户写完后立即释放快照。
 // 文件末尾的 CRC64 覆盖 magic 到 end record，Load 可在安装租户前发现损坏。
 func (r *RDB) writeSnapshot(out io.Writer) error {
+	return r.writeSnapshotWithBarrier(out, nil)
+}
+
+// writeSnapshotWithBarrier 在采集每个租户前于其 AOF 屏障内回调 onTenant，
+// 供 AOF rewrite 标记「该租户此后的增量需要保留」。onTenant 为 nil 时等同
+// 普通快照。
+func (r *RDB) writeSnapshotWithBarrier(out io.Writer, onTenant func(instanceID string)) error {
 	writer := newBinarySnapshotWriter(out)
 	writer.bytes(rdbBinaryMagic[:])
 	writer.uint16(rdbBinaryVersion)
@@ -47,7 +54,7 @@ func (r *RDB) writeSnapshot(out io.Writer) error {
 	tenantIDs := r.manager.ListTenants()
 	sort.Strings(tenantIDs)
 	for _, instanceID := range tenantIDs {
-		snapshot := r.collectTenantWriteSnapshot(instanceID)
+		snapshot := r.collectTenantWriteSnapshotWithBarrier(instanceID, onTenant)
 		if snapshot == nil {
 			continue
 		}

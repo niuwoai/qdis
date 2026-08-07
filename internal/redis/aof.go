@@ -12,7 +12,7 @@ import (
 
 // AOFLogger 记录成功的写命令。
 //
-// RLock/RUnlock 是顺序屏障的读锁：它只与控制面变更（建/删/改租户、rewrite）
+// RLock/RUnlock 是顺序屏障的读锁：它只与控制面变更（建/删/改租户）
 // 互斥，不同租户的数据命令可以同时持有。单个租户内部的顺序由
 // TenantStore.aofMu 保证，不依赖这里。
 type AOFLogger interface {
