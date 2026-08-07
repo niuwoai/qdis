@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"syscall"
+	"time"
 
 	"qlite-redis/config"
 	"qlite-redis/internal/api"
@@ -74,6 +75,7 @@ func main() {
 			os.Exit(1)
 		}
 		aof.EnableAutoRewrite(cfg.AOFAutoRewriteBytes, rdb)
+		aof.ConfigureRewritePacing(cfg.AOFRewriteReplayBatch, time.Duration(cfg.AOFRewriteReplayPauseMS)*time.Millisecond)
 		logger.Info("AOF enabled", "path", cfg.AOFPath, "fsync", cfg.AOFFsync)
 	}
 	// AOF 开启时，RDB 必须只由 Rewrite 在同一提交事务里更新。独立的周期

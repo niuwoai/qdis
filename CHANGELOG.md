@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.0-rc6] - 2026-08-05
+
+### Fixed
+- AOF rewrite 不再在全局 `seqMu` 写锁内复制离线折叠期间积累的完整尾部。
+  新实现先在锁外分轮追赶固定区间，只在原子切换时复制最后一小段；磁盘持续
+  追不上在线写入时安全放弃本轮并退避重试，避免 rewrite 尾声再次出现秒级
+  全局停顿和连接池超时。
+- 自动 rewrite 失败后增加冷却退避，避免高 I/O 压力下每次 AOF flush 都立即
+  重启一轮昂贵折叠。
+
+### Added
+- 新增周期 RDB Dump 与 AOF 恢复语义的回归测试：复现「独立周期快照不截断
+  AOF，重启后 rdb.Load()+aof.Replay() 将快照前的 INCR 双重应用」的历史缺陷，
+  并对照验证 Rewrite 事务化基线路径恢复正确，固化 main.go 中 AOF 模式下
+  禁用周期 Dump 的门控（1.16.0-rc5 引入）不被回退。
+
+### Performance
+- 离线 AOF 前缀回放默认每 50 万条主动让步 5ms，可通过
+  `AOF_REWRITE_REPLAY_BATCH` 与 `AOF_REWRITE_REPLAY_PAUSE_MS` 调整或关闭，
+  降低大 keyspace 折叠与在线请求争抢 CPU/磁盘造成的尾延迟。
+- 自动 rewrite 冷却时间会取“一分钟”与“上次 rewrite 耗时”的较大值，
+  避免大数据集长期维持过高的后台折叠占空比；默认触发阈值由 64MiB 调整为
+  256MiB，并改用 64 位配置解析。
+- 单租户 RESP3 Lua 租约热路径以 1000 rps 连续压测 15 分钟：900,000 次请求
+  全部成功，p95 1.797ms、p99 10.403ms；两次自动 rewrite 均成功且无
+  pool timeout。重启后 900,000 条 Stream 与请求索引完整一致。
+
 ## [1.16.0-rc5] - 2026-08-05
 
 ### Fixed

@@ -6,7 +6,7 @@ import (
 )
 
 // Version 当前版本号
-var Version = "1.16.0-rc5"
+var Version = "1.16.0-rc6"
 
 // Config 配置
 type Config struct {
@@ -27,6 +27,10 @@ type Config struct {
 	// AOFAutoRewriteBytes 是 AOF 自动 rewrite 的触发阈值（字节）；
 	// 0 表示不自动 rewrite。同时要求相对上次基线至少翻倍才会真的触发。
 	AOFAutoRewriteBytes int64
+	// AOFRewriteReplayBatch/AOFRewriteReplayPauseMS 控制离线折叠每处理多少条
+	// AOF 记录主动让出一小段时间；任一为 0 时关闭主动节流。
+	AOFRewriteReplayBatch   int
+	AOFRewriteReplayPauseMS int
 
 	// ReplicaOf 非空即以从节点启动，值为主节点控制 API 基地址
 	// （如 http://10.0.0.1:16380）。从节点只读，经复制流跟随主节点。
@@ -55,7 +59,9 @@ func Load() *Config {
 		GoMemoryLimitBytes: getEnvInt64("GO_MEMORY_LIMIT_BYTES", 0),
 		DiskKVPath:         getEnv("DISK_KV_PATH", "./data/disk-kv"),
 
-		AOFAutoRewriteBytes: int64(getEnvInt("AOF_AUTO_REWRITE_BYTES", 64*1024*1024)),
+		AOFAutoRewriteBytes:     getEnvInt64("AOF_AUTO_REWRITE_BYTES", 256*1024*1024),
+		AOFRewriteReplayBatch:   getEnvInt("AOF_REWRITE_REPLAY_BATCH", 500_000),
+		AOFRewriteReplayPauseMS: getEnvInt("AOF_REWRITE_REPLAY_PAUSE_MS", 5),
 
 		ReplicaOf:   getEnv("REPLICA_OF", ""),
 		MasterToken: getEnv("MASTER_TOKEN", getEnv("CONTROL_TOKEN", "")),

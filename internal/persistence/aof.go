@@ -68,15 +68,23 @@ type AOF struct {
 
 	// 自动 rewrite：AOF 只增不减，长跑必然涨到撑爆磁盘。
 	// 达到阈值且相对上次基线增长足够多时触发一次「离线折叠 + 保留尾部」。
-	autoRewriteBytes int64
-	lastRewriteSize  int64
-	lastRewriteAt    time.Time
-	rewriteRunning   atomic.Bool
-	rdbForRewrite    *RDB
+	autoRewriteBytes    int64
+	lastRewriteSize     int64
+	lastRewriteAt       time.Time
+	lastRewriteDuration time.Duration
+	rewriteRunning      atomic.Bool
+	rdbForRewrite       *RDB
+
+	// rewriteReplayBatch/rewriteReplayPause 控制离线 AOF 回放的协作式让步，
+	// 避免 GB 级折叠长时间占满 CPU 与磁盘。二者由 writeMu 保护。
+	rewriteReplayBatch int
+	rewriteReplayPause time.Duration
 
 	// rewriteBoundaryHook 仅供同包测试在边界固化后暂停后台折叠，验证在线
 	// 写入不会被长时间锁住。生产实例保持 nil。
 	rewriteBoundaryHook func()
+	// rewriteTailCopyHook 仅供测试在锁外尾部追赶阶段暂停复制。
+	rewriteTailCopyHook func(start, end int64)
 }
 
 type AOFEntry struct {
@@ -93,6 +101,11 @@ type AOFEntry struct {
 	Args             []string `json:"args,omitempty"`
 }
 
+const (
+	defaultRewriteReplayBatch = 500_000
+	defaultRewriteReplayPause = 5 * time.Millisecond
+)
+
 func NewAOF(path, fsync string, manager *redis.TenantManager) *AOF {
 	fsync = strings.ToLower(strings.TrimSpace(fsync))
 	if fsync == "" {
@@ -101,11 +114,20 @@ func NewAOF(path, fsync string, manager *redis.TenantManager) *AOF {
 	if fsync != AOFSyncAlways && fsync != AOFSyncEverySec && fsync != AOFSyncNo {
 		fsync = AOFSyncEverySec
 	}
-	return &AOF{path: path, fsync: fsync, manager: manager, stopCh: make(chan struct{}), notify: make(chan struct{}), flushCh: make(chan struct{}, 1)}
+	return &AOF{
+		path:               path,
+		fsync:              fsync,
+		manager:            manager,
+		stopCh:             make(chan struct{}),
+		notify:             make(chan struct{}),
+		flushCh:            make(chan struct{}, 1),
+		rewriteReplayBatch: defaultRewriteReplayBatch,
+		rewriteReplayPause: defaultRewriteReplayPause,
+	}
 }
 
-// autoRewriteCooldown 是两次自动 rewrite 之间的最小间隔。
-const autoRewriteCooldown = 60 * time.Second
+// minimumAutoRewriteCooldown 是两次自动 rewrite 之间的最小间隔。
+const minimumAutoRewriteCooldown = 60 * time.Second
 
 // EnableAutoRewrite 开启自动 rewrite。minBytes 为 0 表示不开启。
 //
@@ -117,6 +139,30 @@ func (a *AOF) EnableAutoRewrite(minBytes int64, rdb *RDB) {
 	defer a.writeMu.Unlock()
 	a.autoRewriteBytes = minBytes
 	a.rdbForRewrite = rdb
+}
+
+// ConfigureRewritePacing 配置离线 AOF 前缀回放的步进让步。
+// batchEntries 或 pause 非正数时关闭主动 sleep；在线写路径不受影响。
+func (a *AOF) ConfigureRewritePacing(batchEntries int, pause time.Duration) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	if batchEntries <= 0 || pause <= 0 {
+		a.rewriteReplayBatch = 0
+		a.rewriteReplayPause = 0
+		return
+	}
+	a.rewriteReplayBatch = batchEntries
+	a.rewriteReplayPause = pause
+}
+
+// autoRewriteCooldown 让后台折叠的占空比不超过约 50%。大 keyspace 上一次
+// rewrite 越慢，下一次等待越久；小数据集仍使用固定的一分钟下限。
+// 调用方需已持有 writeMu。
+func (a *AOF) autoRewriteCooldown() time.Duration {
+	if a.lastRewriteDuration > minimumAutoRewriteCooldown {
+		return a.lastRewriteDuration
+	}
+	return minimumAutoRewriteCooldown
 }
 
 // baselineSize 返回上次基线快照的大小，取不到时回退为 0。
@@ -148,12 +194,15 @@ func (a *AOF) maybeAutoRewrite() {
 	// 写入猛时 AOF 会反复触顶，没有这道闸就会变成不断做全量快照
 	// （实测阈值设小时一分钟内触发十余次）。宁可让 AOF 暂时超出阈值，
 	// 也不能让 rewrite 本身成为负载。
-	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < autoRewriteCooldown {
+	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < a.autoRewriteCooldown() {
 		return
 	}
 	if !a.rewriteRunning.CompareAndSwap(false, true) {
 		return // 已有一次在跑
 	}
+	// 失败也需要退避；否则磁盘已经追不上写入时，每次 flush 都会立刻再启动
+	// 一轮昂贵折叠，形成 rewrite 风暴。成功提交会把时间更新为完成时刻。
+	a.lastRewriteAt = time.Now()
 	rdb, before := a.rdbForRewrite, a.written
 	go func() {
 		defer a.rewriteRunning.Store(false)

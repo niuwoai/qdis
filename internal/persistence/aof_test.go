@@ -174,10 +174,17 @@ func TestAOFRewriteAllowsWritesAfterBoundaryAndRetainsTail(t *testing.T) {
 
 	boundaryCaptured := make(chan struct{})
 	resumeRewrite := make(chan struct{})
+	tailCopyStarted := make(chan struct{})
+	resumeTailCopy := make(chan struct{})
 	var hookOnce sync.Once
 	aof.rewriteBoundaryHook = func() {
 		hookOnce.Do(func() { close(boundaryCaptured) })
 		<-resumeRewrite
+	}
+	var tailHookOnce sync.Once
+	aof.rewriteTailCopyHook = func(_, _ int64) {
+		tailHookOnce.Do(func() { close(tailCopyStarted) })
+		<-resumeTailCopy
 	}
 	rewriteDone := make(chan error, 1)
 	go func() { rewriteDone <- aof.Rewrite(NewRDB(rdbPath, 1, manager)) }()
@@ -206,6 +213,31 @@ func TestAOFRewriteAllowsWritesAfterBoundaryAndRetainsTail(t *testing.T) {
 		t.Fatal("online write blocked while rewrite folded the AOF prefix")
 	}
 	close(resumeRewrite)
+	select {
+	case <-tailCopyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rewrite did not start copying its AOF tail")
+	}
+
+	secondWriteDone := make(chan error, 1)
+	go func() {
+		aof.RLock()
+		defer aof.RUnlock()
+		if err := redis.ReplayCommand(manager, "tenant-a", 0, "RPUSH", []string{"events", "during-tail-copy"}); err != nil {
+			secondWriteDone <- err
+			return
+		}
+		secondWriteDone <- aof.AppendRedis("tenant-a", 0, "RPUSH", []string{"events", "during-tail-copy"})
+	}()
+	select {
+	case err := <-secondWriteDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("online write blocked while rewrite copied its AOF tail")
+	}
+	close(resumeTailCopy)
 	if err := <-rewriteDone; err != nil {
 		t.Fatal(err)
 	}
@@ -228,14 +260,17 @@ func TestAOFRewriteAllowsWritesAfterBoundaryAndRetainsTail(t *testing.T) {
 	tenant.RLock()
 	events := tenant.GetDBForPersistence(0).GetListKeys()["events"]
 	tenant.RUnlock()
-	if events == nil || events.Len() != 2 {
-		t.Fatalf("restored events = %#v, want two entries", events)
+	if events == nil || events.Len() != 3 {
+		t.Fatalf("restored events = %#v, want three entries", events)
 	}
 	if first, _ := events.At(0); first != "before" {
 		t.Fatalf("first event = %q", first)
 	}
 	if second, _ := events.At(1); second != "after" {
 		t.Fatalf("second event = %q", second)
+	}
+	if third, _ := events.At(2); third != "during-tail-copy" {
+		t.Fatalf("third event = %q", third)
 	}
 }
 
@@ -326,5 +361,18 @@ func TestAOFCloseWaitsForRewrite(t *testing.T) {
 	}
 	if err := <-closeDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAutoRewriteCooldownUsesPreviousDuration(t *testing.T) {
+	manager := redis.NewTenantManager()
+	defer manager.Close()
+	aof := NewAOF(filepath.Join(t.TempDir(), "appendonly.aof"), AOFSyncEverySec, manager)
+	if got := aof.autoRewriteCooldown(); got != minimumAutoRewriteCooldown {
+		t.Fatalf("default cooldown = %s", got)
+	}
+	aof.lastRewriteDuration = 3 * time.Minute
+	if got := aof.autoRewriteCooldown(); got != 3*time.Minute {
+		t.Fatalf("adaptive cooldown = %s", got)
 	}
 }

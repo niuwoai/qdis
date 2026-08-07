@@ -76,6 +76,12 @@ Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
 | MASTER_TOKEN | 同 CONTROL_TOKEN | 从节点访问主节点控制 API 的 token |
 | GO_MEMORY_LIMIT_BYTES | 0（不设置） | 进程级 Go 软内存上限，见「内存计量与容量规划」 |
 | DISK_KV_PATH | ./data/disk-kv | `disk_kv` 租户的 Pebble 数据目录 |
+| AOF_ENABLED | false | 是否启用 AOF 增量持久化；启用后周期 RDB dump 自动停用，由 rewrite 成对更新 RDB/AOF |
+| AOF_PATH | ./appendonly.aof | AOF 文件路径 |
+| AOF_FSYNC | everysec | AOF 同步策略：`always` / `everysec` / `no` |
+| AOF_AUTO_REWRITE_BYTES | 268435456 | 自动 rewrite 触发阈值（字节），`0` 表示关闭 |
+| AOF_REWRITE_REPLAY_BATCH | 500000 | 离线折叠每处理多少条 AOF 记录主动让步；`0` 关闭主动节流 |
+| AOF_REWRITE_REPLAY_PAUSE_MS | 5 | 每次离线折叠让步时长（毫秒）；`0` 关闭主动节流 |
 | GOGC | 100（Go 默认） | GC 目标百分比；50 属于内存优先压测档，2GB 实测会显著降低 RSS，但吞吐与 P99 代价较大，不建议未经压测直接用于生产 |
 
 安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
@@ -382,6 +388,6 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.16.0-rc5
+当前版本：1.16.0-rc6
 
 详见 [CHANGELOG.md](CHANGELOG.md)
