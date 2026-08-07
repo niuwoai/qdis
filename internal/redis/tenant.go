@@ -93,6 +93,19 @@ func NewTenantStore(instanceID, password string, memoryLimit int64, qpsLimit, tp
 	return ts
 }
 
+// WithAOFBarrier 在持有本租户 aofMu 的情况下执行 fn。
+//
+// 供 AOF rewrite 在采集租户快照前设置增量分流标记：aofMu 把「执行命令 +
+// 追加 AOF」整体串行化，持有它期间不存在改了内存但尚未落盘（或反之）的
+// 半截命令对。因此在屏障内先翻转分流标记再采集快照，就能保证「快照内容」
+// 与「快照之后被分流的条目」严格互补——既不会丢增量，也不会重放已经
+// 包含在快照里的效果。
+func (ts *TenantStore) WithAOFBarrier(fn func()) {
+	ts.aofMu.Lock()
+	defer ts.aofMu.Unlock()
+	fn()
+}
+
 func (ts *TenantStore) StorageMode() StorageMode { return ts.storageMode }
 
 func (ts *TenantStore) SetStorageMode(mode StorageMode) error {

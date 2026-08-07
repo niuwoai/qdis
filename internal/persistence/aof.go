@@ -26,9 +26,10 @@ const (
 //
 // 锁分两层，各自职责明确：
 //
-//   - seqMu 是顺序屏障。控制面变更（建/删/改租户、rewrite）取写锁，
-//     数据命令取读锁。它保证 tenant_create 一定排在该租户的数据命令之前
+//   - seqMu 是顺序屏障。控制面变更（建/删/改租户）取写锁，数据命令与
+//     rewrite 取读锁。它保证 tenant_create 一定排在该租户的数据命令之前
 //     ——否则重放会因为租户不存在而失败——同时让不同租户的数据命令并行落盘。
+//     rewrite 取读锁是为了冻结租户集合，同时不阻塞数据命令（见 Rewrite）。
 //   - writeMu 只保护文件写入本身，临界区内不做 JSON 编码。
 //
 // 单个租户内部「执行命令 + 追加 AOF」的顺序由 TenantStore.aofMu 保证，
@@ -70,7 +71,18 @@ type AOF struct {
 	lastRewriteAt    time.Time
 	rewriteRunning   atomic.Bool
 	rdbForRewrite    *RDB
+
+	// rewrite 增量分流状态（writeMu 保护）。divertedTenants 非 nil 表示
+	// rewrite 正在进行：其中的租户快照已采集完毕，此后它们的条目除了照常
+	// 走 pending/文件，还会复制一份进 sidelog；swap 阶段截断旧文件后，
+	// sidelog 作为新纪元的开头写入，增量因此不丢。快照尚未采集到的租户
+	// 不分流——它们后续的效果会被快照包含。
+	divertedTenants map[string]struct{}
+	sidelog         []byte
 }
+
+// ErrRewriteInProgress 表示已有一次 rewrite 在执行。
+var ErrRewriteInProgress = errors.New("aof rewrite already in progress")
 
 type AOFEntry struct {
 	Type             string   `json:"type"`
@@ -112,6 +124,22 @@ func (a *AOF) EnableAutoRewrite(minBytes int64, rdb *RDB) {
 	a.rdbForRewrite = rdb
 }
 
+// SetAutoRewriteBytes 运行时调整自动 rewrite 阈值；0 表示关闭自动 rewrite。
+// 只改阈值，不动 RDB 绑定：启动时没有 EnableAutoRewrite 过（无 RDB）的话，
+// 改了阈值也不会触发。
+func (a *AOF) SetAutoRewriteBytes(minBytes int64) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	a.autoRewriteBytes = minBytes
+}
+
+// AutoRewriteStatus 返回当前自动 rewrite 配置与运行状态，供控制面查询。
+func (a *AOF) AutoRewriteStatus() (minBytes int64, running bool, lastRewriteAt time.Time, aofBytes int64) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return a.autoRewriteBytes, a.rewriteRunning.Load(), a.lastRewriteAt, a.written + int64(len(a.pending))
+}
+
 // baselineSize 返回上次基线快照的大小，取不到时回退为 0。
 // 调用方需已持有 writeMu。
 func (a *AOF) baselineSize() int64 {
@@ -143,13 +171,15 @@ func (a *AOF) maybeAutoRewrite() {
 	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < autoRewriteCooldown {
 		return
 	}
-	if !a.rewriteRunning.CompareAndSwap(false, true) {
-		return // 已有一次在跑
+	if a.rewriteRunning.Load() {
+		return // 已有一次在跑；真正的互斥由 Rewrite 内部的 CAS 保证
 	}
 	rdb, before := a.rdbForRewrite, a.written
 	go func() {
-		defer a.rewriteRunning.Store(false)
 		if err := a.Rewrite(rdb); err != nil {
+			if errors.Is(err, ErrRewriteInProgress) {
+				return // 与另一次触发撞车，让先到的跑
+			}
 			logger.Error("auto aof rewrite failed", "error", err, "path", a.path)
 			return
 		}
@@ -387,6 +417,14 @@ func (a *AOF) appendEntry(entry AOFEntry) error {
 	start := len(a.pending)
 	a.pending = appendEntryLine(a.pending, &entry)
 
+	// rewrite 进行中且该租户快照已采集：额外复制一份进 sidelog。
+	// 原路径照常写旧文件——rewrite 中途失败时旧文件仍完整，无需回滚。
+	if a.divertedTenants != nil {
+		if _, ok := a.divertedTenants[entry.InstanceID]; ok {
+			a.sidelog = append(a.sidelog, a.pending[start:]...)
+		}
+	}
+
 	if a.fsync == AOFSyncAlways {
 		// always：每条直写并 fsync，保持「返回即持久」的契约
 		n, err := a.file.Write(a.pending[start:])
@@ -418,23 +456,65 @@ func (a *AOF) appendLocked(entry AOFEntry) error {
 	return a.appendEntry(entry)
 }
 
+// Rewrite 把当前状态固化为 RDB 基线并清空 AOF 增量。
+//
+// v1.17 起 rewrite 不再全程独占顺序屏障：dump 阶段只持读锁（冻结控制面的
+// 建/删/改租户，租户集合因此稳定），数据命令照常并行追加。增量的一致性由
+// 「按租户分流」保证：dump 采集某租户快照前，先在该租户的 AOF 屏障内把它
+// 加入 divertedTenants——此后该租户的条目会同时复制进 sidelog；swap 阶段
+// 截断旧文件后把 sidelog 写为新纪元的开头。快照与 sidelog 严格互补：
+// 采集前完成的命令效果在快照里、条目不分流；采集后的命令条目分流、效果
+// 不在快照里。全局阻塞窗口从「整次 RDB dump」缩小到「单租户深拷贝 +
+// 一次文件截断」。
+//
+// 运维注意：dump 期间到来的控制面变更会阻塞到 rewrite 结束，并因 RWMutex
+// 的写者优先让其后的数据命令一并排队——避免在 rewrite 进行中做租户变更。
 func (a *AOF) Rewrite(rdb *RDB) error {
 	if rdb == nil {
 		return errors.New("rdb is required for aof rewrite")
 	}
-	// rewrite 会截断整个文件，必须独占顺序屏障，阻塞所有数据命令的追加
-	a.seqMu.Lock()
-	defer a.seqMu.Unlock()
+	// 手动触发（控制 API）与自动触发可能并发，整个流程一次只跑一个
+	if !a.rewriteRunning.CompareAndSwap(false, true) {
+		return ErrRewriteInProgress
+	}
+	defer a.rewriteRunning.Store(false)
+
+	// 读锁：只挡控制面变更，不挡数据命令。dump 期间不能建/删租户，
+	// 否则新租户不在分流集合里，它的条目会在截断时无声丢失。
+	a.seqMu.RLock()
+	defer a.seqMu.RUnlock()
+
 	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
 	if a.file == nil {
+		a.writeMu.Unlock()
 		return errors.New("aof is not open")
 	}
-	if err := rdb.Dump(); err != nil {
-		return err
+	a.divertedTenants = make(map[string]struct{})
+	a.sidelog = nil
+	a.writeMu.Unlock()
+
+	// dump 全程不持 writeMu/seqMu 写锁；分流标记在每个租户的 AOF 屏障内
+	// 翻转（见 collectTenantWriteSnapshotWithBarrier 的原子性说明）
+	dumpErr := rdb.DumpWithTenantBarrier(func(instanceID string) {
+		a.writeMu.Lock()
+		a.divertedTenants[instanceID] = struct{}{}
+		a.writeMu.Unlock()
+	})
+
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	sidelog := a.sidelog
+	a.divertedTenants = nil
+	a.sidelog = nil
+	if dumpErr != nil {
+		// dump 失败即未 rename：旧 RDB 与旧 AOF 原样保留，分流副本直接丢弃
+		return dumpErr
 	}
-	// pending 里的条目效果已包含在刚落盘的快照中，直接丢弃；
-	// 若先落盘再截断，反而会在新纪元的文件里留下旧数据
+	if a.file == nil {
+		return errors.New("aof closed during rewrite")
+	}
+	// pending 里的条目：未分流的效果已包含在快照中；已分流的在 sidelog
+	// 另有一份。直接丢弃整个缓冲不丢数据。
 	a.pending = a.pending[:0]
 	if err := a.file.Truncate(0); err != nil {
 		return err
@@ -444,6 +524,19 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	}
 	a.epoch++
 	a.written = 0
+	if len(sidelog) > 0 {
+		n, err := a.file.Write(sidelog)
+		if n > 0 {
+			a.written += int64(n)
+		}
+		if err != nil {
+			// 半截写入会让文件以断行 JSON 开头，后续追加只会雪上加霜；
+			// 与 flushLocked 同语义置粘性错误，让写命令显式失败
+			a.flushErr = err
+			return err
+		}
+		logger.Info("aof rewrite kept concurrent increments", "sidelog_bytes", len(sidelog), "path", a.path)
+	}
 	// 记录基线 = 本次快照的数据规模。下次要等增量长到「阈值」且「基线的
 	// 一倍」以上才再触发，因此数据量越大、rewrite 越稀疏。
 	// 若取阈值本身作基线，增量一到阈值就会再次触发，大数据集会被反复全量

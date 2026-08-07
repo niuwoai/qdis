@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.17.0-rc1] - 2026-08-07
+
+### Performance
+- AOF rewrite 不再全程独占顺序屏障：dump 阶段数据写命令照常并行追加，
+  只冻结控制面（建/删/改租户）。快照之后的增量按租户在 AOF 屏障内分流到
+  sidelog，截断后写为新纪元开头，不丢不重（含 INCR 等非幂等命令）。
+  全局写阻塞窗口从「整次 RDB dump（数据量大时数秒）」缩小到「单租户快照
+  深拷贝 + 一次文件截断」。压测中 rewrite 完成前后的连接池超时长尾由此消除。
+- 并发触发 rewrite 时（手动 API 与自动阈值撞车）后到者返回
+  `ErrRewriteInProgress`，控制 API 映射为 409，不再串行排队重复执行。
+
+### Added
+- 新增 `GET/PUT /api/v1/aof/config` 控制接口：运行时查询与调整自动 rewrite
+  阈值（`auto_rewrite_bytes`，0 = 关闭），并返回 rewrite 运行状态、上次
+  rewrite 时间与当前 AOF 字节数；无需重启进程。重启后恢复为环境变量
+  `AOF_AUTO_REWRITE_BYTES` 的值。
+
 ## [1.16.0-rc4] - 2026-08-02
 
 ### Security

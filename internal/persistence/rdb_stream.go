@@ -96,11 +96,30 @@ func (d dbWriteSnapshot) empty() bool {
 // collectTenantWriteSnapshot 在一个租户读锁内取得一致视图。可变集合会深拷贝，
 // 大字符串仅保留不可变 buffer 视图，避免 2GB 数据再复制 2GB。
 func (r *RDB) collectTenantWriteSnapshot(instanceID string) *tenantWriteSnapshot {
+	return r.collectTenantWriteSnapshotWithBarrier(instanceID, nil)
+}
+
+// collectTenantWriteSnapshotWithBarrier 在采集前于该租户的 AOF 屏障内回调
+// onBarrier。屏障必须覆盖整个采集过程：只盖住回调的话，「执行命令 + 追加
+// AOF」的命令对可能在回调之后、租户读锁之前完成——效果进了快照，条目又被
+// 分流，重放就会双重应用。onBarrier 为 nil 时不加屏障，行为与原函数一致。
+func (r *RDB) collectTenantWriteSnapshotWithBarrier(instanceID string, onBarrier func(instanceID string)) *tenantWriteSnapshot {
 	tenant, err := r.manager.GetTenant(instanceID)
 	if err != nil {
 		return nil
 	}
+	if onBarrier == nil {
+		return collectLockedTenantSnapshot(tenant, instanceID)
+	}
+	var snapshot *tenantWriteSnapshot
+	tenant.WithAOFBarrier(func() {
+		onBarrier(instanceID)
+		snapshot = collectLockedTenantSnapshot(tenant, instanceID)
+	})
+	return snapshot
+}
 
+func collectLockedTenantSnapshot(tenant *redis.TenantStore, instanceID string) *tenantWriteSnapshot {
 	tenant.RLock()
 	defer tenant.RUnlock()
 

@@ -92,6 +92,18 @@ func (r *RDB) Dump() error {
 	return writeAtomicWithBackupFunc(r.path, r.writeSnapshot)
 }
 
+// DumpWithTenantBarrier 与 Dump 相同，但在采集每个租户快照前、于该租户的
+// AOF 屏障内回调 onTenant。AOF rewrite 用它精确划分「效果已含在快照里」与
+// 「快照之后需保留」的增量条目。
+func (r *RDB) DumpWithTenantBarrier(onTenant func(instanceID string)) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return writeAtomicWithBackupFunc(r.path, func(out io.Writer) error {
+		return r.writeSnapshotWithBarrier(out, onTenant)
+	})
+}
+
 // Load 加载快照
 func (r *RDB) Load() error {
 	r.mu.Lock()
