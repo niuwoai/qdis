@@ -4,8 +4,9 @@
 
 - **Base URL**：`http://<host>:16380`（默认控制端口 16380）
 - **Content-Type**：`application/json`
-- **请求体限制**：POST/PATCH 最大 1MB
-- **全局限速**：每 IP 每分钟 120 次请求
+- POST、PATCH 和 PUT 的请求体上限为 1 MiB。
+- 业务控制接口每 IP 每分钟最多 120 次请求。存活和就绪探针独立于业务限速。
+- `X-QLite-Version` 返回当前服务版本。本文对应 `1.18.0-rc1`。
 
 ## 1.1 单机持久化
 
@@ -14,7 +15,8 @@
 - AOF 配置：
   - `AOF_PATH`：AOF 文件路径，默认 `./appendonly.aof`
   - `AOF_FSYNC`：`always`、`everysec`、`no`，默认 `everysec`
-- 启动恢复顺序：先加载 RDB，再回放 AOF。
+- 启用 AOF 后停止周期快照。重写后，启动时先校验同代 RDB 和 AOF，再回放增量。旧版升级请参阅[灾备说明](DISASTER-RECOVERY.md)。
+- 租户变更在副本上返回 403。启用 AOF 时，控制面追加失败返回 503。数据面同步持久化失败返回 `MISCONF`，写入结果可能未知，先核查状态再重试。
 
 ## 2. 认证
 
@@ -65,7 +67,9 @@ X-API-Key: < CONTROL_TOKEN >
 
 ### 3.1 健康检查
 
-**唯一无需认证的接口。**
+`GET /api/v1/live` 检查控制进程是否响应，成功返回 200 和 `{"status":"ok"}`。启动和存活探针使用此接口。
+
+`GET /api/v1/health` 检查就绪。服务停止中、磁盘 KV 故障、主库 AOF 故障、从库未同步或断链时返回 503 和 `{"error":"not ready"}`。两个探针均免认证。
 
 | 项目 | 值 |
 |------|-----|
@@ -189,10 +193,14 @@ X-API-Key: < CONTROL_TOKEN >
 |------|------|
 | instance_id | 实例 ID |
 
-**请求体**（所有字段可选，仅传需更新的字段）
+创建、查询、更新租户和查询租户统计均返回 `config_version`。建议更新时携带上次读取的版本，若已变化则返回 409，此时应重新读取并核对变更。省略版本仍允许更新。实例重启、重建、切换或重新加载后请重新读取版本。
+
+**请求体**（至少提供一个要更新的字段。未知字段、无效值或尾随 JSON 返回 400。校验失败不写日志且不修改任何字段，日志追加失败返回 503。）
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
+| config_version | string | 可选，前一次读取的配置版本 |
+| maxmemory_policy | string | 淘汰策略，空字符串恢复为 noeviction |
 | memory_limit_bytes | int64 | 内存配额，不能小于当前已使用量 |
 | qps_limit | int | QPS 限制 |
 | tps_limit | int | TPS 限制 |
@@ -272,7 +280,7 @@ X-API-Key: < CONTROL_TOKEN >
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| instance_id | string | 否 | 若指定，则仅返回该租户的内存占用与当前 QPS |
+| instance_id | string | 否 | 若指定，则返回租户配额、用量、当前 QPS、连接数与请求统计 |
 
 **无 instance_id 时响应 200（全局状态）**
 
@@ -295,7 +303,12 @@ X-API-Key: < CONTROL_TOKEN >
 |------|------|
 | dump_file_bytes | 持久化文件（dump.rdb）大小字节 |
 | tenant_used_bytes | 所有租户内存占用总和 |
-| process_mem_bytes | 进程总内存（RSS） |
+| process_mem_bytes / process_rss_bytes | 当前 RSS，结合 process_rss_known 判断是否可用 |
+| process_peak_rss_bytes | 历史峰值 RSS，结合 process_peak_rss_known 使用 |
+| tenant_estimated_bytes / tenant_used_bytes | 各租户配额账面估算之和，不反映进程总内存 |
+| pebble_block_cache_bytes | Pebble 块缓存使用量 |
+| container_memory_usage_bytes / container_memory_limit_bytes | Linux 内存控制组用量与上限，分别检查 usage_known、limit_known 后缀的字段。limit_unlimited 为真表示未设上限 |
+| filesystems | rdb、aof、disk_kv 按各自路径报告 total_bytes、free_bytes、total_inodes、free_inodes。known 与 inodes_known 分别表示采集成功。from_ancestor 表示使用已有父目录，同一文件系统的空间不能累加 |
 | go_heap_bytes | Go 堆内存 |
 | disk_free_bytes | 主机磁盘剩余空间 |
 | disk_total_bytes | 主机磁盘总空间 |
@@ -322,6 +335,8 @@ X-API-Key: < CONTROL_TOKEN >
 | 500 | 服务内部错误 |
 
 ---
+
+全局和租户状态均含 `requests`。`received` 按外部命令累计，`succeeded`、`failed`、`rate_limited` 分别统计正常回复、失败和限流拒绝，三类互斥。Stream 阻塞读超时返回空结果计入成功，等待中因断连取消计入失败。取消时还未分派的流水线命令不执行、不计数。在途请求尚未归入结果。`EXEC` 按顶层回复计一次，队列中的请求各计一次，脚本内部调用与回放不计。认证前收到的请求仅计入全局。`total_qps` 和 `current_qps` 是当前秒收到的命令数，包含心跳与拒绝请求。稳定速率请用累计值的增量除以采样间隔。租户统计和租户状态中的 `connected_clients` 只统计已认证到该租户的连接。
 
 ### 3.7 获取租户统计
 
@@ -397,7 +412,7 @@ X-API-Key: < CONTROL_TOKEN >
 | 路径 | `/api/v1/aof/rewrite` |
 | 认证 | 是 |
 
-在 AOF 开启时，将历史日志折叠为 RDB 基线快照并截断 AOF 增量日志。
+在 AOF 开启时，将历史前缀折叠为 RDB 基线快照，保留重写期间新增的日志。新 AOF 首行是 320 字节的世代元数据，重写成功后即使没有新写入，`aof_bytes` 也不会归零。
 自 1.17.0 起 rewrite 不再全程阻塞写命令：历史前缀在隔离环境中离线折叠，
 在线写入照常追加；仅「固化边界」与「原子切换双文件」两个短窗口持有全局
 写锁，切换以事务标记保证崩溃后 RDB/AOF 一致恢复。
@@ -456,6 +471,26 @@ X-API-Key: < CONTROL_TOKEN >
 | 400 | 请求体缺 `auto_rewrite_bytes` 或值为负 |
 
 ---
+
+`last_rewrite_at` 仅表示最近一次成功完成时间。`last_rewrite_attempt_at` 和 `last_rewrite_failure_at` 分别记录最近尝试和失败时间。没有对应事件时省略时间字段。`last_rewrite_duration_ms` 是上次已结束尝试的耗时，`rewrite_failures` 在进程内累计。`aof_bytes` 含尚未写入文件的 `pending_bytes`，后者为零也不能证明已完成磁盘同步。
+
+### 3.11 复制与人工提升
+
+以下接口均需要控制面认证，路径前缀为 `/api/v1`。复制源要求主库存储健康且已启用 AOF。
+
+| 方法和相对路径 | 用途 | 响应与约束 |
+|---|---|---|
+| `GET /replication/status` | 查看连接、角色和位点 | 主库返回 `role=master`、`aof_enabled`，开启日志时包含 `source_id`、`epoch`、`offset`。副本返回 `role=slave` 及 `replication` 对象 |
+| `POST /replication/bootstrap` | 为副本获取同代起点 | 返回 `source_id`、`epoch`、`offset=0`、`redis_port`、`bound_snapshot=true`。首次生成基线可能耗时，冲突返回 409 |
+| `GET /rdb/export?epoch=…` | 下载指定世代快照 | 仅返回主快照，禁止回退 `.bak`。无参数普通导出可能返回备份，单独下载不含 AOF 尾部 |
+| `GET /replication/stream?epoch=…&offset=…` | 按字节续传 NDJSON | 位点必须在完整记录边界内。来源、世代或边界失效返回 409，存储不可用返回 503 |
+| `POST /replication/promote` | 手动将副本提升为主库 | 成功返回 200 和 `{"role":"master"}`。非副本返回 400，未同步或并发提升返回 409，停止中或存储不可用返回 503，提升执行失败返回 500 并保持只读 |
+
+副本状态包含 `linked`、`synchronized`、`source_id`、`epoch`、`offset`、`bootstraps`、`applied_total` 等。仅在来源与世代相同时比较字节位点，位点包含元数据行。已同步的副本失联后可能仍有 `synchronized=true`，此时就绪检查失败。人工接管前须隔离旧主并评估尚未复制的写入。操作顺序见[灾备说明](DISASTER-RECOVERY.md)。
+
+`known_end` 表示副本最近已知的源日志边界，`known_lag_bytes` 为该边界与本地已应用位点之差，旧协议未知时为 null。数值为零只代表追平已知部分，实时差距还要对照同来源同世代的主库位点。`last_applied_at` 为本代最近业务记录的应用时间，`reconnects` 统计退避后的重试次数。
+
+副本在快照和流请求中携带 `X-QLite-Replication-Source`。响应头 `X-QLite-Replication-Source`、`X-QLite-Replication-Epoch` 和 `X-QLite-Replication-End` 标识来源、世代和打开时的追赶边界。流结束时如收到尾字段 `X-QLite-Replication-Resync: 1`，需重新引导。普通中断从最后完整记录续传。
 
 ## 4. 调用示例
 

@@ -109,7 +109,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: qlite-redis
-          image: qdis:1.17.0-rc2
+          image: qdis:1.18.0-rc1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -135,7 +135,7 @@ spec:
               protocol: TCP
           startupProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/live
               port: control
             periodSeconds: 5
             timeoutSeconds: 2
@@ -149,7 +149,7 @@ spec:
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/live
               port: control
             periodSeconds: 10
             timeoutSeconds: 2

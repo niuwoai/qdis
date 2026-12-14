@@ -9,8 +9,8 @@
 - ✅ 租户级存储模式：默认 `disk_kv` 将 String value 落盘 Pebble（key/类型/TTL
   与复杂结构仍在内存）；可显式选择 `memory` 保持纯内存
 - ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）、单 IP 连接数
-- ✅ 持久化与灾备：RDB v3 二进制快照（兼容读取 v2/v1）+ AOF 增量（torn write
-  容错、自动 rewrite）+ 主从热复制（RDB bootstrap、AOF 流、断点续传、手动 promote）
+- ✅ 持久化与灾备支持 RDB v3 二进制快照、AOF v2 增量、残尾隔离和自动重写。纯快照兼容读取 v2/v1。
+- ✅ 主从热复制支持同代快照复用、按字节续传、只读副本和手动提升。
 - ✅ 完整命令面：String / Hash / List / Set / ZSet / Stream / Pub-Sub / GEO /
   SORT / Lua 脚本（EVAL），RESP2 与 RESP3，与真实 Redis 逐字节差分对拍
 - ✅ REST 控制 API：创建、删除、查询租户与统计、健康检查
@@ -129,7 +129,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 ## 支持的命令
 
 - **连接**：PING, AUTH, QUIT, SELECT, ECHO, HELLO
-- **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS）
+- **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS/LIST/GETKEYS/GETKEYSANDFLAGS/HELP）
+  - `COMMAND DOCS` 返回命令摘要、分组和版本信息。部分命令省略详细参数或复杂度。需要定位实际键时，请对完整命令使用 `COMMAND GETKEYS` 或 `COMMAND GETKEYSANDFLAGS`。
 - **事务**：MULTI, EXEC, DISCARD, WATCH, UNWATCH
 - **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET, APPEND, STRLEN, GETRANGE, SETRANGE, SUBSTR, GETDEL, GETEX, INCRBYFLOAT, MSETNX, LCS
   - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
@@ -137,7 +138,9 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
     时间与空间都是 O(n*m)，两串长度之积超过 32M 时直接报错而不是把内存吃干
 - **键**：EXISTS, EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME, PERSIST, TTL, PTTL, KEYS, SCAN, TYPE, RENAME, RENAMENX, COPY, UNLINK, TOUCH, RANDOMKEY, FLUSHDB, FLUSHALL
   - `KEYS` / `SCAN` 支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、`[a-z]` 与反斜杠转义
-  - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，按游标分批返回，需循环到游标为 `0`
+  - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，需循环到游标为 `0`。`SCAN`、`HSCAN`、`SSCAN`、`ZSCAN` 按 `COUNT` 限制检查量，过滤可能返回空页。并发变更可能重复返回元素，调用方应去重，重启或切换节点后从 `0` 重新开始
+  - `COPY source destination [DB index] [REPLACE]` 支持同一租户的 0 至 15 号库，保留绝对到期时间。跨库可同名，连接当前库不变
+  - `EXPIRE`、`PEXPIRE`、`EXPIREAT`、`PEXPIREAT` 支持 `NX`、`XX`、`GT`、`LT`。`XX` 可与 `GT` 或 `LT` 组合，持久键按无限有效期比较。计数命令拒绝非规范整数及有符号 64 位溢出
 - **哈希**：HGET, HSET, HMGET, HMSET, HGETALL, HDEL, HINCRBY, HINCRBYFLOAT, HLEN, HKEYS, HVALS, HEXISTS, HSETNX, HSTRLEN, HRANDFIELD, HSCAN
 - **列表**：LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP, LMPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
   - `LPOP` / `RPOP` 支持 count 参数
@@ -155,7 +158,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   ZREVRANGEBYLEX, ZRANGESTORE, ZREM, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX,
   ZCARD, ZSCORE, ZMSCORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK, ZINCRBY, ZRANDMEMBER,
   ZPOPMIN, ZPOPMAX, ZMPOP, ZSCAN
-  - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
+  - `ZADD` 支持 `NX`、`XX`、`GT`、`LT`、`CH`、`INCR`。`ZRANK` 与 `ZREVRANK` 支持 `WITHSCORE`
+  - `ZRANGE` 支持 `BYSCORE`、`BYLEX`、`REV`、`LIMIT`、`WITHSCORES`。`LIMIT` 只适用于分值或字典序范围，`BYLEX` 不与 `WITHSCORES` 组合
   - 区间端点支持 `-inf`、`+inf` 与 `(` 开区间
   - 字典序区间（`BYLEX`）端点用 `[x` / `(x` / `-` / `+`，只在所有成员分值相同时有意义
 - **有序集合的集合运算**：ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD
@@ -176,10 +180,10 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **Stream**：XADD, XRANGE, XREVRANGE, XLEN, XREAD, XDEL, XTRIM, XSETID
   - `XADD` 支持 `NOMKSTREAM` / `MAXLEN` / `MINID`（`~` 语法接受，但裁剪始终是精确的）
   - 字段保持插入顺序；ID 按数值比较（`10-1` 大于 `2-1`）
-  - `XREAD` 的 `BLOCK` 接受但不阻塞，见「尚未支持」
+  - `XREAD` 和读取新消息的 `XREADGROUP` 支持 `BLOCK 毫秒数`，`0` 表示无限等待。事务、脚本和历史回放不会等待。重读待确认消息时只返回严格大于起点 ID 的记录
 - **Stream 消费组**：XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER,
   XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO STREAM|GROUPS|CONSUMERS
-  - 组游标、PEL 与消费者随 key 一起持久化和复制，重启与故障切换后待确认消息不丢
+  - 组游标、PEL、消费者及认领结果随 key 持久化和复制，恢复范围取决于已保存或已复制的位点
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **地理位置**：GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, GEORADIUS, GEORADIUSBYMEMBER（含 `_RO` 变体）
   - 底层就是 zset、score 是 52 位 geohash，`ZRANGE` / `ZREM` / TTL / 淘汰 / 复制全部沿用现成机制
@@ -191,7 +195,7 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - 提供 `redis.call` / `pcall` / `error_reply` / `status_reply` / `sha1hex`，以及精简版 `cjson`
   - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
   - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
-  - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
+  - 脚本按实际产生的写效果传播，多条效果合并成一条日志，副本无需再次执行脚本
   - 编译产物按 SHA 缓存复用，同一份脚本只解析编译一次。实测端到端比缓存前快 4~6.7 倍，
     与真 Redis 的差距从慢 7.6~10.8 倍收窄到慢 1.6~1.9 倍（`redis-benchmark -P 16`，
     暴露纯服务端 CPU）；普通不带流水线的用法下往返时延占主导，只慢约 1.25 倍。
@@ -211,13 +215,14 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
     数组，Pub/Sub 消息是 push 帧
   - 这 22 处差异是拿真实 Redis 逐字节对拍出来的，见 `test/compat_test.rb`
 
+## 迁入单个逻辑库
+
+[qdis-migrate](cmd/qdis-migrate/README.md) 可在本机停写窗口预检 Redis 7 单机或 QDis 数据，按类型导入并逐键核对内容和绝对 TTL。默认只读。目标必须使用 `noeviction`，已有不同值的键会阻断导入。Redis 的 HLL 和带消费组的流需单独处理，脚本依赖须另行核实。导入不提供全库回滚，切换前保留原库与备份。
+
 ## 尚未支持
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
-- **`XREAD` / `XREADGROUP` 的 `BLOCK` 不阻塞**：参数被接受并校验，但立即返回。
-  真正的阻塞需要接进 BLPOP 那套等待机制。明确说明好过静默忽略——
-  调用方以为自己在等待、实际在空转轮询，是更难查的问题
 - `CONFIG SET`（配额与策略按租户下发，请用控制 API）
 - 脚本的 `SCRIPT KILL` 与 `FUNCTION` 系列（脚本靠 5 秒执行上限兜底，不支持手动 kill）
 - Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
@@ -348,8 +353,11 @@ String value 落盘后不再计入常驻内存；磁盘 IO 不能替代 RDB/AOF 
 ### GET /api/v1/tenants/:instance_id/stats
 获取租户统计
 
-### GET /api/v1/health
-健康检查
+### GET /api/v1/live 和 GET /api/v1/health
+
+`live` 检查进程存活。`health` 检查就绪，副本未追平初始位点、复制断链或已检测到 AOF、磁盘 KV 故障时返回 503。两个探针均免认证。
+
+启用 AOF 时，`always` 等待同步落盘，`everysec` 和 `no` 在缓冲接收后即可回复。同步失败返回 `MISCONF`，本次写入可能已生效，请先核对数据再重试。日志故障会阻止后续写入。
 
 ## 测试
 
@@ -377,6 +385,16 @@ ruby test/aof_replay_test.rb
 # 报告输出到 reports/*.{json,md}
 ```
 
+P1 进程验收使用独立目录和动态回环端口。参数均为绝对路径，每次运行使用尚不存在的报告目录。各入口输出 JSON 和 Markdown 两份报告。
+
+| 入口 | 参数顺序 | 覆盖范围 |
+|---|---|---|
+| [命令和资源](test/p1_test.rb) | 服务、报告目录、可选的 Redis 7 参考程序 | 两种存储及参考行为 |
+| [控制面](test/p1_control_test.rb) | 服务、报告目录 | 状态、并发更新、自动重写失败与恢复、追平和断主后的角色与探针 |
+| [迁移](test/migration_cli_test.rb) | 服务、迁移程序、Redis 7 参考程序、报告目录 | 预检、导入、重启、重试与拒绝 |
+| [升级](test/p1_upgrade_test.rb) | 1.17.0-rc3 服务、1.18.0-rc1 服务、报告目录 | 两种存储下验证纯快照、快照配日志、索引计量和新版写入后重启 |
+| [客户端](test/p1_clients.rb) | 服务、报告目录 | 仅使用本地依赖，缺失时退出码为 3，未运行的客户端单列 |
+
 Go 单元测试：
 
 ```bash
@@ -388,6 +406,8 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.17.0-rc2
+当前版本为 1.18.0-rc1。
+
+**升级前请先停写并核验完整备份。** 1.17.0-rc3 已配对的 RDB 和 AOF 可在隔离环境直接验证恢复。新扫描索引增加部分集合的配额估算，切换前需核对用量。新版拒绝把未绑定的 RDB 与日志尾部直接组合。离线转换工具仅接收核验过的未绑定 v3 完整快照和空 AOF 副本。详见[灾备与升级说明](docs/DISASTER-RECOVERY.md)和[架构说明](ARCHITECTURE.md)。
 
 详见 [CHANGELOG.md](CHANGELOG.md)
