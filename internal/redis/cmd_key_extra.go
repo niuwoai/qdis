@@ -1,8 +1,10 @@
 package redis
 
 import (
+	"math"
 	"math/rand"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tidwall/redcon"
@@ -11,68 +13,128 @@ import (
 // 本文件是键管理命令的补齐批：TTL 家族、重命名/复制、清库与杂项。
 //
 // 复制正确性提醒：EXPIRE/PEXPIRE 这类「相对时间」写命令必须在 AOF/复制流里
-// 改写成绝对时刻（PEXPIREAT），见 normalizeForAOF——否则重放/从节点会以
-// 应用时刻重新起算 TTL。本文件实现只管在线语义，归一化在 dispatch 层完成。
+// 记录实际的绝对时刻（PEXPIREAT）或删除效果，避免从回放时刻重新起算 TTL。
 
-// applyExpireAt 把 key 的过期时刻设为 at；at 不晚于当前时刻则直接删除。
-// 返回写回客户端的 0/1。
-func (s *Server) applyExpireAt(conn redcon.Conn, db *RedisDB, key string, at time.Time) {
+type expireOptions struct{ nx, xx, gt, lt bool }
+
+func parseExpireOptions(args []string) (expireOptions, string) {
+	var opts expireOptions
+	for _, arg := range args {
+		switch {
+		case equalsIgnoreCase(arg, "NX"):
+			opts.nx = true
+		case equalsIgnoreCase(arg, "XX"):
+			opts.xx = true
+		case equalsIgnoreCase(arg, "GT"):
+			opts.gt = true
+		case equalsIgnoreCase(arg, "LT"):
+			opts.lt = true
+		default:
+			return opts, "ERR Unsupported option " + arg
+		}
+	}
+	if opts.nx && (opts.xx || opts.gt || opts.lt) {
+		return opts, "ERR NX and XX, GT or LT options at the same time are not compatible"
+	}
+	if opts.gt && opts.lt {
+		return opts, "ERR GT and LT options at the same time are not compatible"
+	}
+	return opts, ""
+}
+
+func (opts expireOptions) matches(hasTTL bool, currentMS, atMS int64) bool {
+	if !hasTTL {
+		// 持久键的过期时刻视为正无穷，LT 可命中，XX 和 GT 都不能命中。
+		return !opts.xx && !opts.gt
+	}
+	return !opts.nx && (!opts.gt || atMS > currentMS) && (!opts.lt || atMS < currentMS)
+}
+
+// 先在毫秒域内换算、比较。未来时刻还须能无损存入 ttlKeys 的 int64 纳秒，
+// 过去时刻只用于条件判断和删除，无需转为 time.Duration 或 UnixNano。
+func expireAtMillis(cmd string, n, nowMS int64) (int64, bool) {
+	const millisPerSecond = int64(time.Second / time.Millisecond)
+	if cmd == "EXPIRE" || cmd == "EXPIREAT" {
+		if n > math.MaxInt64/millisPerSecond || n < math.MinInt64/millisPerSecond {
+			return 0, false
+		}
+		n *= millisPerSecond
+	}
+	if cmd == "EXPIRE" || cmd == "PEXPIRE" {
+		var ok bool
+		n, ok = checkedAddInt64(nowMS, n)
+		if !ok {
+			return 0, false
+		}
+	}
+	return n, n <= math.MaxInt64/int64(time.Millisecond)
+}
+
+func (s *Server) applyExpire(conn redcon.Conn, db *RedisDB, cmd string, args []string) {
+	if len(args) < 2 {
+		conn.WriteError(errWrongArgs(cmd))
+		return
+	}
+	opts, msg := parseExpireOptions(args[2:])
+	if msg != "" {
+		conn.WriteError(msg)
+		return
+	}
+	n, ok := parseCommandInt64(conn, args[1])
+	if !ok {
+		conn.WriteError(errMsgNotInteger)
+		return
+	}
+
+	key := args[0]
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
+	nowMS := db.tenant.commandTime().UnixMilli()
+	atMS, ok := expireAtMillis(cmd, n, nowMS)
+	if !ok {
+		conn.WriteError("ERR invalid expire time in '" + strings.ToLower(cmd) + "' command")
+		return
+	}
 	db.expireIfNeededUnsafe(key)
-	if _, exists := db.entries[key]; !exists {
+	if db.tenant.writeStorageError(conn) {
+		return
+	}
+	current, hasTTL := db.ttlKeys[key]
+	if db.entries[key] == nil || !opts.matches(hasTTL, current/int64(time.Millisecond), atMS) {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
-	if !at.After(time.Now()) {
-		// 与 Redis 一致：过去的时间点等价于立即删除
-		db.deleteKeyUnsafe(key)
+	if atMS <= nowMS {
+		if !db.deleteKeyUnsafe(key) {
+			conn.WriteError(errMsgDiskKV)
+			return
+		}
+		recordEffect(conn, "DEL", []string{key})
 	} else {
-		db.setTTLUnsafe(key, at)
+		var delta int64
+		if !hasTTL {
+			delta = ttlOverheadBytes
+		}
+		if !db.checkWriteRoomUnsafe(conn, delta, key) {
+			return
+		}
+		db.setTTLUnsafe(key, time.UnixMilli(atMS))
+		recordEffect(conn, "PEXPIREAT", []string{key, strconv.FormatInt(atMS, 10)})
 	}
 	conn.WriteInt(1)
 }
 
-// cmdPExpire 处理 PEXPIRE（毫秒相对）
 func (s *Server) cmdPExpire(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) != 2 {
-		conn.WriteError(errWrongArgs("PEXPIRE"))
-		return
-	}
-	ms, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
-		conn.WriteError(errMsgNotInteger)
-		return
-	}
-	s.applyExpireAt(conn, db, args[0], time.Now().Add(time.Duration(ms)*time.Millisecond))
+	s.applyExpire(conn, db, "PEXPIRE", args)
 }
 
-// cmdExpireAt 处理 EXPIREAT（秒级绝对）
 func (s *Server) cmdExpireAt(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) != 2 {
-		conn.WriteError(errWrongArgs("EXPIREAT"))
-		return
-	}
-	sec, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
-		conn.WriteError(errMsgNotInteger)
-		return
-	}
-	s.applyExpireAt(conn, db, args[0], time.Unix(sec, 0))
+	s.applyExpire(conn, db, "EXPIREAT", args)
 }
 
-// cmdPExpireAt 处理 PEXPIREAT（毫秒级绝对）
 func (s *Server) cmdPExpireAt(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) != 2 {
-		conn.WriteError(errWrongArgs("PEXPIREAT"))
-		return
-	}
-	ms, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
-		conn.WriteError(errMsgNotInteger)
-		return
-	}
-	s.applyExpireAt(conn, db, args[0], time.UnixMilli(ms))
+	s.applyExpire(conn, db, "PEXPIREAT", args)
 }
 
 // cmdPersist 处理 PERSIST：移除 TTL，返回是否真的移除了
@@ -85,8 +147,12 @@ func (s *Server) cmdPersist(conn redcon.Conn, db *RedisDB, args []string) {
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(key)
+	if db.tenant.writeStorageError(conn) {
+		return
+	}
 	e, exists := db.entries[key]
 	if !exists || !e.hasTTL() {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
@@ -94,68 +160,78 @@ func (s *Server) cmdPersist(conn redcon.Conn, db *RedisDB, args []string) {
 	conn.WriteInt(1)
 }
 
-// expireTimeReply 输出 EXPIRETIME/PEXPIRETIME 的三态结果
-func expireTimeReply(conn redcon.Conn, db *RedisDB, key string, toUnit func(nano int64) int64) {
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-	e, exists := db.entries[key]
-	switch {
-	case !exists:
-		conn.WriteInt(-2)
-	case !e.hasTTL():
-		conn.WriteInt(-1)
-	default:
-		conn.WriteInt64(toUnit(db.ttlKeys[key]))
-	}
-}
-
-// cmdExpireTime 处理 EXPIRETIME（返回过期时刻的 Unix 秒）
 func (s *Server) cmdExpireTime(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) != 1 {
-		conn.WriteError(errWrongArgs("EXPIRETIME"))
-		return
-	}
-	expireTimeReply(conn, db, args[0], func(n int64) int64 { return n / int64(time.Second) })
+	ttlReply(conn, db, "EXPIRETIME", args)
 }
 
-// cmdPExpireTime 处理 PEXPIRETIME（返回过期时刻的 Unix 毫秒）
 func (s *Server) cmdPExpireTime(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) != 1 {
-		conn.WriteError(errWrongArgs("PEXPIRETIME"))
-		return
-	}
-	expireTimeReply(conn, db, args[0], func(n int64) int64 { return n / int64(time.Millisecond) })
+	ttlReply(conn, db, "PEXPIRETIME", args)
 }
 
-// renameEntryUnsafe 把 src 条目改挂到 dst 名下。dst 已存在则先删。
-// key 名参与固定成本计费（keyBaseSize 含名字长度），差额在此结清。
-// 调用方必须已持有 tenant 写锁，且 src 必须存在。
-func (db *RedisDB) renameEntryUnsafe(src, dst string) {
-	if src == dst {
-		return
+// moveEntryUnsafe 在同一租户写锁下完成 RENAME 和 MOVE。磁盘先原子提交，
+// 再迁移原条目及 TTL。失败时两边的值、索引和账目都不变。
+func (db *RedisDB) moveEntryUnsafe(conn redcon.Conn, src string, target *RedisDB, dst string) bool {
+	if db == target && src == dst {
+		return true
 	}
-	if _, ok := db.entries[dst]; ok {
-		db.deleteKeyUnsafe(dst)
+	e, old := db.entries[src], target.entries[dst]
+	var value []byte
+	disk := db.tenant.storageMode == StorageModeDiskKV
+	if disk && e.valueType() == TypeString {
+		var ok bool
+		value, ok = db.stringBytes(src)
+		if !ok {
+			conn.WriteError(errMsgDiskKV)
+			return false
+		}
 	}
-	e := db.entries[src]
-	if e.valueType() == TypeString && db.tenant.storageMode == StorageModeDiskKV {
-		value, _ := db.stringBytes(src)
-		_ = db.tenant.diskKV.set(db.index, dst, value)
-		_ = db.tenant.diskKV.delete(db.index, src)
+	baseDelta := keyBaseSize(dst) - keyBaseSize(src)
+	if delta := baseDelta - target.estimateKeyMemoryUnsafe(dst); delta > 0 && !db.checkWriteRoomUnsafe(conn, delta, src, dst) {
+		return false
+	}
+	if disk {
+		var err error
+		switch {
+		case e.valueType() == TypeString:
+			err = db.tenant.diskKV.move(db.index, src, target.index, dst, value)
+		case old != nil && old.valueType() == TypeString:
+			err = db.tenant.diskKV.delete(target.index, dst)
+		}
+		if err != nil {
+			conn.WriteError(errMsgDiskKV)
+			return false
+		}
+	}
+	if old != nil && db == target {
+		// 覆盖已有目标时只摘掉源槽，目标仍在未扫描前缀内或已经扫描过。
+		// 摘掉源槽可能移动尾部目标，必须随后再取 old.position()。
+		e.keepScanOrder(old)
+		db.unlinkKeyOrderUnsafe(e)
+		e.setPosition(old.position())
+		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(dst, old)
+		delete(db.ttlKeys, dst)
+	} else if old != nil {
+		target.removeEntryUnsafe(dst, old)
 	}
 	delete(db.entries, src)
 	if e.hasTTL() {
-		expireAt := db.ttlKeys[src]
+		target.ttlKeys[dst] = db.ttlKeys[src]
 		delete(db.ttlKeys, src)
-		db.ttlKeys[dst] = expireAt
 	}
-	// 迭代索引换名：下标不变，只改 order 里的名字
-	db.setOrderKeyUnsafe(e.position(), dst)
-	db.entries[dst] = e
-	db.tenant.usedBytes += keyBaseSize(dst) - keyBaseSize(src)
-	if db.tenant.usedBytes < 0 {
-		db.tenant.usedBytes = 0
+	if db == target {
+		db.setOrderKeyUnsafe(e.position(), dst)
+	} else {
+		db.unlinkKeyOrderUnsafe(e)
+		e.setPosition(len(target.order))
+		target.appendOrderKeyUnsafe(dst)
 	}
+	target.entries[dst] = e
+	if e.valueType() == TypeStream {
+		db.signalStream(src)
+	}
+	target.signalStream(dst)
+	db.tenant.usedBytes += baseDelta
+	return true
 }
 
 // cmdRename 处理 RENAME
@@ -167,12 +243,16 @@ func (s *Server) cmdRename(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(args[0])
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if _, exists := db.entries[args[0]]; !exists {
 		conn.WriteError("ERR no such key")
 		return
 	}
-	db.renameEntryUnsafe(args[0], args[1])
-	conn.WriteString("OK")
+	if db.moveEntryUnsafe(conn, args[0], db, args[1]) {
+		conn.WriteString("OK")
+	}
 }
 
 // cmdRenameNX 处理 RENAMENX：目标已存在则不动，返回 0
@@ -184,50 +264,53 @@ func (s *Server) cmdRenameNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB,
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(args[0])
-	db.expireIfNeededUnsafe(args[1])
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if _, exists := db.entries[args[0]]; !exists {
 		conn.WriteError("ERR no such key")
 		return
 	}
-	if _, exists := db.entries[args[1]]; exists {
+	if _, exists := db.entries[args[1]]; exists && !db.keyExpiredNowUnsafe(args[1]) {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
-	db.renameEntryUnsafe(args[0], args[1])
-	conn.WriteInt(1)
+	if db.moveEntryUnsafe(conn, args[0], db, args[1]) {
+		conn.WriteInt(1)
+	}
 }
 
 // cloneValue 深拷贝一个条目的值。COPY 必须深拷贝：
 // 两个 key 共享同一个容器指针的话，改一个会污染另一个。
-func cloneValue(e *entry) (str string, obj any) {
+func (db *RedisDB) cloneValue(key string, e *entry) (any, bool) {
 	switch e.valueType() {
 	case TypeString:
-		// 必须复制：两个 entry 共享一块 buffer 时，各自 append 会写到同一个
-		// 下标上互相踩掉（见 entry.buf 的不变式第 2 条）
-		return string(e.buf), nil
+		// stringVal 同时处理磁盘读取与可增长内存缓冲的深拷贝。
+		return db.stringVal(key)
 	case TypeHash:
-		src := e.obj.(map[string]string)
+		src := e.hashIndex().dict
 		m := make(map[string]string, len(src))
 		for k, v := range src {
 			m[k] = v
 		}
-		return "", m
+		return m, true
 	case TypeList:
-		return "", ListFromSlice(e.obj.(*List).ToSlice())
+		return ListFromSlice(e.obj.(*List).ToSlice()), true
 	case TypeSet:
-		src := e.obj.(map[string]struct{})
+		src := e.setIndex().dict
 		m := make(map[string]struct{}, len(src))
 		for k := range src {
 			m[k] = struct{}{}
 		}
-		return "", m
+		return m, true
 	case TypeZSet:
 		z := NewSortedSet()
 		e.obj.(*SortedSet).Each(func(member string, score float64) bool {
 			z.Add(member, score)
 			return true
 		})
-		return "", z
+		return z, true
 	case TypeStream:
 		src := e.obj.(*Stream)
 		st := &Stream{
@@ -245,11 +328,12 @@ func cloneValue(e *entry) (str string, obj any) {
 			st.Groups = make(map[string]*StreamGroup, len(src.Groups))
 			for name, g := range src.Groups {
 				ng := &StreamGroup{
-					Name:          g.Name,
-					LastDelivered: g.LastDelivered,
-					EntriesRead:   g.EntriesRead,
-					Pending:       make(map[StreamID]*StreamPending, len(g.Pending)),
-					Consumers:     make(map[string]*StreamConsumer, len(g.Consumers)),
+					Name:             g.Name,
+					LastDelivered:    g.LastDelivered,
+					EntriesRead:      g.EntriesRead,
+					EntriesReadValid: g.EntriesReadValid,
+					Pending:          make(map[StreamID]*StreamPending, len(g.Pending)),
+					Consumers:        make(map[string]*StreamConsumer, len(g.Consumers)),
 				}
 				for id, p := range g.Pending {
 					cp := *p
@@ -268,76 +352,133 @@ func cloneValue(e *entry) (str string, obj any) {
 				st.Groups[name] = ng
 			}
 		}
-		return "", st
+		return st, true
 	}
-	return "", nil
+	return nil, false
 }
 
-// cmdCopy 处理 COPY src dst [REPLACE]。不支持跨库 DB 选项。
+// 空的 STORE 只传播实际删除。目标本就不存在时保持 WATCH 和日志不变。
+func (db *RedisDB) storeEmptyUnsafe(conn redcon.Conn, dst string) {
+	if db.entries[dst] == nil {
+		suppressEffect(conn)
+	} else if !db.deleteKeyUnsafe(dst) {
+		conn.WriteError(errMsgDiskKV)
+		return
+	} else {
+		recordEffect(conn, "DEL", []string{dst})
+	}
+	conn.WriteInt(0)
+}
+
+// COPY、RESTORE 和 STORE 共用整值替换。额外依赖键位于当前库，跨库源按条目保护。
+func (db *RedisDB) replaceValueUnsafe(conn redcon.Conn, key string, typ valueType, value any, expireAt int64, source *entry, dependencies ...string) bool {
+	newSize := db.tenant.EstimateMemory(key, value)
+	oldSize := db.estimateKeyMemoryUnsafe(key)
+	delta := newSize - oldSize
+	if expireAt != 0 {
+		delta += ttlOverheadBytes
+	}
+	protected := append([]string{key}, dependencies...)
+	if !db.checkRoomWithSourceUnsafe(conn, delta, source, protected...) {
+		return false
+	}
+	if typ == TypeString {
+		if err := db.setStringEntryUnsafe(key, value.(string)); err != nil {
+			conn.WriteError(errMsgDiskKV)
+			return false
+		}
+	} else {
+		// 整值覆盖保留原槽，避免把仍然存在的目标移到已扫描的尾部。
+		old := db.entries[key]
+		if old != nil {
+			if old.valueType() == TypeString && db.tenant.storageMode == StorageModeDiskKV {
+				if err := db.tenant.diskKV.delete(db.index, key); err != nil {
+					conn.WriteError(errMsgDiskKV)
+					return false
+				}
+			}
+			delete(db.ttlKeys, key)
+			db.entries[key] = newEntry(old.position(), typ, currentLRUClock())
+			db.tenant.usedBytes += newSize - oldSize
+		} else {
+			db.setKeyTypeUnsafe(key, typ)
+			db.tenant.usedBytes += newSize - keyBaseSize(key)
+		}
+		e := db.entries[key]
+		e.setObject(value)
+		e.keepScanOrder(old)
+		if old != nil && (typ == TypeStream || old.valueType() == TypeStream) {
+			db.signalStream(key)
+		}
+	}
+	if expireAt != 0 {
+		db.setTTLUnsafe(key, time.Unix(0, expireAt))
+	}
+	return true
+}
+
+// cmdCopy 的 DB 选项只改变目标，不改变连接或事务当前选择的库。
 func (s *Server) cmdCopy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 2 {
 		conn.WriteError(errWrongArgs("COPY"))
 		return
 	}
-	replace := false
-	for _, opt := range args[2:] {
+	replace, index := false, db.index
+	for i := 2; i < len(args); i++ {
 		switch {
-		case equalsIgnoreCase(opt, "REPLACE"):
+		case equalsIgnoreCase(args[i], "REPLACE"):
 			replace = true
+		case equalsIgnoreCase(args[i], "DB") && i+1 < len(args):
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || strconv.Itoa(n) != args[i] {
+				conn.WriteError(errMsgNotInteger)
+				return
+			}
+			index = n
 		default:
 			conn.WriteError(errMsgSyntax)
 			return
 		}
 	}
+	if index < 0 || index >= NumDBs {
+		conn.WriteError("ERR DB index is out of range")
+		return
+	}
+	target := tenant.GetDB(index)
 	src, dst := args[0], args[1]
+	if db == target && src == dst {
+		conn.WriteError("ERR source and destination objects are the same")
+		return
+	}
 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(src)
-	db.expireIfNeededUnsafe(dst)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	e, exists := db.entries[src]
-	if !exists {
+	if !exists || (!replace && target.entries[dst] != nil && !target.keyExpiredNowUnsafe(dst)) {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
-	expireAt := int64(0)
-	if e.hasTTL() {
-		expireAt = db.ttlKeys[src]
-	}
-	if _, dstExists := db.entries[dst]; dstExists && !replace {
-		conn.WriteInt(0)
+	value, ok := db.cloneValue(src, e)
+	if !ok {
+		if !tenant.writeStorageError(conn) {
+			conn.WriteError(ErrMsgWrongType)
+		}
 		return
 	}
-
-	newSize := db.estimateEntryMemoryUnsafe(dst, e) // 同值不同名的完整成本
-	oldSize := db.estimateKeyMemoryUnsafe(dst)
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
-		return
+	if target.replaceValueUnsafe(conn, dst, e.valueType(), value, db.ttlKeys[src], e) {
+		tenant.watch.touch(index, []string{dst})
+		if tenant.maintainLRU() {
+			db.touchLRUUnsafe(src)
+			target.touchLRUUnsafe(dst)
+		}
+		conn.WriteInt(1)
 	}
-
-	if _, dstExists := db.entries[dst]; dstExists {
-		db.deleteKeyUnsafe(dst)
-	}
-	str, obj := cloneValue(e)
-	if e.valueType() == TypeString && tenant.storageMode == StorageModeDiskKV {
-		str, _ = db.stringVal(src)
-	}
-	ne := db.setKeyTypeUnsafe(dst, e.valueType())
-	if e.valueType() == TypeString && tenant.storageMode == StorageModeDiskKV {
-		_ = tenant.diskKV.set(db.index, dst, []byte(str))
-	} else {
-		ne.buf = exactBytes(str)
-	}
-	ne.obj = obj
-	// 值的成本记账（setKeyTypeUnsafe 只记了 key 固定成本）
-	tenant.usedBytes += newSize - keyBaseSize(dst)
-	if expireAt != 0 {
-		// newSize 已含 TTL 固定成本，这里只恢复索引与标志，不能再重复收费。
-		ne.setHasTTL(true)
-		db.ttlKeys[dst] = expireAt
-	}
-	conn.WriteInt(1)
 }
 
 // cmdTouch 处理 TOUCH：更新访问时间，返回存在的 key 数
@@ -392,6 +533,9 @@ func (db *RedisDB) flushDBUnsafe() int {
 	n := len(db.entries)
 	var freed int64
 	for key, e := range db.entries {
+		if e.valueType() == TypeStream {
+			db.signalStream(key)
+		}
 		freed += db.estimateEntryMemoryUnsafe(key, e)
 	}
 	db.entries = make(map[string]*entry)
@@ -414,10 +558,17 @@ func (s *Server) cmdFlushDB(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 		return
 	}
 	tenant.mu.Lock()
+	if tenant.storageMode == StorageModeDiskKV {
+		if err := tenant.diskKV.clearDB(db.index); err != nil {
+			tenant.mu.Unlock()
+			conn.WriteError(errMsgDiskKV)
+			return
+		}
+	}
 	db.flushDBUnsafe()
 	tenant.mu.Unlock()
-	// 整库清空会影响所有被监视的 key；spec 无法列出它们，这里全量作废
-	tenant.watch.touchAll()
+	// 其他逻辑库的同名键不受 FLUSHDB 影响。
+	tenant.watch.touchDB(db.index)
 	conn.WriteString("OK")
 }
 
@@ -428,6 +579,13 @@ func (s *Server) cmdFlushAll(conn redcon.Conn, tenant *TenantStore, args []strin
 		return
 	}
 	tenant.mu.Lock()
+	if tenant.storageMode == StorageModeDiskKV {
+		if err := tenant.diskKV.clearAll(); err != nil {
+			tenant.mu.Unlock()
+			conn.WriteError(errMsgDiskKV)
+			return
+		}
+	}
 	for i := 0; i < NumDBs; i++ {
 		tenant.dbs[i].flushDBUnsafe()
 	}

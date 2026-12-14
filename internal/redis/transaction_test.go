@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/tidwall/redcon"
 )
 
 // txConn 是一条已认证的假连接，记录收到的全部响应片段。
@@ -31,9 +33,28 @@ func (c *txConn) WriteInt64(n int64)          { c.items = append(c.items, strcon
 func (c *txConn) WriteNull()                  { c.nulls++; c.items = append(c.items, "(nil)") }
 func (c *txConn) WriteArray(n int)            { c.items = append(c.items, fmt.Sprintf("*%d", n)) }
 
-// WriteRaw 用于空数组（*-1）这类需要精确控制字节的响应
+// 解开持久化确认后一次写出的完整 RESP2 帧，保持与逐段回复相同的断言。
 func (c *txConn) WriteRaw(b []byte) {
-	c.items = append(c.items, strings.TrimRight(string(b), "\r\n"))
+	n, r := redcon.ReadNextRESP(b)
+	if n == 0 || n != len(b) || string(b) == "*-1\r\n" {
+		c.items = append(c.items, strings.TrimRight(string(b), "\r\n"))
+		return
+	}
+	switch r.Type {
+	case redcon.Array:
+		c.WriteArray(r.Count)
+		r.ForEach(func(item redcon.RESP) bool { c.WriteRaw(item.Raw); return true })
+	case redcon.Error:
+		c.WriteError(r.String())
+	case redcon.Bulk:
+		if string(b) == "$-1\r\n" {
+			c.WriteNull()
+		} else {
+			c.WriteBulk(r.Bytes())
+		}
+	default:
+		c.WriteString(r.String())
+	}
 }
 
 func (c *txConn) last() string {

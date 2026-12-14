@@ -25,10 +25,11 @@ const (
 
 type decodedRDB struct {
 	version int
+	bound   bool
 	tenants []*redis.TenantStore
 }
 
-func decodeRDBFile(path string, manager *redis.TenantManager) (decodedRDB, bool, error) {
+func decodeRDBFile(path string, manager *redis.TenantManager, keepExpired bool) (decodedRDB, bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -45,7 +46,7 @@ func decodeRDBFile(path string, manager *redis.TenantManager) (decodedRDB, bool,
 	buffered := bufio.NewReaderSize(file, rdbReaderBufferBytes)
 	prefix, _ := buffered.Peek(len(rdbBinaryMagic))
 	if len(prefix) == len(rdbBinaryMagic) && bytes.Equal(prefix, rdbBinaryMagic[:]) {
-		decoded, decodeErr := decodeBinaryRDB(buffered, stat.Size(), manager)
+		decoded, decodeErr := decodeBinaryRDB(buffered, stat.Size(), manager, keepExpired)
 		if decodeErr != nil {
 			return decodedRDB{}, true, fmt.Errorf("failed to decode RDB v%d: %w", rdbBinaryVersion, decodeErr)
 		}
@@ -59,7 +60,7 @@ func decodeRDBFile(path string, manager *redis.TenantManager) (decodedRDB, bool,
 	return decoded, true, nil
 }
 
-func decodeBinaryRDB(in *bufio.Reader, fileSize int64, manager *redis.TenantManager) (decodedRDB, error) {
+func decodeBinaryRDB(in *bufio.Reader, fileSize int64, manager *redis.TenantManager, keepExpired bool) (_ decodedRDB, err error) {
 	if fileSize < int64(len(rdbBinaryMagic)+2+2+8+1+rdbChecksumBytes) {
 		return decodedRDB{}, io.ErrUnexpectedEOF
 	}
@@ -89,15 +90,33 @@ func decodeBinaryRDB(in *bufio.Reader, fileSize int64, manager *redis.TenantMana
 	if err != nil {
 		return decodedRDB{}, err
 	}
-	if flags != 0 {
+	if flags != 0 && (version != rdbBinaryVersion || flags != rdbFlagAOFBase) {
 		return decodedRDB{}, fmt.Errorf("unsupported RDB flags %#x", flags)
 	}
 	if _, err := reader.int64(); err != nil { // dumped_at，当前只用于诊断
 		return decodedRDB{}, err
 	}
+	if flags == rdbFlagAOFBase {
+		if _, err := reader.bodyBytes(rdbGenerationNonceBytes); err != nil {
+			return decodedRDB{}, fmt.Errorf("read snapshot generation: %w", err)
+		}
+	}
 
+	// AOF 中可能还有过期前的 PERSIST、续期或条件写入；先保留历史值及其
+	// 原始过期时间，整段回放后再启用正常的过期回收。合法过期时间均为正数。
 	loadNow := time.Now()
-	result := decodedRDB{version: int(version)}
+	if keepExpired {
+		loadNow = time.Unix(0, 0)
+	}
+	result := decodedRDB{version: int(version), bound: flags == rdbFlagAOFBase}
+	// 校验整份快照后才能把句柄交给 manager。失败也要能在同一目录重试或读取备份。
+	defer func() {
+		if err != nil {
+			for _, tenant := range result.tenants {
+				err = errors.Join(err, tenant.CloseStorage())
+			}
+		}
+	}()
 	seenTenants := make(map[string]struct{})
 	for {
 		recordType, err := reader.byte()
@@ -114,11 +133,11 @@ func decodeBinaryRDB(in *bufio.Reader, fileSize int64, manager *redis.TenantMana
 		if err != nil {
 			return decodedRDB{}, err
 		}
+		result.tenants = append(result.tenants, tenant)
 		if _, duplicate := seenTenants[tenant.InstanceID]; duplicate {
 			return decodedRDB{}, fmt.Errorf("duplicate tenant %q", tenant.InstanceID)
 		}
 		seenTenants[tenant.InstanceID] = struct{}{}
-		result.tenants = append(result.tenants, tenant)
 	}
 	if err := reader.verifyChecksumAndEOF(); err != nil {
 		return decodedRDB{}, err
@@ -283,7 +302,7 @@ func (r *binarySnapshotReader) verifyChecksumAndEOF() error {
 	return nil
 }
 
-func (r *binarySnapshotReader) tenant(loadNow time.Time) (*redis.TenantStore, error) {
+func (r *binarySnapshotReader) tenant(loadNow time.Time) (_ *redis.TenantStore, err error) {
 	instanceID, err := r.string()
 	if err != nil {
 		return nil, fmt.Errorf("tenant id: %w", err)
@@ -327,6 +346,11 @@ func (r *binarySnapshotReader) tenant(loadNow time.Time) (*redis.TenantStore, er
 
 	memoryLimit, qpsLimit, tpsLimit := persistenceLimits(memoryLimit, int(qpsValue), int(tpsValue))
 	tenant := r.manager.NewTenantForPersistence(instanceID, password, memoryLimit, qpsLimit, tpsLimit)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tenant.CloseStorage())
+		}
+	}()
 	if err := tenant.SetStorageMode(storageMode); err != nil {
 		return nil, err
 	}
@@ -368,7 +392,9 @@ func (r *binarySnapshotReader) database(db *redis.RedisDB, loadNow time.Time) er
 	if err != nil {
 		return err
 	}
-	db.ResetForPersistence(allocationHint(entryCount))
+	if err := db.ResetForPersistence(allocationHint(entryCount)); err != nil {
+		return fmt.Errorf("initialize snapshot database: %w", err)
+	}
 	for index := 0; index < entryCount; index++ {
 		item, err := r.entry()
 		if err != nil {

@@ -179,7 +179,10 @@ func decodeLegacyTenant(decoder *json.Decoder, instanceID string, manager *redis
 			db := tenant.GetDBForPersistence(0)
 			tenant.Lock()
 			if !legacyDBInitialized {
-				db.ResetForPersistence(0)
+				if err := db.ResetForPersistence(0); err != nil {
+					tenant.Unlock()
+					return nil, fmt.Errorf("initialize legacy database: %w", err)
+				}
 				legacyDBInitialized = true
 			}
 			err := decodeLegacyDBField(decoder, db, field, time.Now())
@@ -261,7 +264,9 @@ func decodeLegacyDatabase(
 	if !present {
 		return nil
 	}
-	db.ResetForPersistence(0)
+	if err := db.ResetForPersistence(0); err != nil {
+		return fmt.Errorf("initialize legacy database: %w", err)
+	}
 	for decoder.More() {
 		field, err := nextJSONField(decoder)
 		if err != nil {

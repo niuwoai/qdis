@@ -27,50 +27,32 @@ import (
 
 // sortSpec 是一次 SORT 调用解析后的形态。
 type sortSpec struct {
-	byPattern  string
-	hasBy      bool
-	dontSort   bool // BY 模式不含 '*'
-	limitOff   int
-	limitCount int
-	hasLimit   bool
-	getPats    []string
-	desc       bool
-	alpha      bool
-	storeDst   string
-	hasStore   bool
+	byPattern   string
+	hasBy       bool
+	dontSort    bool // BY 模式不含 '*'
+	limitOff    int
+	limitCount  int
+	hasLimit    bool
+	getPats     []string
+	desc        bool
+	alpha       bool
+	storeInputs *[]string // STORE 回放依赖源和 BY、GET 实际读取的键
+	storeDst    string
+	hasStore    bool
 }
 
-// sortStoreDest 返回 SORT 的 STORE 目标；没有 STORE 时返回空串。
-// 命令表用它判定这次调用是否为写，因此它必须和 parseSortArgs 的解析一致。
-func sortStoreDest(args []string) string {
-	for i := 1; i < len(args); i++ {
-		if equalsIgnoreCase(args[i], "STORE") && i+1 < len(args) {
-			return args[i+1]
-		}
-		// BY/GET/LIMIT 的参数不能被误当成 STORE 关键字
-		switch {
-		case equalsIgnoreCase(args[i], "BY"), equalsIgnoreCase(args[i], "GET"):
-			i++
-		case equalsIgnoreCase(args[i], "LIMIT"):
-			i += 2
-		}
-	}
-	return ""
+// SORT 只改写 STORE 目标。与执行器共用解析，空字符串也是合法的目标键。
+func sortIsWrite(args []string) bool {
+	spec, _ := parseSortArgs(args)
+	return spec.hasStore
 }
 
-// sortIsWrite 供命令表判定：只有带 STORE 的 SORT 才是写命令。
-func sortIsWrite(args []string) bool { return sortStoreDest(args) != "" }
-
-// sortKeys 返回 SORT 影响的 key：源，以及 STORE 时的目标。
-// BY/GET 引用的外部 key 不计入——它们只被读取，WATCH 语义上不受影响。
 func sortKeys(args []string) []string {
-	if len(args) == 0 {
+	spec, _ := parseSortArgs(args)
+	if !spec.hasStore {
 		return nil
 	}
-	if dst := sortStoreDest(args); dst != "" {
-		return []string{args[0], dst}
-	}
-	return args[:1]
+	return []string{spec.storeDst}
 }
 
 func parseSortArgs(args []string) (sortSpec, string) {
@@ -123,7 +105,6 @@ func parseSortArgs(args []string) (sortSpec, string) {
 // sortSourceUnsafe 取出待排序的元素。ok=false 时错误已写回客户端。
 // 返回的 fromSet 用于判断 dontsort 时是否需要强制排序。
 func (db *RedisDB) sortSourceUnsafe(conn redcon.Conn, key string) (items []string, fromSet, ok bool) {
-	db.expireIfNeededUnsafe(key)
 	e, exists := db.entries[key]
 	if !exists || db.keyExpiredNowUnsafe(key) {
 		return nil, false, true
@@ -157,7 +138,7 @@ func (db *RedisDB) sortSourceUnsafe(conn redcon.Conn, key string) (items []strin
 // lookupPatternUnsafe 按 SORT 的模式规则取值。
 // 模式里的第一个 `*` 换成元素；含 `->` 时右侧是 hash 字段名。
 // 返回 ok=false 表示查不到（缺 key、缺字段、或类型不符）。
-func (db *RedisDB) lookupPatternUnsafe(pattern, element string) (string, bool) {
+func (db *RedisDB) lookupPatternUnsafe(pattern, element string, inputs *[]string) (string, bool) {
 	star := strings.Index(pattern, "*")
 	if star < 0 {
 		return "", false
@@ -173,7 +154,9 @@ func (db *RedisDB) lookupPatternUnsafe(pattern, element string) (string, bool) {
 	}
 	key := keyPat[:star] + element + keyPat[star+1:]
 
-	db.expireIfNeededUnsafe(key)
+	if inputs != nil && db.entries[key] != nil {
+		*inputs = append(*inputs, key)
+	}
 	if db.keyExpiredNowUnsafe(key) {
 		return "", false
 	}
@@ -234,6 +217,7 @@ func (s *Server) cmdSortRO(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 func (s *Server) runSort(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key string, spec sortSpec) {
 	// STORE 要写目标，必须整程持写锁；纯读走读锁
 	if spec.hasStore {
+		spec.storeInputs = &[]string{key}
 		tenant.mu.Lock()
 		defer tenant.mu.Unlock()
 	} else {
@@ -276,7 +260,7 @@ func (db *RedisDB) applySort(items []string, fromSet bool, spec sortSpec) ([]str
 		entries[i] = sortEntry{element: el}
 		raw := el
 		if spec.hasBy {
-			v, has := db.lookupPatternUnsafe(spec.byPattern, el)
+			v, has := db.lookupPatternUnsafe(spec.byPattern, el, spec.storeInputs)
 			entries[i].byVal, entries[i].hasBy = v, has
 			if !has {
 				// 查不到权重按 0 计，且不报错——与 Redis 一致
@@ -372,7 +356,7 @@ func (db *RedisDB) expandGets(element string, spec sortSpec) (vals []string, has
 			vals, has = append(vals, element), append(has, true)
 			continue
 		}
-		v, ok := db.lookupPatternUnsafe(pat, element)
+		v, ok := db.lookupPatternUnsafe(pat, element, spec.storeInputs)
 		vals, has = append(vals, v), append(has, ok)
 	}
 	return vals, has
@@ -413,26 +397,12 @@ func (s *Server) storeSortResult(conn redcon.Conn, tenant *TenantStore, db *Redi
 	}
 
 	dst := spec.storeDst
-	oldSize := db.estimateKeyMemoryUnsafe(dst)
-	newSize := int64(0)
-	if len(out) > 0 {
-		l := NewList()
-		l.PushBack(out...)
-		newSize = tenant.EstimateMemory(dst, l)
-	}
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if len(out) == 0 {
+		db.storeEmptyUnsafe(conn, dst)
 		return
 	}
-
-	if _, exists := db.entries[dst]; exists {
-		db.deleteKeyUnsafe(dst)
-	}
-	if len(out) > 0 {
-		l := NewList()
-		l.PushBack(out...)
-		db.setKeyTypeUnsafe(dst, TypeList).obj = l
-		tenant.usedBytes += newSize - keyBaseSize(dst)
+	if !db.replaceValueUnsafe(conn, dst, TypeList, ListFromSlice(out), 0, nil, (*spec.storeInputs)...) {
+		return
 	}
 	conn.WriteInt(len(out))
 }

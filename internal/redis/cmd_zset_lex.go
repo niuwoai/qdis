@@ -3,7 +3,6 @@ package redis
 import (
 	"sort"
 	"strconv"
-	"time"
 
 	"github.com/tidwall/redcon"
 )
@@ -114,62 +113,7 @@ func (s *Server) cmdZRangeByLex(conn redcon.Conn, db *RedisDB, args []string, re
 	if reverse {
 		name = "ZREVRANGEBYLEX"
 	}
-	if len(args) != 3 && len(args) != 6 {
-		conn.WriteError(errWrongArgs(name))
-		return
-	}
-	offset, count := 0, -1
-	if len(args) == 6 {
-		if !equalsIgnoreCase(args[3], "LIMIT") {
-			conn.WriteError(errMsgSyntax)
-			return
-		}
-		o, err1 := strconv.Atoi(args[4])
-		c, err2 := strconv.Atoi(args[5])
-		if err1 != nil || err2 != nil {
-			conn.WriteError(errMsgNotInteger)
-			return
-		}
-		offset, count = o, c
-	}
-	min, max, ok := parseLexRangeArgs(conn, args[1], args[2], reverse)
-	if !ok {
-		return
-	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-	zset := s.zsetForRead(conn, db, args[0], func() { conn.WriteArray(0) })
-	if zset == nil {
-		return
-	}
-
-	members := lexMembers(zset, min, max)
-	if reverse {
-		for i, j := 0, len(members)-1; i < j; i, j = i+1, j-1 {
-			members[i], members[j] = members[j], members[i]
-		}
-	}
-	members = applyLexLimit(members, offset, count)
-	conn.WriteArray(len(members))
-	for _, m := range members {
-		conn.WriteBulkString(m)
-	}
-}
-
-// applyLexLimit 按 LIMIT offset count 截取；count 为负表示取到末尾。
-func applyLexLimit(members []string, offset, count int) []string {
-	if offset < 0 {
-		return nil
-	}
-	if offset >= len(members) {
-		return nil
-	}
-	members = members[offset:]
-	if count >= 0 && count < len(members) {
-		members = members[:count]
-	}
-	return members
+	s.zrange(conn, db, name, args)
 }
 
 // cmdZLexCount 处理 ZLEXCOUNT key min max
@@ -291,8 +235,7 @@ func (s *Server) cmdPushX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	for _, v := range values {
 		delta += listElementSize(v)
 	}
-	if !tenant.hasRoomUnsafe(delta) {
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.checkWriteRoomUnsafe(conn, delta, key) {
 		return
 	}
 	if front {
@@ -383,41 +326,18 @@ func (s *Server) cmdMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(key)
-	e, exists := db.entries[key]
-	if !exists {
+	if tenant.writeStorageError(conn) {
+		return
+	}
+	if db.entries[key] == nil || (dst.entries[key] != nil && !dst.keyExpiredNowUnsafe(key)) {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
-	dst.expireIfNeededUnsafe(key)
-	if _, taken := dst.entries[key]; taken {
-		// 目标库已有同名 key：不覆盖，返回 0
-		conn.WriteInt(0)
-		return
+	if db.moveEntryUnsafe(conn, key, dst, key) {
+		tenant.watch.touch(dstIndex, []string{key})
+		conn.WriteInt(1)
 	}
-
-	// 直接把值搬过去，不做深拷贝——原 entry 随即被删除，
-	// 不会出现两个 entry 共享同一块 buffer 的情况（见 entry.buf 不变式第 2 条）
-	buf, obj, typ := e.buf, e.obj, e.valueType()
-	if typ == TypeString && tenant.storageMode == StorageModeDiskKV {
-		buf, _ = db.stringBytes(key)
-		_ = tenant.diskKV.set(dst.index, key, buf)
-	}
-	expireAt := int64(0)
-	if e.hasTTL() {
-		expireAt = db.ttlKeys[key]
-	}
-	db.deleteKeyUnsafe(key)
-
-	ne := dst.setKeyTypeUnsafe(key, typ)
-	if typ != TypeString || tenant.storageMode == StorageModeMemory {
-		ne.buf = buf
-	}
-	ne.obj = obj
-	dst.tenant.usedBytes += dst.estimateEntryMemoryUnsafe(key, ne) - keyBaseSize(key)
-	if expireAt != 0 {
-		dst.setTTLUnsafe(key, time.Unix(0, expireAt))
-	}
-	conn.WriteInt(1)
 }
 
 // zsetOrSetMembers 把 key 读成「成员 → 分值」的映射。
@@ -432,7 +352,7 @@ func zsetOrSetMembers(db *RedisDB, key string) (map[string]float64, bool) {
 	case TypeZSet:
 		return e.obj.(*SortedSet).ToMap(), true
 	case TypeSet:
-		src := e.obj.(map[string]struct{})
+		src := e.setIndex().dict
 		out := make(map[string]float64, len(src))
 		for m := range src {
 			out[m] = 1

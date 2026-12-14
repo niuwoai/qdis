@@ -24,6 +24,9 @@ func (s *Server) mutateString(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		return
 	}
 	old, existed := db.stringVal(key)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	newVal, errMsg := transform(old, existed)
 	if errMsg != "" {
 		conn.WriteError(errMsg)
@@ -31,12 +34,20 @@ func (s *Server) mutateString(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 	}
 	oldSize := db.estimateKeyMemoryUnsafe(key)
 	newSize := tenant.EstimateMemory(key, newVal)
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if existed && db.entries[key].hasTTL() {
+		newSize += ttlOverheadBytes
+	}
+	if !db.checkWriteRoomUnsafe(conn, newSize-oldSize, key) {
 		return
 	}
-	// APPEND/SETRANGE/INCRBYFLOAT 都是原地改值，Redis 保留 TTL
-	db.updateStringEntryUnsafe(key, newVal)
+	// SETRANGE/INCRBYFLOAT 都是原地改值，Redis 保留 TTL
+	if err := db.updateStringEntryUnsafe(key, newVal); err != nil {
+		conn.WriteError(errMsgDiskKV)
+		return
+	}
+	if tenant.collectEvictions {
+		db.recordStringEffect(conn, key, newVal)
+	}
 	reply(newVal)
 }
 
@@ -59,17 +70,24 @@ func (s *Server) cmdAppend(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	// 配额按「新增的字节数」预估。append 的容量倍增可能多占一些，
-	// 实际增量由 appendStringEntryUnsafe 按 cap 差如实记账。
-	charge := int64(len(suffix))
-	if _, exists := db.entries[key]; !exists {
-		charge += db.newKeyBaseCharge(key)
+	// 磁盘模式只为新键收费。内存模式先用掉现有容量，余额不足时按净增长预检。
+	charge := db.newKeyBaseCharge(key)
+	if tenant.storageMode == StorageModeMemory {
+		available := 0
+		if e := db.entries[key]; e != nil {
+			available = cap(e.buf) - len(e.buf)
+		}
+		charge += int64(max(0, len(suffix)-available))
 	}
-	if !tenant.hasRoomUnsafe(charge) {
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.checkWriteRoomUnsafe(conn, charge, key) {
 		return
 	}
-	conn.WriteInt(db.appendStringEntryUnsafe(key, suffix))
+	length, err := db.appendStringEntryUnsafe(key, suffix)
+	if err != nil {
+		conn.WriteError(errMsgDiskKV)
+		return
+	}
+	conn.WriteInt(length)
 }
 
 // cmdStrLen 处理 STRLEN
@@ -89,6 +107,9 @@ func (s *Server) cmdStrLen(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 	val, _ := db.stringVal(args[0])
+	if db.tenant.writeStorageError(conn) {
+		return
+	}
 	conn.WriteInt(len(val))
 }
 
@@ -135,6 +156,9 @@ func (s *Server) cmdGetRange(conn redcon.Conn, db *RedisDB, args []string) {
 		return
 	}
 	val, _ := db.stringVal(args[0])
+	if db.tenant.writeStorageError(conn) {
+		return
+	}
 	from, to := rangeIndexes(len(val), start, end)
 	conn.WriteBulkString(val[from:to])
 }
@@ -179,11 +203,18 @@ func (s *Server) cmdGetDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		return
 	}
 	val, ok := db.stringVal(args[0])
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if !ok {
+		suppressEffect(conn)
 		conn.WriteNull()
 		return
 	}
-	db.deleteKeyUnsafe(args[0])
+	if !db.deleteKeyUnsafe(args[0]) {
+		conn.WriteError(errMsgDiskKV)
+		return
+	}
 	conn.WriteBulkString(val)
 }
 
@@ -216,9 +247,9 @@ func (s *Server) cmdGetEx(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 			}
 			switch strings.ToUpper(rest[i]) {
 			case "EX":
-				expireAt = time.Now().Add(time.Duration(n) * time.Second)
+				expireAt = tenant.commandTime().Add(time.Duration(n) * time.Second)
 			case "PX":
-				expireAt = time.Now().Add(time.Duration(n) * time.Millisecond)
+				expireAt = tenant.commandTime().Add(time.Duration(n) * time.Millisecond)
 			case "EXAT":
 				expireAt = time.Unix(n, 0)
 			case "PXAT":
@@ -240,15 +271,23 @@ func (s *Server) cmdGetEx(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 	val, ok := db.stringVal(args[0])
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if !ok {
+		suppressEffect(conn)
 		conn.WriteNull()
 		return
 	}
 	switch {
 	case hasExp:
-		db.setTTLUnsafe(args[0], expireAt)
-	case persist:
+		db.setTTLUnsafe(args[0], expireAt.Truncate(time.Millisecond))
+		recordEffect(conn, "PEXPIREAT", []string{args[0], strconv.FormatInt(expireAt.UnixMilli(), 10)})
+	case persist && db.entries[args[0]].hasTTL():
 		db.clearTTLUnsafe(args[0])
+		recordEffect(conn, "PERSIST", args[:1])
+	default:
+		suppressEffect(conn)
 	}
 	conn.WriteBulkString(val)
 }
@@ -285,24 +324,5 @@ func (s *Server) cmdMSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		conn.WriteError(errWrongArgs("MSETNX"))
 		return
 	}
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
-
-	var delta int64
-	for i := 0; i < len(args); i += 2 {
-		db.expireIfNeededUnsafe(args[i])
-		if _, exists := db.entries[args[i]]; exists {
-			conn.WriteInt(0)
-			return
-		}
-		delta += tenant.EstimateMemory(args[i], args[i+1])
-	}
-	if !tenant.hasRoomUnsafe(delta) {
-		conn.WriteError(errMsgMemoryLimit)
-		return
-	}
-	for i := 0; i < len(args); i += 2 {
-		db.setStringEntryUnsafe(args[i], args[i+1])
-	}
-	conn.WriteInt(1)
+	s.applyMSet(conn, tenant, db, args, true)
 }

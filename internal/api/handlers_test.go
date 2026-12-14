@@ -133,7 +133,18 @@ func TestRewriteAOFCompactsLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat() error = %v", err)
 	}
-	if info.Size() != 0 {
-		t.Fatalf("AOF size = %d, want 0 after rewrite", info.Size())
+	if info.Size() == 0 {
+		t.Fatal("missing AOF generation record after rewrite")
+	}
+	restored := redis.NewTenantManagerForPersistence(t.TempDir())
+	defer restored.Close()
+	if err := persistence.NewRDB(rdb.Path(), 1, restored).LoadForAOF(aof.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if restored.GetTenantCount() != 1 {
+		t.Fatal("tenant was not folded into snapshot")
+	}
+	if err := persistence.NewAOF(aof.Path(), persistence.AOFSyncAlways, restored).Replay(); err != nil {
+		t.Fatal(err)
 	}
 }

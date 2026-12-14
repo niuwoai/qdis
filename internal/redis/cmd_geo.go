@@ -20,32 +20,32 @@ import (
 // 过滤。复杂度取决于命中格子里的成员数，而不是整个集合的大小。
 
 const (
-	errMsgGeoBadUnit = "ERR unsupported unit provided. please use M, KM, FT, MI"
-	errMsgNotFloat   = "ERR value is not a valid float"
+	errMsgGeoBadUnit     = "ERR unsupported unit provided. please use M, KM, FT, MI"
+	errMsgNotFloat       = "ERR value is not a valid float"
+	errGeoNegativeRadius = "ERR radius cannot be negative"
 )
 
-// geoRadiusStoreDest 返回 GEORADIUS 系列的 STORE/STOREDIST 目标；没有则返回空串。
-func geoRadiusStoreDest(args []string) string {
-	for i := 1; i < len(args); i++ {
-		if (equalsIgnoreCase(args[i], "STORE") || equalsIgnoreCase(args[i], "STOREDIST")) && i+1 < len(args) {
-			return args[i+1]
+// GEORADIUS 和 GEORADIUSBYMEMBER 的 STORE 选项均在成员与半径之后。
+// 从最早可能的选项位置开始，避免把名为 STORE 的成员当作写入选项。
+func geoRadiusDestination(args []string) []string {
+	const firstOption = 4
+	var dst []string
+	for i := firstOption; i+1 < len(args); i++ {
+		if equalsIgnoreCase(args[i], "STORE") || equalsIgnoreCase(args[i], "STOREDIST") {
+			dst = args[i+1 : i+2]
+			i++
 		}
 	}
-	return ""
+	return dst
 }
 
-// geoRadiusIsWrite 供命令表判定：GEORADIUS 只有带 STORE/STOREDIST 时才是写命令。
-func geoRadiusIsWrite(args []string) bool { return geoRadiusStoreDest(args) != "" }
+func geoRadiusIsWrite(args []string) bool { return len(geoRadiusDestination(args)) != 0 }
 
-// geoRadiusKeys 返回 GEORADIUS 影响的 key：源，以及 STORE 时的目标。
 func geoRadiusKeys(args []string) []string {
-	if len(args) == 0 {
-		return nil
+	if dst := geoRadiusDestination(args); len(dst) != 0 {
+		return []string{args[0], dst[0]}
 	}
-	if dst := geoRadiusStoreDest(args); dst != "" {
-		return []string{args[0], dst}
-	}
-	return args[:1]
+	return firstArgKey(args)
 }
 
 // geoPoint 是一次搜索命中的成员。
@@ -63,9 +63,49 @@ func parseGeoUnit(s string) (float64, bool) {
 	return f, ok
 }
 
-// validateGeoCoord 校验经纬度是否在可编码范围内。
-func validateGeoCoord(lon, lat float64) bool {
-	return lon >= geoLonMin && lon <= geoLonMax && lat >= geoLatMin && lat <= geoLatMax
+// 旧版日志可能包含当时接受的坐标、数值格式和混用的搜索选项。
+// 只有内部回放沿用旧解析规则，外部请求在读写目标之前完成校验。
+type geoParser struct{ replay bool }
+
+func newGeoParser(conn redcon.Conn) geoParser {
+	_, replay := conn.(*replayWriter)
+	return geoParser{replay: replay}
+}
+
+func (p geoParser) number(raw string) (float64, bool) {
+	if p.replay {
+		v, err := strconv.ParseFloat(raw, 64)
+		return v, err == nil
+	}
+	return parseZScore(raw)
+}
+
+func (p geoParser) coordinates(x, y string) (float64, float64, string) {
+	lon, xOK := p.number(x)
+	lat, yOK := p.number(y)
+	if !xOK || !yOK {
+		return 0, 0, errMsgNotFloat
+	}
+	if !p.replay && (lon < geoLonMin || lon > geoLonMax || lat < geoLatMin || lat > geoLatMax) {
+		return 0, 0, "ERR invalid longitude,latitude pair " +
+			strconv.FormatFloat(lon, 'f', 6, 64) + "," + strconv.FormatFloat(lat, 'f', 6, 64)
+	}
+	return lon, lat, ""
+}
+
+func (p geoParser) radius(raw, unit string) (float64, float64, string) {
+	r, ok := p.number(raw)
+	if !ok {
+		return 0, 0, "ERR need numeric radius"
+	}
+	if r < 0 && !p.replay {
+		return 0, 0, errGeoNegativeRadius
+	}
+	f, ok := parseGeoUnit(unit)
+	if !ok {
+		return 0, 0, errMsgGeoBadUnit
+	}
+	return r * f, f, ""
 }
 
 // formatGeoCoord 按 Redis 的格式输出坐标：17 位小数后去掉尾部多余的 0。
@@ -109,92 +149,17 @@ parsed:
 	}
 
 	// 先全部解析校验，任何一组坐标非法都不写入——避免半成功
-	items := make([]zaddPair, 0, len(rest)/3)
+	items := make([]ZMember, 0, len(rest)/3)
+	parser := newGeoParser(conn)
 	for j := 0; j < len(rest); j += 3 {
-		lon, err1 := strconv.ParseFloat(rest[j], 64)
-		lat, err2 := strconv.ParseFloat(rest[j+1], 64)
-		if err1 != nil || err2 != nil {
-			conn.WriteError(errMsgNotFloat)
+		lon, lat, msg := parser.coordinates(rest[j], rest[j+1])
+		if msg != "" {
+			conn.WriteError(msg)
 			return
 		}
-		if !validateGeoCoord(lon, lat) {
-			// 坐标按 %f（6 位小数）回显，与 Redis 的报错文案逐字一致
-			conn.WriteError("ERR invalid longitude,latitude pair " +
-				strconv.FormatFloat(lon, 'f', 6, 64) + "," + strconv.FormatFloat(lat, 'f', 6, 64))
-			return
-		}
-		items = append(items, zaddPair{member: rest[j+2], score: float64(geohashEncodeWGS84(lon, lat))})
+		items = append(items, ZMember{Member: rest[j+2], Score: float64(geohashEncodeWGS84(lon, lat))})
 	}
-
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
-	db.expireIfNeededUnsafe(key)
-	if db.wrongTypeUnsafe(key, TypeZSet) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-	s.zaddInto(conn, tenant, db, key, items, nx, xx, ch)
-}
-
-// zaddPair 是一对待写入的成员与分值。
-type zaddPair struct {
-	member string
-	score  float64
-}
-
-// zaddInto 把若干成员写入 zset，语义与 ZADD 的 NX/XX/CH 一致。
-// 调用方必须已持有 tenant 写锁并完成类型校验。
-func (s *Server) zaddInto(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key string,
-	pairs []zaddPair, nx, xx, ch bool) {
-
-	z, exists := db.zsetVal(key)
-	if !exists {
-		if xx {
-			conn.WriteInt(0)
-			return
-		}
-		z = NewSortedSet()
-	}
-
-	oldSize := db.estimateKeyMemoryUnsafe(key)
-	added, changed := 0, 0
-	for _, p := range pairs {
-		old, had := z.Score(p.member)
-		if (nx && had) || (xx && !had) {
-			continue
-		}
-		z.Add(p.member, p.score)
-		if !had {
-			added++
-		} else if old != p.score {
-			changed++
-		}
-	}
-
-	if !exists {
-		if z.Len() == 0 {
-			conn.WriteInt(0)
-			return
-		}
-		db.setKeyTypeUnsafe(key, TypeZSet).obj = z
-	}
-	newSize := db.estimateKeyMemoryUnsafe(key)
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		// 超限就整体回滚，不留半写状态
-		if !exists {
-			db.deleteKeyUnsafe(key)
-		}
-		conn.WriteError(errMsgMemoryLimit)
-		return
-	}
-	tenant.usedBytes += newSize - oldSize
-
-	tenant.blocking.signalReady(db.index, key, added)
-	if ch {
-		conn.WriteInt(added + changed)
-		return
-	}
-	conn.WriteInt(added)
+	s.applyZAdd(conn, tenant, db, key, items, zaddOptions{nx: nx, xx: xx, ch: ch})
 }
 
 // geoMemberPos 取出成员的坐标。ok=false 表示成员不存在。
@@ -327,8 +292,10 @@ type geoSearchSpec struct {
 
 	unitToMeters float64
 
-	storeKey  string
-	storeDist bool
+	hasStore      bool
+	storeKey      string
+	storeDist     bool
+	storeSnapshot bool // 旧版对相同参数有其他语义时，日志保存已裁决的结果
 }
 
 // searchInSet 在 zset 上执行范围搜索，返回未排序未截断的命中集合。
@@ -376,52 +343,52 @@ func (spec geoSearchSpec) contains(lon, lat float64) (float64, bool) {
 	return d, true
 }
 
-// parseGeoSearchArgs 解析 GEOSEARCH 系列的选项。
-func parseGeoSearchArgs(args []string, allowStore, requireFrom bool) (geoSearchSpec, string) {
+// 坐标 (0, 0) 和空成员名都合法，选项是否存在必须单独记录。
+func (p geoParser) parseGeoSearchArgs(args []string, command string) (geoSearchSpec, string) {
 	spec := geoSearchSpec{count: -1, unitToMeters: 1}
-	hasShape := false
-
+	var hasCoords, hasShape bool
 	for i := 0; i < len(args); i++ {
 		switch {
 		case equalsIgnoreCase(args[i], "FROMMEMBER"):
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || (hasCoords && !p.replay) {
 				return spec, errMsgSyntax
 			}
 			spec.fromMember, spec.hasMember = args[i+1], true
 			i++
 		case equalsIgnoreCase(args[i], "FROMLONLAT"):
-			if i+2 >= len(args) {
+			if i+2 >= len(args) || (spec.hasMember && !p.replay) {
 				return spec, errMsgSyntax
 			}
-			lon, err1 := strconv.ParseFloat(args[i+1], 64)
-			lat, err2 := strconv.ParseFloat(args[i+2], 64)
-			if err1 != nil || err2 != nil {
-				return spec, errMsgNotFloat
+			lon, lat, msg := p.coordinates(args[i+1], args[i+2])
+			if msg != "" {
+				return spec, msg
 			}
-			spec.lon, spec.lat = lon, lat
+			spec.lon, spec.lat, hasCoords = lon, lat, true
 			i += 2
 		case equalsIgnoreCase(args[i], "BYRADIUS"):
-			if i+2 >= len(args) {
+			if i+2 >= len(args) || (hasShape && !spec.byRadius && !p.replay) {
 				return spec, errMsgSyntax
 			}
-			r, err := strconv.ParseFloat(args[i+1], 64)
-			if err != nil {
-				return spec, errMsgNotFloat
+			r, f, msg := p.radius(args[i+1], args[i+2])
+			if msg != "" {
+				return spec, msg
 			}
-			f, ok := parseGeoUnit(args[i+2])
-			if !ok {
-				return spec, errMsgGeoBadUnit
-			}
-			spec.byRadius, spec.radius, spec.unitToMeters, hasShape = true, r*f, f, true
+			spec.byRadius, spec.radius, spec.unitToMeters, hasShape = true, r, f, true
 			i += 2
 		case equalsIgnoreCase(args[i], "BYBOX"):
-			if i+3 >= len(args) {
+			if i+3 >= len(args) || (spec.byRadius && !p.replay) {
 				return spec, errMsgSyntax
 			}
-			w, err1 := strconv.ParseFloat(args[i+1], 64)
-			h, err2 := strconv.ParseFloat(args[i+2], 64)
-			if err1 != nil || err2 != nil {
-				return spec, errMsgNotFloat
+			w, ok := p.number(args[i+1])
+			if !ok {
+				return spec, "ERR need numeric width"
+			}
+			h, ok := p.number(args[i+2])
+			if !ok {
+				return spec, "ERR need numeric height"
+			}
+			if (w < 0 || h < 0) && !p.replay {
+				return spec, "ERR height or width cannot be negative"
 			}
 			f, ok := parseGeoUnit(args[i+3])
 			if !ok {
@@ -456,20 +423,18 @@ func parseGeoSearchArgs(args []string, allowStore, requireFrom bool) (geoSearchS
 				spec.any = true
 				i++
 			}
-		case allowStore && equalsIgnoreCase(args[i], "STOREDIST"):
+		case command == "GEOSEARCHSTORE" && equalsIgnoreCase(args[i], "STOREDIST"):
 			spec.storeDist = true
 		default:
 			return spec, errMsgSyntax
 		}
 	}
 
-	if !hasShape {
-		return spec, errMsgSyntax
+	if !hasCoords && !spec.hasMember {
+		return spec, "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for " + command
 	}
-	if requireFrom && !spec.hasMember && spec.lon == 0 && spec.lat == 0 {
-		// FROMMEMBER / FROMLONLAT 至少给一个；两个都没给时上面的默认值
-		// 会让搜索悄悄以 (0,0) 为中心，返回一堆莫名其妙的结果
-		return spec, errMsgSyntax
+	if !hasShape {
+		return spec, "ERR exactly one of BYRADIUS and BYBOX can be specified for " + command
 	}
 	return spec, ""
 }
@@ -533,8 +498,7 @@ func writeGeoResults(conn redcon.Conn, points []geoPoint, spec geoSearchSpec) {
 
 // runGeoSearch 是 GEOSEARCH / GEORADIUS 系列的公共实现。
 func (s *Server) runGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key string, spec geoSearchSpec) {
-	storing := spec.storeKey != ""
-	if storing {
+	if spec.hasStore {
 		tenant.mu.Lock()
 		defer tenant.mu.Unlock()
 	} else {
@@ -542,17 +506,23 @@ func (s *Server) runGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		defer tenant.mu.RUnlock()
 	}
 
-	db.expireIfNeededUnsafe(key)
-	if db.wrongTypeUnsafe(key, TypeZSet) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
 	var z *SortedSet
 	if !db.keyExpiredNowUnsafe(key) {
+		if db.wrongTypeUnsafe(key, TypeZSet) {
+			conn.WriteError(ErrMsgWrongType)
+			return
+		}
 		z, _ = db.zsetVal(key)
 	}
 
-	if spec.hasMember {
+	// rc3 在源键缺失时可能已记下负半径的空结果。保留其删除效果，
+	// 但不能把负值交给按半径倍增的网格精度计算。
+	if spec.byRadius && spec.radius < 0 && z != nil {
+		conn.WriteError(errGeoNegativeRadius)
+		return
+	}
+	// 整个源键缺失时返回空结果。只有源键存在但查不到成员才报错。
+	if spec.hasMember && z != nil {
 		lon, lat, ok := geoMemberPos(z, spec.fromMember)
 		if !ok {
 			conn.WriteError("ERR could not decode requested zset member")
@@ -563,29 +533,19 @@ func (s *Server) runGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 
 	points := finalizeGeoResults(searchInSet(z, spec), spec)
 
-	if !storing {
+	if !spec.hasStore {
 		writeGeoResults(conn, points, spec)
 		return
 	}
-	s.storeGeoResults(conn, tenant, db, points, spec)
+	s.storeGeoResults(conn, tenant, db, db.entries[key], points, spec)
 }
 
 // storeGeoResults 把搜索结果写成目标 zset。
 // 默认 score 是原 geohash，带 STOREDIST 时改成距离（单位与查询单位一致）。
-func (s *Server) storeGeoResults(conn redcon.Conn, tenant *TenantStore, db *RedisDB, points []geoPoint, spec geoSearchSpec) {
+func (s *Server) storeGeoResults(conn redcon.Conn, tenant *TenantStore, db *RedisDB, source *entry, points []geoPoint, spec geoSearchSpec) {
 	dst := spec.storeKey
-	if db.wrongTypeUnsafe(dst, TypeZSet) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-	oldSize := db.estimateKeyMemoryUnsafe(dst)
-
 	if len(points) == 0 {
-		// 与 Redis 一致：结果为空则删除目标，而不是留一个空 zset
-		if _, exists := db.entries[dst]; exists {
-			db.deleteKeyUnsafe(dst)
-		}
-		conn.WriteInt(0)
+		db.storeEmptyUnsafe(conn, dst)
 		return
 	}
 
@@ -598,29 +558,35 @@ func (s *Server) storeGeoResults(conn redcon.Conn, tenant *TenantStore, db *Redi
 		z.Add(p.member, score)
 	}
 
-	if _, exists := db.entries[dst]; exists {
-		db.deleteKeyUnsafe(dst)
-		oldSize = 0 // deleteKeyUnsafe 已经退过账
+	// rc3 把空目标当成只读，且 STOREDIST 后的 STORE 仍存距离。
+	// 仅这些有歧义的写入保存整值，常规查询仍使用短命令日志。
+	var payload []byte
+	if s.aof.Load() != nil && (dst == "" || spec.storeSnapshot) {
+		var err error
+		payload, err = encodeDump(dumpPayload{Type: TypeZSet.String(), ZSet: z.ToMap()})
+		if err != nil {
+			conn.WriteError("ERR failed to serialize geo result")
+			return
+		}
 	}
-	db.setKeyTypeUnsafe(dst, TypeZSet).obj = z
-	newSize := db.estimateKeyMemoryUnsafe(dst)
-	if !tenant.hasRoomUnsafe(newSize - keyBaseSize(dst) - oldSize) {
-		db.deleteKeyUnsafe(dst)
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.replaceValueUnsafe(conn, dst, TypeZSet, z, 0, source) {
 		return
 	}
-	tenant.usedBytes += newSize - keyBaseSize(dst)
-	conn.WriteInt(len(points))
+	if payload != nil {
+		recordEffect(conn, "RESTORE", []string{dst, "0", string(payload), "REPLACE"})
+	}
+	tenant.blocking.signalReady(db.index, dst, z.Len())
+	conn.WriteInt(z.Len())
 }
 
 // cmdGeoSearch 处理 GEOSEARCH key <FROMMEMBER m | FROMLONLAT lon lat>
 // <BYRADIUS r unit | BYBOX w h unit> [ASC|DESC] [COUNT n [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]
 func (s *Server) cmdGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) < 4 {
+	if !commandTable["GEOSEARCH"].checkArity(len(args)) {
 		conn.WriteError(errWrongArgs("GEOSEARCH"))
 		return
 	}
-	spec, errMsg := parseGeoSearchArgs(args[1:], false, true)
+	spec, errMsg := newGeoParser(conn).parseGeoSearchArgs(args[1:], "GEOSEARCH")
 	if errMsg != "" {
 		conn.WriteError(errMsg)
 		return
@@ -630,20 +596,23 @@ func (s *Server) cmdGeoSearch(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 
 // cmdGeoSearchStore 处理 GEOSEARCHSTORE dest src ... [STOREDIST]
 func (s *Server) cmdGeoSearchStore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) < 5 {
+	if !commandTable["GEOSEARCHSTORE"].checkArity(len(args)) {
 		conn.WriteError(errWrongArgs("GEOSEARCHSTORE"))
 		return
 	}
-	spec, errMsg := parseGeoSearchArgs(args[2:], true, true)
+	spec, errMsg := newGeoParser(conn).parseGeoSearchArgs(args[2:], "GEOSEARCHSTORE")
 	if errMsg != "" {
 		conn.WriteError(errMsg)
 		return
 	}
 	if spec.withCoord || spec.withDist || spec.withHash {
-		conn.WriteError(errMsgSyntax)
+		conn.WriteError("ERR GEOSEARCHSTORE is not compatible with WITHDIST, WITHHASH and WITHCOORD options")
 		return
 	}
-	spec.storeKey = args[0]
+	if args[0] == "" && newGeoParser(conn).replay {
+		return // 旧版记录的空目标查询没有写效果。
+	}
+	spec.hasStore, spec.storeKey = true, args[0]
 	s.runGeoSearch(conn, tenant, db, args[1], spec)
 }
 
@@ -653,48 +622,34 @@ func (s *Server) cmdGeoSearchStore(conn redcon.Conn, tenant *TenantStore, db *Re
 func (s *Server) cmdGeoRadius(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string,
 	byMember, readOnly bool, name string) {
 
-	minArgs := 4
+	minArgs := 5
 	if byMember {
-		minArgs = 3
+		minArgs = 4
 	}
 	if len(args) < minArgs {
 		conn.WriteError(errWrongArgs(name))
 		return
 	}
 
-	spec := geoSearchSpec{count: -1, unitToMeters: 1, byRadius: true}
-	var rest []string
+	parser := newGeoParser(conn)
+	spec := geoSearchSpec{count: -1, byRadius: true}
 	if byMember {
 		spec.fromMember, spec.hasMember = args[1], true
-		r, err := strconv.ParseFloat(args[2], 64)
-		if err != nil {
-			conn.WriteError(errMsgNotFloat)
-			return
-		}
-		f, ok := parseGeoUnit(args[3])
-		if !ok {
-			conn.WriteError(errMsgGeoBadUnit)
-			return
-		}
-		spec.radius, spec.unitToMeters = r*f, f
-		rest = args[4:]
 	} else {
-		lon, err1 := strconv.ParseFloat(args[1], 64)
-		lat, err2 := strconv.ParseFloat(args[2], 64)
-		r, err3 := strconv.ParseFloat(args[3], 64)
-		if err1 != nil || err2 != nil || err3 != nil {
-			conn.WriteError(errMsgNotFloat)
-			return
-		}
-		f, ok := parseGeoUnit(args[4])
-		if !ok {
-			conn.WriteError(errMsgGeoBadUnit)
+		lon, lat, msg := parser.coordinates(args[1], args[2])
+		if msg != "" {
+			conn.WriteError(msg)
 			return
 		}
 		spec.lon, spec.lat = lon, lat
-		spec.radius, spec.unitToMeters = r*f, f
-		rest = args[5:]
 	}
+	radius, unit, msg := parser.radius(args[minArgs-2], args[minArgs-1])
+	if msg != "" {
+		conn.WriteError(msg)
+		return
+	}
+	spec.radius, spec.unitToMeters = radius, unit
+	rest := args[minArgs:]
 
 	// GEORADIUS 的 STORE/STOREDIST 各自带一个 key 参数，与 GEOSEARCH 不同，
 	// 因此这段选项解析不能复用 parseGeoSearchArgs
@@ -730,19 +685,17 @@ func (s *Server) cmdGeoRadius(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 				spec.any = true
 				i++
 			}
-		case !readOnly && equalsIgnoreCase(rest[i], "STORE"):
+		case !readOnly && (equalsIgnoreCase(rest[i], "STORE") || equalsIgnoreCase(rest[i], "STOREDIST")):
 			if i+1 >= len(rest) {
 				conn.WriteError(errMsgSyntax)
 				return
 			}
-			spec.storeKey = rest[i+1]
-			i++
-		case !readOnly && equalsIgnoreCase(rest[i], "STOREDIST"):
-			if i+1 >= len(rest) {
-				conn.WriteError(errMsgSyntax)
-				return
+			dist := equalsIgnoreCase(rest[i], "STOREDIST")
+			if spec.storeDist && !dist {
+				spec.storeSnapshot = true
+				dist = parser.replay
 			}
-			spec.storeKey, spec.storeDist = rest[i+1], true
+			spec.hasStore, spec.storeKey, spec.storeDist = true, rest[i+1], dist
 			i++
 		default:
 			conn.WriteError(errMsgSyntax)
@@ -750,7 +703,10 @@ func (s *Server) cmdGeoRadius(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		}
 	}
 
-	if spec.storeKey != "" && (spec.withCoord || spec.withDist || spec.withHash) {
+	if parser.replay && spec.storeKey == "" {
+		return // 旧版也可能把成员名 STORE 误判为写命令并记入日志。
+	}
+	if spec.hasStore && (spec.withCoord || spec.withDist || spec.withHash) {
 		conn.WriteError("ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options")
 		return
 	}

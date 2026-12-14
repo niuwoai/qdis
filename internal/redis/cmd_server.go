@@ -38,16 +38,17 @@ var infoSections = []infoSection{
 		writeInfoField(b, "uptime_in_days", strconv.FormatInt(int64(time.Since(serverStartedAt).Hours()/24), 10))
 	}},
 	{"Clients", func(s *Server, tenant *TenantStore, b *strings.Builder) {
-		writeInfoField(b, "connected_clients", strconv.Itoa(connectionCount()))
+		writeInfoField(b, "connected_clients", strconv.Itoa(tenant.ConnectedClients()))
 		writeInfoField(b, "blocked_clients", strconv.Itoa(tenant.blocking.waiterCount()))
 	}},
 	{"Memory", func(s *Server, tenant *TenantStore, b *strings.Builder) {
-		used, limit := tenant.GetUsedBytes(), tenant.GetMemoryLimit()
+		cfg := tenant.Config()
+		used, limit := tenant.GetUsedBytes(), cfg.Memory
 		writeInfoField(b, "used_memory", strconv.FormatInt(used, 10))
 		writeInfoField(b, "used_memory_human", humanBytes(used))
 		writeInfoField(b, "maxmemory", strconv.FormatInt(limit, 10))
 		writeInfoField(b, "maxmemory_human", humanBytes(limit))
-		writeInfoField(b, "maxmemory_policy", tenant.EvictionPolicy().String())
+		writeInfoField(b, "maxmemory_policy", cfg.Policy.String())
 		if limit > 0 {
 			// 配额使用率：容量告警直接用这一项，不必自己算
 			writeInfoField(b, "used_memory_ratio",
@@ -55,16 +56,23 @@ var infoSections = []infoSection{
 		}
 	}},
 	{"Persistence", func(s *Server, tenant *TenantStore, b *strings.Builder) {
-		writeInfoField(b, "aof_enabled", boolField(s.aof != nil))
+		writeInfoField(b, "aof_enabled", boolField(s.aof.Load() != nil))
 	}},
 	{"Stats", func(s *Server, tenant *TenantStore, b *strings.Builder) {
-		writeInfoField(b, "instantaneous_ops_per_sec", strconv.Itoa(tenant.GetCurrentQPS()))
+		cfg := tenant.Config()
+		st := tenant.RequestStats()
+		writeInfoField(b, "instantaneous_ops_per_sec", strconv.Itoa(tenant.RequestQPS()))
+		writeInfoField(b, "requests_received", strconv.FormatUint(st.Received, 10))
+		writeInfoField(b, "requests_succeeded", strconv.FormatUint(st.Succeeded, 10))
+		writeInfoField(b, "requests_failed", strconv.FormatUint(st.Failed, 10))
+		writeInfoField(b, "requests_rate_limited", strconv.FormatUint(st.Limited, 10))
+
 		// 过期与淘汰分开统计：前者是业务预期内的，后者是配额不足的信号，
 		// 混在一起会掩盖真正需要扩容的情况
 		writeInfoField(b, "expired_keys", strconv.FormatInt(tenant.ExpiredKeys(), 10))
 		writeInfoField(b, "evicted_keys", strconv.FormatInt(tenant.EvictedKeys(), 10))
-		writeInfoField(b, "qps_limit", strconv.Itoa(tenant.GetQPSLimit()))
-		writeInfoField(b, "tps_limit", strconv.Itoa(tenant.GetTPSLimit()))
+		writeInfoField(b, "qps_limit", strconv.Itoa(cfg.QPS))
+		writeInfoField(b, "tps_limit", strconv.Itoa(cfg.TPS))
 	}},
 	{"Replication", func(s *Server, tenant *TenantStore, b *strings.Builder) {
 		writeInfoField(b, "role", roleName())

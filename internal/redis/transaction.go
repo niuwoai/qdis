@@ -16,8 +16,7 @@ type watchKey struct {
 // queuedCommand 是 MULTI 期间排队的一条命令。
 //
 // 这里不固化逻辑库编号：Redis 允许事务里出现 SELECT，且它要对后续命令生效。
-// 执行时按连接的当前 selectedDB 取库，队列中的 SELECT 由 routeCommand
-// 正常执行并改写连接状态，后面的命令自然就落到新库上。
+// EXEC 按连接的当前 selectedDB 逐条取库，只有成功执行 SELECT 才切换库。
 type queuedCommand struct {
 	name string
 	args []string
@@ -34,8 +33,9 @@ type txState struct {
 
 	// dirty 由写命令一侧置位，因此必须是原子量：置位方持有的是
 	// watchRegistry 的锁，而读取方（EXEC）持有的是租户的事务屏障锁。
-	dirty    atomic.Bool
-	watching []watchKey
+	dirty atomic.Bool
+	// 以首次 WATCH 时的逻辑存在性为准。重复 WATCH 不能刷新已过期键的基线。
+	watching map[watchKey]bool
 }
 
 // watchRegistry 维护「被监视的 key → 监视它的连接」的反向索引。
@@ -52,20 +52,31 @@ type watchRegistry struct {
 	active atomic.Int32
 }
 
-// watch 登记监视关系。
+// watch 登记已知存在的键。业务连接通过 watchKeys 同步记录键的可见性。
 func (r *watchRegistry) watch(state *txState, db int, keys []string) {
+	r.watchKeys(state, db, keys, nil)
+}
+
+// watchKeys 的调用方已持有租户数据锁。锁顺序与过期、淘汰一致。
+func (r *watchRegistry) watchKeys(state *txState, index int, keys []string, db *RedisDB) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.watchers == nil {
 		r.watchers = make(map[watchKey]map[*txState]struct{})
 	}
+	if state.watching == nil {
+		state.watching = make(map[watchKey]bool, len(keys))
+	}
 	for _, key := range keys {
-		wk := watchKey{db: db, key: key}
+		wk := watchKey{db: index, key: key}
+		if _, watched := state.watching[wk]; watched {
+			continue
+		}
 		if r.watchers[wk] == nil {
 			r.watchers[wk] = make(map[*txState]struct{})
 		}
 		r.watchers[wk][state] = struct{}{}
-		state.watching = append(state.watching, wk)
+		state.watching[wk] = db == nil || (db.entries[key] != nil && !db.keyExpiredNowUnsafe(key))
 		r.active.Add(1)
 	}
 }
@@ -78,7 +89,7 @@ func (r *watchRegistry) unwatchAll(state *txState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.active.Add(-int32(len(state.watching)))
-	for _, wk := range state.watching {
+	for wk := range state.watching {
 		if set, ok := r.watchers[wk]; ok {
 			delete(set, state)
 			if len(set) == 0 {
@@ -87,6 +98,19 @@ func (r *watchRegistry) unwatchAll(state *txState) {
 		}
 	}
 	state.watching = nil
+}
+
+// touchWrite 使用确定性写效果的键集合，例如 DEL 命中的子集、LMPOP 实际命中的列表。
+func (r *watchRegistry) touchWrite(db int, spec commandSpec, args []string, effect string, effectArgs []string) {
+	if effect == effectNoop || effect == streamEffectCommand || r.active.Load() == 0 {
+		return
+	}
+	if effect != "" {
+		if effective, ok := lookupCommand(effect); ok {
+			spec, args = effective, effectArgs
+		}
+	}
+	r.touch(db, spec.affectedKeys(args))
 }
 
 // touch 标记这些 key 已被改动，让所有监视它们的事务作废。
@@ -106,17 +130,24 @@ func (r *watchRegistry) touch(db int, keys []string) {
 	}
 }
 
-// touchAll 让全部在监视的事务作废（FLUSHDB/FLUSHALL 用：受影响的 key
-// 无法从命令参数列出）。
-func (r *watchRegistry) touchAll() {
+// 清库只改变监视时存在的键。缺失键若被创建，写入时已由 touch 通知。
+func (r *watchRegistry) touchDB(index int) { r.touchFlushed(&index) }
+func (r *watchRegistry) touchAll()         { r.touchFlushed(nil) }
+
+func (r *watchRegistry) touchFlushed(index *int) {
 	if r.active.Load() == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, set := range r.watchers {
+	for wk, set := range r.watchers {
+		if index != nil && wk.db != *index {
+			continue
+		}
 		for state := range set {
-			state.dirty.Store(true)
+			if state.watching[wk] {
+				state.dirty.Store(true)
+			}
 		}
 	}
 }
@@ -183,6 +214,11 @@ func (s *Server) queueCommand(conn redcon.Conn, tx *txState, command string, arg
 		conn.WriteError(errWrongArgs(command))
 		return
 	}
+	if ReplicaMode.Load() && spec.isWriteWith(args) {
+		tx.queueErr = true
+		conn.WriteError(errReplicaReadOnly)
+		return
+	}
 	// 订阅相关命令会改变连接自身的模式，放进事务里没有意义也不安全
 	switch command {
 	case "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE":
@@ -230,8 +266,45 @@ func (s *Server) cmdWatch(conn redcon.Conn, tenant *TenantStore, tx *txState, db
 		conn.WriteError(errWrongArgs("WATCH"))
 		return
 	}
-	tenant.watch.watch(tx, dbIndex, args)
+	// 普通命令可能在释放数据锁后才发出变更通知。登记时持有屏障写锁，
+	// 保证前一条写的通知已结束，也避免在另一个 EXEC 的两条命令之间登记。
+	tenant.txMu.Lock()
+	defer tenant.txMu.Unlock()
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+	db := tenant.GetDB(dbIndex)
+	if !ReplicaMode.Load() {
+		// 先清理已过期的键，使此前的监视失效。本次 WATCH 从缺失状态开始。
+		// 副本还可能回放过期前的历史命令，不能在这里删除原值。
+		for _, key := range args {
+			db.expireIfNeededUnsafe(key)
+		}
+		if tenant.writeStorageError(conn) {
+			return
+		}
+	}
+	tenant.watch.watchKeys(tx, dbIndex, args, db)
 	conn.WriteString("OK")
+}
+
+// watchesChanged 在 EXEC 已经独占事务屏障时复核每个原库中的键。
+// 即使没有命令读过到期键、后台也尚未回收，逻辑存在性仍会发生变化。
+func (tx *txState) watchesChanged(tenant *TenantStore) bool {
+	if tx.dirty.Load() {
+		return true
+	}
+	if len(tx.watching) == 0 {
+		return false
+	}
+	tenant.mu.RLock()
+	defer tenant.mu.RUnlock()
+	for wk, existed := range tx.watching {
+		db := tenant.GetDB(wk.db)
+		if present := db.entries[wk.key] != nil && !db.keyExpiredNowUnsafe(wk.key); present != existed {
+			return true
+		}
+	}
+	return false
 }
 
 // cmdUnwatch 处理 UNWATCH 命令
@@ -261,25 +334,30 @@ func (s *Server) cmdExec(conn redcon.Conn, tenant *TenantStore, tx *txState) {
 	tenant.txMu.Lock()
 	defer tenant.txMu.Unlock()
 
-	if tx.dirty.Load() {
-		// 被监视的 key 在 WATCH 之后被改动过，事务作废
+	if tx.watchesChanged(tenant) {
 		conn.WriteNull()
 		return
 	}
 
-	// 整批命令在 AOF 中应当连续出现，这里一次性持有 AOF 的顺序锁
-	if s.aof != nil {
-		s.aof.RLock()
-		defer s.aof.RUnlock()
-		tenant.aofMu.Lock()
-		defer tenant.aofMu.Unlock()
+	// 写事务的回复与整批效果一起提交，不能先把数组头发给客户端。
+	execute := func(reply redcon.Conn) {
+		reply.WriteArray(len(tx.queued))
+		for _, qc := range tx.queued {
+			s.execQueued(reply, tenant, getSelectedDB(reply), qc)
+		}
 	}
-
-	conn.WriteArray(len(tx.queued))
 	for _, qc := range tx.queued {
-		// 每条都重新取当前库：队列里可能有 SELECT
-		s.execQueued(conn, tenant, getSelectedDB(conn), qc)
+		if isWriteCommand(qc.name, qc.args) {
+			// 入队后可能已经切换角色，必须在执行第一条 SELECT 或写入前拒绝整批。
+			if ReplicaMode.Load() {
+				conn.WriteError(errReplicaReadOnly)
+				return
+			}
+			s.withWriteReply(conn, tenant, execute)
+			return
+		}
 	}
+	execute(conn)
 }
 
 // execQueued 执行事务中的一条命令并处理其副作用。
@@ -291,31 +369,31 @@ func (s *Server) execQueued(conn redcon.Conn, tenant *TenantStore, dbIndex int, 
 		}
 	}
 
+	switch qc.name {
+	case "SELECT":
+		s.cmdSelect(conn, qc.args)
+		return
+	case "PING":
+		s.cmdPing(conn, qc.args)
+		return
+	}
 	tracked := &trackingConn{Conn: conn}
+	if s.aof.Load() != nil && isWriteCommand(qc.name, qc.args) {
+		tenant.journal.startCommand()
+	}
 	s.routeCommand(tracked, tenant, tenant.GetDB(dbIndex), qc.name, qc.args)
 	if tracked.hadError {
 		return
 	}
 
-	if s.aof != nil && isPersistentWriteCommand(qc.name, qc.args) && tracked.effCmd != effectNoop {
-		s.appendEvictions(tenant)
-		aofCmd, aofArgs := normalizeForAOF(qc.name, qc.args)
-		if tracked.effCmd != "" {
-			aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
-		}
-		if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, aofCmd, aofArgs); err != nil {
-			logAOFFailure(tenant.InstanceID, aofCmd, err)
-		}
+	s.stageWrite(tenant, dbIndex, qc.name, qc.args, tracked.effCmd, tracked.effArgs)
+	// 阻塞命令和脚本由实际写入路径通知。
+	if spec, ok := lookupCommand(qc.name); ok && spec.isWriteWith(qc.args) && !isBlockingCommand(qc.name) && !isScriptCommand(qc.name) {
+		tenant.watch.touchWrite(dbIndex, spec, qc.args, tracked.effCmd, tracked.effArgs)
 	}
-	s.invalidateWatchers(tenant, dbIndex, qc.name, qc.args)
 }
 
-// invalidateWatchers 在写命令成功后让监视相关 key 的事务作废。
-//
-// 判定按命令声明的 key 位置来做，比在每个命令实现里插桩可靠：
-// 少插一处就是一个静默的正确性漏洞。代价是有可能过度失效——例如
-// `SET k v NX` 未满足条件时并没有真的改动 k，但仍会让监视 k 的事务作废。
-// 过度失效只会让客户端多重试一次，方向是安全的。
+// invalidateWatchers 在写命令生效后让监视相关 key 的事务作废。
 func (s *Server) invalidateWatchers(tenant *TenantStore, dbIndex int, command string, args []string) {
 	spec, ok := lookupCommand(command)
 	if !ok || !spec.isWriteWith(args) {

@@ -34,23 +34,26 @@ const (
 	longOrderKeyOverheadBytes = 32
 	// ttlOverheadBytes 是 db.ttl 中一条过期记录的成本
 	ttlOverheadBytes = 40
+	// 集合从只有字典改为另带顺序表和反向位置表。按 64 位 string 槽及
+	// 位置表的摊销开销补足原估算；名字的 backing 与字典复用，不另计字节。
+	scanMemberOverheadBytes = 32
 	// hashFieldOverheadBytes 是 hash 中一个字段的成本，不含字段名与值的字节
-	hashFieldOverheadBytes = 72
+	hashFieldOverheadBytes = 72 + scanMemberOverheadBytes
 	// listElementOverheadBytes 是列表中一个元素的成本（环形缓冲的一个槽位）
 	listElementOverheadBytes = 24
 	// setMemberOverheadBytes 是集合中一个成员的成本
 	setMemberOverheadBytes = 56
 	// zsetMemberOverheadBytes 是有序集合中一个成员的成本，含 btree 索引那一份
-	zsetMemberOverheadBytes = 112
+	zsetMemberOverheadBytes = 112 + scanMemberOverheadBytes
 	// streamEntryOverheadBytes 是 Stream 中一个条目的成本。
 	// 字段从 map[string]string 改成扁平的 []string 后这个数大幅下降——
 	// 原来的 384 里绝大部分是那个 map 的桶开销。按 TestMeasureMemoryOverhead
 	// 实测的每条 ~90B 标定。
 	streamEntryOverheadBytes = 80
-	// streamPendingOverheadBytes 是 PEL 中一条待确认记录的成本。
-	// 消费组必须计量：一个长期不 ACK 的消费者会让 PEL 一直涨，
-	// 不算进配额的话租户内存会被悄悄突破。
-	streamPendingOverheadBytes = 120
+	// 消费组包含游标、消费者表和组级 PEL。
+	streamGroupOverheadBytes = 80
+	// 待确认记录同时出现在组和消费者的索引中，预留两份有序索引成本。
+	streamPendingOverheadBytes = 120 + 2*32
 	// streamConsumerOverheadBytes 是一个消费者自身的固定成本
 	streamConsumerOverheadBytes = 200
 	// scoreBytes 是有序集合分值（float64）占用的字节
@@ -131,14 +134,23 @@ func decimalLen(v uint64) int {
 	return n
 }
 
-// streamGroupSize 是消费组状态的成本：PEL 条目与消费者各自的固定开销。
-// 消费组能把内存吃掉不少——一个长期不 ACK 的消费者会让 PEL 一直涨，
-// 不计量的话租户配额会被悄悄突破。
+func streamGroupBaseSize(name string) int64 {
+	return int64(len(name)) + streamGroupOverheadBytes
+}
+
+func streamConsumerSize(name string) int64 {
+	return int64(len(name)) + streamConsumerOverheadBytes
+}
+
+func streamPendingSize(count int) int64 {
+	return int64(count) * streamPendingOverheadBytes
+}
+
+// streamGroupSize 与命令增量计量共用同一口径，整组删除与快照恢复时使用。
 func streamGroupSize(g *StreamGroup) int64 {
-	size := int64(len(g.Name)) + streamEntryOverheadBytes
-	size += int64(len(g.Pending)) * streamPendingOverheadBytes
+	size := streamGroupBaseSize(g.Name) + streamPendingSize(len(g.Pending))
 	for name := range g.Consumers {
-		size += int64(len(name)) + streamConsumerOverheadBytes
+		size += streamConsumerSize(name)
 	}
 	return size
 }
@@ -162,9 +174,15 @@ func hashTotalSize(hash map[string]string) int64 {
 	return size
 }
 
+// 小集合的字典没有值，原有单成员估算已能容纳顺序槽。超过线性定位上限
+// 后为反向位置表按增量计费，避免在阈值上一次收取整表的创建成本。
+func setScanOverhead(count int) int64 {
+	return int64(max(0, count-linearScanIndexLimit)) * scanMemberOverheadBytes
+}
+
 // setTotalSize 是整个集合的成本（不含 key 本身）。
 func setTotalSize(set map[string]struct{}) int64 {
-	var size int64
+	size := setScanOverhead(len(set))
 	for member := range set {
 		size += setMemberSize(member)
 	}

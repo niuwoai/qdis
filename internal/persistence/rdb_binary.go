@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"hash"
@@ -12,7 +13,9 @@ import (
 )
 
 const (
-	rdbBinaryVersion uint16 = 3
+	rdbBinaryVersion        uint16 = 3
+	rdbFlagAOFBase          uint16 = 1
+	rdbGenerationNonceBytes        = 16
 
 	rdbBinaryTenantRecord byte = 0x01
 	rdbBinaryEndRecord    byte = 0xff
@@ -31,7 +34,7 @@ var (
 	errShortRDBWrite = fmt.Errorf("short RDB write")
 )
 
-// writeSnapshot 写入 v2 二进制记录流。
+// writeSnapshot 写入 v3 二进制记录流。
 //
 // 格式使用长度前缀保存原始字节，因此 key/value、集合成员、Stream 字段等
 // Redis 字符串都不经过 UTF-8 转码。租户用 record tag 逐个输出而不是预写总数，
@@ -41,8 +44,20 @@ func (r *RDB) writeSnapshot(out io.Writer) error {
 	writer := newBinarySnapshotWriter(out)
 	writer.bytes(rdbBinaryMagic[:])
 	writer.uint16(rdbBinaryVersion)
-	writer.uint16(0) // flags，留给后续格式扩展
-	writer.int64UnixNano()
+	if r.snapshotAt == 0 {
+		writer.uint16(0)
+		writer.int64UnixNano()
+	} else {
+		// 世代号是整份 RDB 的 SHA-256。随机数使相同内容、相同时钟精度的
+		// 两次切换也不会共用世代号，并与时间戳一起受文件校验和保护。
+		var nonce [rdbGenerationNonceBytes]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return fmt.Errorf("generate snapshot nonce: %w", err)
+		}
+		writer.uint16(rdbFlagAOFBase)
+		writer.int64(r.snapshotAt)
+		writer.bytes(nonce[:])
+	}
 
 	tenantIDs := r.manager.ListTenants()
 	sort.Strings(tenantIDs)
@@ -50,6 +65,9 @@ func (r *RDB) writeSnapshot(out io.Writer) error {
 		snapshot := r.collectTenantWriteSnapshot(instanceID)
 		if snapshot == nil {
 			continue
+		}
+		if snapshot.readErr != nil {
+			return snapshot.readErr
 		}
 		writer.byte(rdbBinaryTenantRecord)
 		writer.tenant(snapshot)

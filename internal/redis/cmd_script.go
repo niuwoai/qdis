@@ -48,8 +48,7 @@ func (s *Server) cmdEval(conn redcon.Conn, tenant *TenantStore, db *RedisDB, dbI
 	}
 	// 与 Redis 一致：EVAL 执行过的脚本自动进缓存，之后可以直接 EVALSHA。
 	// 编译产物挂在缓存条目上，同一份源码第二次 EVAL 就不用再解析编译了。
-	sha := tenant.scripts.put(args[0])
-	script, _ := tenant.scripts.entry(sha)
+	sha, script := tenant.scripts.putEntry(args[0])
 	s.execScript(conn, tenant, db, dbIndex, script, sha, keys, argv, readOnly)
 }
 

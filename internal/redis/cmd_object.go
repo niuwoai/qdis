@@ -84,7 +84,7 @@ func objectEncodingUnsafe(db *RedisDB, key string) (string, bool) {
 		return "listpack", true
 
 	case TypeSet:
-		m := e.obj.(map[string]struct{})
+		m := e.setIndex().dict
 		allInt := true
 		tooLong := false
 		for member := range m {
@@ -105,7 +105,7 @@ func objectEncodingUnsafe(db *RedisDB, key string) (string, bool) {
 		}
 
 	case TypeHash:
-		m := e.obj.(map[string]string)
+		m := e.hashIndex().dict
 		if len(m) > hashMaxListpackEntries {
 			return "hashtable", true
 		}

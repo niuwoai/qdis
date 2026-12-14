@@ -1,14 +1,20 @@
 package api
 
 import (
+	"context"
+	"crypto/rand"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"qlite-redis/config"
 	"qlite-redis/internal/logger"
 	"qlite-redis/internal/persistence"
 	"qlite-redis/internal/redis"
+	"qlite-redis/internal/repl"
 )
 
 // Server REST API 服务器
@@ -18,17 +24,25 @@ type Server struct {
 	manager         *redis.TenantManager
 	redisPort       string
 	persistencePath string
+	statusAOFPath   string
 	version         string
 	server          *http.Server
-	aof             *persistence.AOF
+	cancel          context.CancelFunc
+	aof             atomic.Pointer[persistence.AOF]
 	rdb             *persistence.RDB
-	promote         func() error // 从节点转主回调，仅从节点模式注入
-	replicaStatus   func() any   // 从节点复制状态快照，仅从节点模式注入
+	sourceID        string
+	handlersMu      sync.RWMutex
+	bootstrapMu     sync.Mutex
+	promoteMu       sync.Mutex
+	stopping        atomic.Bool
+	promote         func() error
+	replicaStatus   func() repl.Status
 }
 
 // NewServer 创建 REST API 服务器
 func NewServer(addr, token string, manager *redis.TenantManager, redisPort string, persistencePath string) *Server {
-	return &Server{
+	s := &Server{
+		sourceID:        rand.Text(),
 		addr:            addr,
 		token:           token,
 		manager:         manager,
@@ -36,11 +50,21 @@ func NewServer(addr, token string, manager *redis.TenantManager, redisPort strin
 		persistencePath: persistencePath,
 		version:         config.Version,
 	}
+	s.server = s.newHTTPServer()
+	return s
 }
 
-// SetAOF 设置 AOF 追加日志。
+// SetStatusAOFPath 在 Serve 前设置仅供状态采集使用的路径，未打开日志时仍可检查容量。
+func (s *Server) SetStatusAOFPath(path string) { s.statusAOFPath = path }
+
+// SetAOF 在首次启动或升主成功时发布日志。解除只读必须晚于发布。
 func (s *Server) SetAOF(aof *persistence.AOF) {
-	s.aof = aof
+	s.aof.Store(aof)
+}
+
+// AOF 返回当前已发布的日志，供关停和角色查询使用。
+func (s *Server) AOF() *persistence.AOF {
+	return s.aof.Load()
 }
 
 // SetPromote 注入从节点转主的回调（仅从节点模式设置）。
@@ -49,7 +73,7 @@ func (s *Server) SetPromote(fn func() error) {
 }
 
 // SetReplicaStatus 注入从节点复制状态查询（仅从节点模式设置）。
-func (s *Server) SetReplicaStatus(fn func() any) {
+func (s *Server) SetReplicaStatus(fn func() repl.Status) {
 	s.replicaStatus = fn
 }
 
@@ -68,6 +92,7 @@ var longRunningEndpoints = map[string]bool{
 	"/api/v1/aof/rewrite":           true,
 	"/api/v1/replication/bootstrap": true,
 	"/api/v1/replication/stream":    true,
+	"/api/v1/replication/promote":   true,
 }
 
 // clearWriteDeadline 摘掉本次响应的写超时。
@@ -76,15 +101,40 @@ func clearWriteDeadline(w http.ResponseWriter) error {
 	return http.NewResponseController(w).SetWriteDeadline(time.Time{})
 }
 
-// Start 启动服务器
-func (s *Server) Start() error {
-	handlers := NewHandlers(s.manager, s.redisPort, s.persistencePath)
-	handlers.SetAOF(s.aof)
-	handlers.SetRDB(s.rdb)
-	mux := http.NewServeMux()
+// 只有经过完整引导并追平的在线从库才能接流量。存活检查独立于存储和上游状态。
+func (s *Server) ready() bool {
+	if s.stopping.Load() || s.manager.StorageError() != nil {
+		return false
+	}
+	if redis.ReplicaMode.Load() {
+		if s.replicaStatus == nil {
+			return false
+		}
+		st := s.replicaStatus()
+		return st.Linked && st.Synchronized
+	}
+	aof := s.AOF()
+	return aof == nil || aof.HealthError() == nil
+}
 
-	// 健康检查不需要认证（仍需限速）
-	mux.HandleFunc("/api/v1/health", handlers.Health)
+func (s *Server) newHTTPServer() *http.Server {
+	mux := http.NewServeMux()
+	probes := NewHandlers(s.manager, s.redisPort, s.persistencePath)
+	mux.HandleFunc("/api/v1/live", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && !s.ready() {
+			writeJSONError(w, http.StatusServiceUnavailable, "not ready")
+			return
+		}
+		probes.Health(w, r)
+	})
 
 	// 其他接口需要认证
 	apiHandler := AuthMiddleware(s.token)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +143,15 @@ func (s *Server) Start() error {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
 		path := r.URL.Path
+		// 先读角色再取日志指针。否则跨越升主的请求可能拿旧的 nil 日志执行写入。
+		if redis.ReplicaMode.Load() && r.Method != http.MethodGet &&
+			(path == "/api/v1/tenants" || strings.HasPrefix(path, "/api/v1/tenants/")) {
+			writeJSONError(w, http.StatusForbidden, "READONLY replica cannot modify tenants")
+			return
+		}
+		handlers := NewHandlers(s.manager, s.redisPort, s.persistencePath)
+		handlers.SetAOF(s.AOF())
+		handlers.SetRDB(s.rdb)
 
 		// 快照导出、rewrite、引导、复制流的耗时由数据量决定，不由代码决定。
 		// 让它们受 WriteTimeout 约束等于给「数据集多大算正常」定了个隐藏上限，
@@ -102,10 +161,15 @@ func (s *Server) Start() error {
 		}
 
 		if path == "/api/v1/status" && r.Method == http.MethodGet {
+			handlers.statusAOFPath = s.statusAOFPath
 			handlers.Status(w, r)
 			return
 		}
 		if path == "/api/v1/rdb/export" && r.Method == http.MethodGet {
+			if r.URL.Query().Has("epoch") || r.Header.Get(repl.SourceHeader) != "" {
+				s.handleReplicationExport(w, r)
+				return
+			}
 			handlers.ExportRDB(w, r)
 			return
 		}
@@ -152,31 +216,55 @@ func (s *Server) Start() error {
 		}
 	}))
 
-	mux.Handle("/api/v1/", apiHandler)
+	// 业务限流不能使存活探针返回 429 而触发无谓的容器重启。
+	mux.Handle("/api/v1/", RateLimitMiddleware(apiHandler))
 
 	// 版本号 + 限速 + 请求日志（便于收集与审计）
 	versionHeader := func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.handlersMu.RLock()
+			defer s.handlersMu.RUnlock()
 			w.Header().Set("X-QLite-Version", s.version)
+			if s.stopping.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			h.ServeHTTP(w, r)
 		})
 	}
-	s.server = &http.Server{
+	baseCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	return &http.Server{
+		BaseContext:  func(net.Listener) context.Context { return baseCtx },
 		Addr:         s.addr,
-		Handler:      versionHeader(LoggingMiddleware(RateLimitMiddleware(mux))),
+		Handler:      versionHeader(LoggingMiddleware(mux)),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
-
-	logger.Info("Control API server listening", "addr", s.addr)
-	return s.server.ListenAndServe()
 }
 
-// Stop 停止服务器
-func (s *Server) Stop() error {
-	if s.server != nil {
-		return s.server.Close()
+// Start 独立启动控制服务。
+func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
 	}
-	return nil
+	return s.Serve(ln)
+}
+
+// Serve 由主进程在两个端口都绑定成功后调用。
+func (s *Server) Serve(ln net.Listener) error {
+	logger.Info("Control API server listening", "addr", ln.Addr().String())
+	return s.server.Serve(ln)
+}
+
+// Stop 先断开长连接，再等待已有请求（特别是升主）完成，之后才可关闭存储。
+func (s *Server) Stop() error {
+	s.stopping.Store(true)
+	s.cancel()
+	err := s.server.Close()
+	s.handlersMu.Lock()
+	s.handlersMu.Unlock()
+	return err
 }

@@ -14,7 +14,7 @@ func TestInterCardValidatesTypesAfterEmptyKey(t *testing.T) {
 func TestZInterCardMixedSourcesAndLimit(t *testing.T) {
 	_, _, db := benchServer(t)
 	set := map[string]struct{}{"a": {}, "b": {}, "c": {}}
-	db.setKeyTypeUnsafe("set", TypeSet).obj = set
+	db.setKeyTypeUnsafe("set", TypeSet).setObject(set)
 	zset := NewSortedSet()
 	zset.Add("b", 1)
 	zset.Add("c", 2)

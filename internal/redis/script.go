@@ -107,15 +107,20 @@ func newScriptCache() *scriptCache {
 }
 
 func (c *scriptCache) put(body string) string {
+	sha, _ := c.putEntry(body)
+	return sha
+}
+
+// 在同一个临界区内返回条目，SCRIPT FLUSH 不会让在途 EVAL 得到空指针。
+func (c *scriptCache) putEntry(body string) (string, *cachedScript) {
 	sum := sha1.Sum([]byte(body))
 	sha := hex.EncodeToString(sum[:])
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if _, ok := c.scripts[sha]; !ok {
-		// 同一份源码重复 put 时保留原条目，编译产物才不会被丢掉
 		c.scripts[sha] = &cachedScript{body: body}
 	}
-	c.mu.Unlock()
-	return sha
+	return sha, c.scripts[sha]
 }
 
 func (c *scriptCache) get(sha string) (string, bool) {
@@ -378,37 +383,26 @@ func (rt *luaRuntime) execScriptCommand(argv []string) (respValue, string) {
 		return respValue{}, "READONLY You can't write against a read only replica."
 	}
 
+	if ctx.tenant.StorageError() != nil {
+		return respValue{}, errMsgDiskKV
+	}
 	cap := &replyCapture{}
+	if isWrite && ctx.server.aof.Load() != nil {
+		ctx.tenant.journal.startCommand()
+	}
 	ctx.server.routeCommand(cap, ctx.tenant, ctx.db, command, args)
+	if ctx.tenant.StorageError() != nil {
+		return respValue{}, errMsgDiskKV
+	}
 	if cap.errMsg != "" {
 		return respValue{}, cap.errMsg
 	}
 
-	if isWrite {
-		// 副作用逐条落 AOF：从节点看到的是这些具体的写，而不是 EVAL。
-		// 顺序上先落淘汰产生的 DEL，与普通写命令的处理一致。
-		ctx.server.appendScriptEffect(ctx.tenant, ctx.dbIndex, command, args, cap)
-		ctx.tenant.watch.touch(ctx.dbIndex, spec.affectedKeys(args))
+	if isWrite && !isBlockingCommand(command) {
+		ctx.server.stageWrite(ctx.tenant, ctx.dbIndex, command, args, cap.effCmd, cap.effArgs)
+		ctx.tenant.watch.touchWrite(ctx.dbIndex, spec, args, cap.effCmd, cap.effArgs)
 	}
 	return cap.value(), ""
-}
-
-// appendScriptEffect 把脚本内一条写命令的效果写入 AOF/复制流。
-func (s *Server) appendScriptEffect(tenant *TenantStore, dbIndex int, command string, args []string, cap *replyCapture) {
-	if s.aof == nil {
-		return
-	}
-	s.appendEvictions(tenant)
-	if cap.effCmd == effectNoop {
-		return
-	}
-	aofCmd, aofArgs := normalizeForAOF(command, args)
-	if cap.effCmd != "" {
-		aofCmd, aofArgs = cap.effCmd, cap.effArgs
-	}
-	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, aofCmd, aofArgs); err != nil {
-		logAOFFailure(tenant.InstanceID, aofCmd, err)
-	}
 }
 
 // runScript 执行脚本体并把结果写回客户端连接。

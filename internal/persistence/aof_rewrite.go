@@ -2,20 +2,25 @@ package persistence
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"qlite-redis/internal/logger"
 	"qlite-redis/internal/redis"
 )
 
-const rewriteManifestVersion = 1
+const (
+	rewriteManifestVersion      = 1 // 旧事务：AOF 在重写前必然存在
+	boundRewriteManifestVersion = 2
+)
 
 const (
 	// rewriteTailCatchUpTargetBytes 把最终写锁内需要复制的数据约束在一个小窗口。
@@ -26,11 +31,13 @@ const (
 )
 
 type rewriteManifest struct {
-	Version int    `json:"version"`
-	Phase   string `json:"phase"`
-	HadRDB  bool   `json:"had_rdb"`
-	RDBPath string `json:"rdb_path"`
-	AOFPath string `json:"aof_path"`
+	Version    int    `json:"version"`
+	Phase      string `json:"phase"`
+	HadRDB     bool   `json:"had_rdb"`
+	RDBPath    string `json:"rdb_path"`
+	AOFPath    string `json:"aof_path"`
+	HadAOF     bool   `json:"had_aof"`
+	Generation string `json:"generation,omitempty"`
 }
 
 type rewritePaths struct {
@@ -72,13 +79,32 @@ func RecoverAOFRewrite(aofPath, rdbPath string) error {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return fmt.Errorf("decode aof rewrite manifest: %w", err)
 	}
-	if manifest.Version != rewriteManifestVersion || manifest.RDBPath != rdbPath || manifest.AOFPath != aofPath {
-		return fmt.Errorf("invalid aof rewrite manifest")
+	if manifest.RDBPath != rdbPath || manifest.AOFPath != aofPath {
+		return errors.New("invalid aof rewrite manifest paths")
+	}
+	switch manifest.Version {
+	case rewriteManifestVersion:
+		manifest.HadAOF = true
+	case boundRewriteManifestVersion:
+		if manifest.Generation == "" {
+			return errors.New("missing aof rewrite generation")
+		}
+	default:
+		return fmt.Errorf("invalid aof rewrite manifest version %d", manifest.Version)
+	}
+	if err := paths.validate(); err != nil {
+		return err
 	}
 	switch manifest.Phase {
 	case "prepared":
-		return rollbackRewrite(paths, manifest.HadRDB)
+		return rollbackRewrite(paths, manifest)
 	case "committed":
+		// 先验证已提交世代，再删除旧文件；损坏或缺件时保留现场。
+		if manifest.Version == boundRewriteManifestVersion {
+			if err := verifyCommittedPair(paths, manifest.Generation); err != nil {
+				return fmt.Errorf("verify committed AOF rewrite: %w", err)
+			}
+		}
 		return finishCommittedRewrite(paths)
 	default:
 		return fmt.Errorf("invalid aof rewrite phase %q", manifest.Phase)
@@ -88,7 +114,7 @@ func RecoverAOFRewrite(aofPath, rdbPath string) error {
 // Rewrite 把边界前的历史在隔离 manager 中折叠为 RDB，同时让在线写继续追加。
 // 只有“固化边界”和“切换文件”两个短窗口持有 seqMu；GB 级 AOF 的回放、
 // keyspace 重建、RDB 编码与落盘均不阻塞数据命令。
-func (a *AOF) Rewrite(rdb *RDB) error {
+func (a *AOF) Rewrite(rdb *RDB) (result error) {
 	if rdb == nil {
 		return errors.New("rdb is required for aof rewrite")
 	}
@@ -101,19 +127,29 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 	// rewriteMu 仅用于 Close 等待在途 rewrite 收尾；互斥由上面的 CAS 保证。
 	a.rewriteMu.Lock()
 	defer a.rewriteMu.Unlock()
-	if exists, err := pathExists(newRewritePaths(rdb.Path(), a.path).manifest); err != nil {
-		return err
-	} else if exists {
-		return errors.New("unfinished aof rewrite transaction requires recovery before retry")
-	}
-
-	rewriteStartedAt := time.Now()
+	started := time.Now()
+	a.writeMu.Lock()
+	a.rewriteAttempt = started
+	a.writeMu.Unlock()
 	defer func() {
 		a.writeMu.Lock()
-		a.lastRewriteDuration = time.Since(rewriteStartedAt)
+		finished := time.Now()
+		a.lastRewriteDuration = finished.Sub(started)
+		a.rewriteCooldownFrom = finished
+		if result != nil {
+			a.rewriteFailed = finished
+			a.rewriteFailures++
+		} else {
+			a.lastRewriteAt = finished
+		}
 		a.writeMu.Unlock()
 	}()
-	boundary, err := a.captureRewriteBoundary()
+	paths := newRewritePaths(rdb.Path(), a.path)
+	if err := paths.ready(); err != nil {
+		return err
+	}
+	boundary, capturedAt, err := a.captureRewriteBoundary()
+
 	if err != nil {
 		return err
 	}
@@ -121,20 +157,22 @@ func (a *AOF) Rewrite(rdb *RDB) error {
 		a.rewriteBoundaryHook()
 	}
 
-	paths := newRewritePaths(rdb.Path(), a.path)
 	if err := removeRewriteStaging(paths); err != nil {
 		return err
 	}
-	if err := a.foldPrefixToRDB(rdb, paths.newRDB, boundary); err != nil {
-		cleanupRewriteStaging(paths, a.path)
-		return err
-	}
-	newFile, copiedThrough, tailSize, err := a.prepareRewriteTail(paths, boundary)
+	base, err := a.foldPrefixToRDB(paths, boundary, capturedAt)
 	if err != nil {
 		cleanupRewriteStaging(paths, a.path)
 		return err
 	}
-	if err := a.commitRewrite(paths, copiedThrough, tailSize, newFile); err != nil {
+	digest := base.checksum()
+	newFile, copiedThrough, tailSize, err := a.prepareRewriteTail(paths, boundary, digest)
+	if err != nil {
+		cleanupRewriteStaging(paths, a.path)
+		return err
+	}
+	base.TailBytes = tailSize
+	if err := a.commitRewrite(paths, copiedThrough, base, digest, newFile); err != nil {
 		return err
 	}
 	if err := finishCommittedRewrite(paths); err != nil {
@@ -149,26 +187,25 @@ func cleanupRewriteStaging(paths rewritePaths, aofPath string) {
 	}
 }
 
-func (a *AOF) captureRewriteBoundary() (int64, error) {
+func (a *AOF) captureRewriteBoundary() (offset, capturedAt int64, err error) {
 	a.seqMu.Lock()
 	defer a.seqMu.Unlock()
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	if a.file == nil {
-		return 0, errors.New("aof is not open")
+		return 0, 0, errors.New("aof is not open")
 	}
 	if err := a.flushLocked(); err != nil {
-		return 0, fmt.Errorf("flush aof rewrite boundary: %w", err)
+		return 0, 0, fmt.Errorf("flush aof rewrite boundary: %w", err)
 	}
-	// 中间边界只供同一文件上的固定区间读取，不需要在全局顺序锁内 fsync。
-	// 最终提交会同时同步源 AOF 与新 AOF，崩溃发生在提交前时仍使用旧文件对。
-	return a.written, nil
+	// 时间与偏移在同一顺序屏障内取得。最终提交前再同步源文件和新文件。
+	return a.written, time.Now().UnixNano(), nil
 }
 
-func (a *AOF) foldPrefixToRDB(rdb *RDB, stagePath string, boundary int64) error {
+func (a *AOF) foldPrefixToRDB(paths rewritePaths, boundary, capturedAt int64) (aofBase, error) {
 	diskBase, err := os.MkdirTemp(filepath.Dir(a.path), ".qdis-aof-fold-disk-")
 	if err != nil {
-		return fmt.Errorf("create isolated rewrite storage: %w", err)
+		return aofBase{}, fmt.Errorf("create isolated rewrite storage: %w", err)
 	}
 	foldManager := redis.NewTenantManagerForPersistence(diskBase)
 	defer func() {
@@ -178,19 +215,18 @@ func (a *AOF) foldPrefixToRDB(rdb *RDB, stagePath string, boundary int64) error 
 		}
 	}()
 
-	if err := NewRDB(rdb.Path(), 1, foldManager).Load(); err != nil {
-		return fmt.Errorf("load aof rewrite baseline: %w", err)
+	if err := NewRDB(paths.rdb, 1, foldManager).LoadForAOF(a.path); err != nil {
+		return aofBase{}, fmt.Errorf("load aof rewrite baseline: %w", err)
 	}
 	a.writeMu.Lock()
 	replayBatch, replayPause := a.rewriteReplayBatch, a.rewriteReplayPause
 	a.writeMu.Unlock()
 	if err := replayAOFPrefix(a.path, boundary, foldManager, replayBatch, replayPause); err != nil {
-		return fmt.Errorf("fold aof rewrite prefix: %w", err)
+		return aofBase{}, fmt.Errorf("fold aof rewrite prefix: %w", err)
 	}
-	if err := NewRDB(stagePath, 1, foldManager).Dump(); err != nil {
-		return fmt.Errorf("write staged rewrite snapshot: %w", err)
-	}
-	return nil
+	staged := NewRDB(paths.newRDB, 1, foldManager)
+	staged.snapshotAt = capturedAt
+	return staged.stageAOFBase(paths, boundary)
 }
 
 func replayAOFPrefix(path string, size int64, manager *redis.TenantManager, replayBatch int, replayPause time.Duration) error {
@@ -203,18 +239,31 @@ func replayAOFPrefix(path string, size int64, manager *redis.TenantManager, repl
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(io.NewSectionReader(file, 0, size))
-	scanner.Buffer(make([]byte, 0, 1024*1024), 32*1024*1024)
-	line := 0
-	for scanner.Scan() {
-		line++
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
+	// 大对象编码后可能超过 32 MiB。按行读取，且必须读到锁内捕获的准确边界，
+	// 不能把截短、半条记录误当作正常的 EOF 再提交到新快照。
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, 0, size), rdbReaderBufferBytes)
+	for line, offset := 1, int64(0); offset < size; line++ {
+		raw, err := reader.ReadBytes('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("read line %d at %d of %d: %w", line, offset, size, err)
+		}
+		offset += int64(len(raw))
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
 			continue
 		}
 		var entry AOFEntry
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		if err := json.Unmarshal(raw, &entry); err != nil {
 			return fmt.Errorf("line %d: %w", line, err)
+		}
+		if entry.Type == aofBaseType {
+			if line != 1 {
+				return fmt.Errorf("unexpected AOF generation record at line %d", line)
+			}
+			continue // 首行由 LoadForAOF 验证，不能当作业务命令执行。
 		}
 		if err := ApplyEntry(manager, entry); err != nil {
 			return fmt.Errorf("line %d: %w", line, err)
@@ -223,17 +272,17 @@ func replayAOFPrefix(path string, size int64, manager *redis.TenantManager, repl
 			time.Sleep(replayPause)
 		}
 	}
-	return scanner.Err()
+	return nil
 }
 
 // prepareRewriteTail 在不持有 seqMu 的情况下把边界后的 AOF 追入暂存文件。
 // 当写入速度持续高于磁盘复制速度、在有限轮次内无法把差距收敛到目标窗口时，
 // 本次 rewrite 返回错误并保留旧文件对，避免在最终提交时长时间阻塞所有写命令。
-func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64) (*os.File, int64, int64, error) {
+func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64, digest hash.Hash) (*os.File, int64, int64, error) {
 	if err := removeIfExists(paths.newAOF); err != nil {
 		return nil, 0, 0, err
 	}
-	destination, err := os.OpenFile(paths.newAOF, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0644)
+	destination, err := os.OpenFile(paths.newAOF, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -244,10 +293,14 @@ func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64) (*os.File, 
 		}
 	}()
 
+	if _, err := destination.Write(make([]byte, aofBaseBytes)); err != nil {
+		return nil, 0, 0, fmt.Errorf("reserve AOF generation record: %w", err)
+	}
+	tail := io.MultiWriter(destination, digest)
 	copiedThrough := boundary
 	var tailSize int64
 	for pass := 0; pass < rewriteTailCatchUpMaxPasses; pass++ {
-		end, err := a.captureRewriteBoundary()
+		end, _, err := a.captureRewriteBoundary()
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -261,7 +314,7 @@ func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64) (*os.File, 
 		if a.rewriteTailCopyHook != nil {
 			a.rewriteTailCopyHook(copiedThrough, end)
 		}
-		if err := copyAOFRange(destination, paths.aof, copiedThrough, end); err != nil {
+		if err := copyAOFRange(tail, paths.aof, copiedThrough, end); err != nil {
 			return nil, 0, 0, err
 		}
 		if err := destination.Sync(); err != nil {
@@ -276,7 +329,7 @@ func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64) (*os.File, 
 
 	// 最后一轮只做观测：若复制速度赶不上在线追加，宁可稍后重试，也不把一个
 	// 大尾巴带进全局写锁。小于目标的差距再在锁外追一次，进一步缩短提交窗口。
-	end, err := a.captureRewriteBoundary()
+	end, _, err := a.captureRewriteBoundary()
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -291,7 +344,7 @@ func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64) (*os.File, 
 		if a.rewriteTailCopyHook != nil {
 			a.rewriteTailCopyHook(copiedThrough, end)
 		}
-		if err := copyAOFRange(destination, paths.aof, copiedThrough, end); err != nil {
+		if err := copyAOFRange(tail, paths.aof, copiedThrough, end); err != nil {
 			return nil, 0, 0, err
 		}
 		if err := destination.Sync(); err != nil {
@@ -305,7 +358,7 @@ func (a *AOF) prepareRewriteTail(paths rewritePaths, boundary int64) (*os.File, 
 	return destination, copiedThrough, tailSize, nil
 }
 
-func (a *AOF) commitRewrite(paths rewritePaths, copiedThrough, tailSize int64, newFile *os.File) error {
+func (a *AOF) commitRewrite(paths rewritePaths, copiedThrough int64, base aofBase, digest hash.Hash, newFile *os.File) error {
 	committed := false
 	defer func() {
 		if !committed {
@@ -329,29 +382,34 @@ func (a *AOF) commitRewrite(paths rewritePaths, copiedThrough, tailSize int64, n
 		return fmt.Errorf("aof rewrite tail boundary %d exceeds current size %d", copiedThrough, a.written)
 	}
 
+	source, err := os.Stat(paths.aof)
+	if err != nil {
+		return fmt.Errorf("stat source AOF: %w", err)
+	}
+	opened, err := a.file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat open AOF: %w", err)
+	}
+	if !os.SameFile(source, opened) || source.Size() != a.written {
+		return a.failLocked(errors.New("source AOF changed outside the writer during rewrite"))
+	}
 	finalTailSize := a.written - copiedThrough
-	if err := copyAOFRange(newFile, paths.aof, copiedThrough, a.written); err != nil {
+	if err := copyAOFRange(io.MultiWriter(newFile, digest), paths.aof, copiedThrough, a.written); err != nil {
 		return err
 	}
-	tailSize += finalTailSize
+	base.TailBytes += finalTailSize
+	base.Checksum = hex.EncodeToString(digest.Sum(nil))
+	if err := base.seal(paths.newAOF); err != nil {
+		return err
+	}
 	if err := newFile.Sync(); err != nil {
 		return fmt.Errorf("sync final aof rewrite tail: %w", err)
 	}
-	hadRDB, err := pathExists(paths.rdb)
-	if err != nil {
-		return err
-	}
-	manifest := rewriteManifest{Version: rewriteManifestVersion, Phase: "prepared", HadRDB: hadRDB, RDBPath: paths.rdb, AOFPath: paths.aof}
-	if err := writeRewriteManifest(paths.manifest, manifest); err != nil {
-		return err
-	}
-	if err := swapRewriteFiles(paths, hadRDB); err != nil {
-		_ = rollbackRewrite(paths, hadRDB)
-		return err
-	}
-	manifest.Phase = "committed"
-	if err := writeRewriteManifest(paths.manifest, manifest); err != nil {
-		_ = rollbackRewrite(paths, hadRDB)
+	if err := installRewritePair(paths, base.Generation, false); err != nil {
+		if pending, statErr := pathExists(paths.manifest); pending || statErr != nil {
+			// 无法确定文件切换状态时，禁止继续向可能已改名的文件追加。
+			return a.failLocked(errors.Join(err, statErr))
+		}
 		return err
 	}
 
@@ -359,9 +417,8 @@ func (a *AOF) commitRewrite(paths rewritePaths, copiedThrough, tailSize int64, n
 	a.file = newFile
 	a.pending = a.pending[:0]
 	a.epoch++
-	a.written = tailSize
+	a.written = aofBaseBytes + base.TailBytes
 	a.lastRewriteSize = a.baselineSize()
-	a.lastRewriteAt = time.Now()
 	close(a.notify)
 	a.notify = make(chan struct{})
 	committed = true
@@ -371,7 +428,7 @@ func (a *AOF) commitRewrite(paths rewritePaths, copiedThrough, tailSize int64, n
 	return nil
 }
 
-func copyAOFRange(destination *os.File, sourcePath string, start, end int64) error {
+func copyAOFRange(destination io.Writer, sourcePath string, start, end int64) error {
 	if end < start {
 		return fmt.Errorf("invalid aof copy range %d..%d", start, end)
 	}
@@ -390,61 +447,11 @@ func copyAOFRange(destination *os.File, sourcePath string, start, end int64) err
 	return nil
 }
 
-func swapRewriteFiles(paths rewritePaths, hadRDB bool) error {
-	if hadRDB {
-		if err := os.Rename(paths.rdb, paths.oldRDB); err != nil {
-			return fmt.Errorf("stage old RDB: %w", err)
-		}
-	}
-	if err := os.Rename(paths.newRDB, paths.rdb); err != nil {
-		return fmt.Errorf("install rewritten RDB: %w", err)
-	}
-	if err := os.Rename(paths.aof, paths.oldAOF); err != nil {
-		return fmt.Errorf("stage old AOF: %w", err)
-	}
-	if err := os.Rename(paths.newAOF, paths.aof); err != nil {
-		return fmt.Errorf("install rewritten AOF: %w", err)
-	}
-	return syncRewriteDirs(paths)
-}
-
-func rollbackRewrite(paths rewritePaths, hadRDB bool) error {
-	if exists, _ := pathExists(paths.oldAOF); exists {
-		if err := removeIfExists(paths.aof); err != nil {
-			return err
-		}
-		if err := os.Rename(paths.oldAOF, paths.aof); err != nil {
-			return err
-		}
-	}
-	if exists, _ := pathExists(paths.oldRDB); exists {
-		if err := removeIfExists(paths.rdb); err != nil {
-			return err
-		}
-		if err := os.Rename(paths.oldRDB, paths.rdb); err != nil {
-			return err
-		}
-	} else if !hadRDB {
-		if staged, _ := pathExists(paths.newRDB); !staged {
-			if err := removeIfExists(paths.rdb); err != nil {
-				return err
-			}
-		}
-	}
-	if err := removeRewriteStaging(paths); err != nil {
-		return err
-	}
-	if err := removeIfExists(paths.manifest); err != nil {
-		return err
-	}
-	return syncRewriteDirs(paths)
-}
-
 func finishCommittedRewrite(paths rewritePaths) error {
-	if exists, _ := pathExists(paths.oldRDB); exists {
-		if err := removeIfExists(backupPath(paths.rdb)); err != nil {
-			return err
-		}
+	if exists, err := pathExists(paths.oldRDB); err != nil {
+		return err
+	} else if exists {
+		// .bak 只用于独立快照恢复；它不拥有当前世代的 AOF。
 		if err := os.Rename(paths.oldRDB, backupPath(paths.rdb)); err != nil {
 			return err
 		}
@@ -455,10 +462,7 @@ func finishCommittedRewrite(paths rewritePaths) error {
 	if err := removeRewriteStaging(paths); err != nil {
 		return err
 	}
-	if err := removeIfExists(paths.manifest); err != nil {
-		return err
-	}
-	return syncRewriteDirs(paths)
+	return clearRewriteManifest(paths)
 }
 
 func removeRewriteStaging(paths rewritePaths) error {

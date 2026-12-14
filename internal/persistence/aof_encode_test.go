@@ -39,34 +39,55 @@ func TestAppendEntryLineRoundTrip(t *testing.T) {
 			t.Fatalf("case %d: 行必须以换行结尾", i)
 		}
 
-		var got AOFEntry
-		if err := json.Unmarshal(line[:len(line)-1], &got); err != nil {
-			t.Fatalf("case %d: 手写输出无法被标准库解析: %v\n%s", i, err, line)
-		}
-
-		// 裁判：标准库自己 Marshal→Unmarshal 的结果（含非法 UTF-8 归一化）
-		ref, err := json.Marshal(e)
+		encoded, err := json.Marshal(e)
 		if err != nil {
-			t.Fatalf("case %d: 裁判序列化失败: %v", i, err)
+			t.Fatalf("case %d: 序列化失败: %v", i, err)
 		}
-		var want AOFEntry
-		if err := json.Unmarshal(ref, &want); err != nil {
-			t.Fatalf("case %d: 裁判反序列化失败: %v", i, err)
-		}
-
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("case %d: 往返结果与标准库不一致\n手写=%+v\n标准=%+v\n行=%s", i, got, want, line)
+		for _, data := range [][]byte{line, encoded} {
+			var got AOFEntry
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("case %d: 解码失败: %v", i, err)
+			}
+			// 必须逐字节等于原输入，尤其不能把非法 UTF-8 替换成 U+FFFD。
+			if !reflect.DeepEqual(got, e) {
+				t.Fatalf("case %d: 往返后记录与原始输入不一致", i)
+			}
 		}
 	}
 }
 
-// TestAppendEntryLineMatchesStdlibBytes 对纯 ASCII 快路径断言与标准库
-// 逐字节相同（快路径绕过了标准库，字节级一致是最强的兼容性证明）。
+func TestAOFEntryReadsLegacyAndRejectsCorruptBinary(t *testing.T) {
+	var entry AOFEntry
+	legacy := `{"type":"redis","command":"SET","args":["YQ==","\u0000"]}`
+	if err := json.Unmarshal([]byte(legacy), &entry); err != nil || !reflect.DeepEqual(entry.Args, []string{"YQ==", "\x00"}) {
+		t.Fatalf("旧版参数必须按字面值读取: %v", err)
+	}
+	for _, bad := range []string{
+		`{"version":3,"type":"redis"}`,
+		`{"type":"redis","args_b64":["YQ=="]}`,
+		`{"version":2,"type":"redis","args_b64":["!"]}`,
+		`{"version":2,"type":"redis","args_b64":[null]}`,
+		`{"version":2,"type":"redis","args":["a"],"args_b64":["YQ=="]}`,
+	} {
+		if err := json.Unmarshal([]byte(bad), &entry); err == nil {
+			t.Fatal("错误的版本或参数编码应拒绝重放")
+		}
+	}
+}
+
+// 验证 ASCII 快路径的字段和 JSON 表示，并独立于 MarshalJSON 实现。
 func TestAppendEntryLineMatchesStdlibBytes(t *testing.T) {
 	e := AOFEntry{Type: "redis", AtUnixNano: 123456789, InstanceID: "tenant-1",
 		DB: 5, Command: "LPUSH", Args: []string{"queue", "job-1", "job-2"}}
 	got := appendEntryLine(nil, &e)
-	want, _ := json.Marshal(e)
+	type fields AOFEntry
+	want, err := json.Marshal(struct {
+		Version int `json:"version"`
+		fields
+	}{aofEntryVersion, fields(e)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	want = append(want, '\n')
 	if string(got) != string(want) {
 		t.Fatalf("ASCII 快路径应与标准库逐字节一致\n手写=%s标准=%s", got, want)

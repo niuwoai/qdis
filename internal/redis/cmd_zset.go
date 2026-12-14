@@ -1,8 +1,7 @@
 package redis
 
 import (
-	"strconv"
-	"strings"
+	"math"
 
 	"github.com/tidwall/redcon"
 )
@@ -65,195 +64,182 @@ func (s *Server) zsetForRead(conn redcon.Conn, db *RedisDB, key string, empty fu
 	return zset
 }
 
-// cmdZAdd 处理 ZADD 命令
+type zaddOptions struct {
+	nx, xx, gt, lt bool
+	ch, incr       bool
+}
+
 func (s *Server) cmdZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) < 3 || len(args)%2 != 1 {
+	if len(args) < 3 {
 		conn.WriteError(errWrongArgs("ZADD"))
 		return
 	}
-
-	key := args[0]
+	var opts zaddOptions
 	pairs := args[1:]
+options:
+	for len(pairs) > 0 {
+		switch {
+		case equalsIgnoreCase(pairs[0], "NX"):
+			opts.nx = true
+		case equalsIgnoreCase(pairs[0], "XX"):
+			opts.xx = true
+		case equalsIgnoreCase(pairs[0], "GT"):
+			opts.gt = true
+		case equalsIgnoreCase(pairs[0], "LT"):
+			opts.lt = true
+		case equalsIgnoreCase(pairs[0], "CH"):
+			opts.ch = true
+		case equalsIgnoreCase(pairs[0], "INCR"):
+			opts.incr = true
+		default:
+			break options
+		}
+		pairs = pairs[1:]
+	}
+	switch {
+	case len(pairs) == 0 || len(pairs)%2 != 0:
+		conn.WriteError(errMsgSyntax)
+	case opts.nx && opts.xx:
+		conn.WriteError("ERR XX and NX options at the same time are not compatible")
+	case (opts.gt && opts.lt) || (opts.nx && (opts.gt || opts.lt)):
+		conn.WriteError("ERR GT, LT, and/or NX options at the same time are not compatible")
+	case opts.incr && len(pairs) != 2:
+		conn.WriteError("ERR INCR option supports a single increment-element pair")
+	default:
+		s.zadd(conn, tenant, db, args[0], pairs, opts)
+	}
+}
 
-	// 先整体解析：任何一个分值非法都不应留下部分写入
-	parsed := make([]ZMember, 0, len(pairs)/2)
-	for i := 0; i < len(pairs); i += 2 {
-		score, err := strconv.ParseFloat(pairs[i], 64)
-		if err != nil {
-			conn.WriteError("ERR value is not a valid float")
+func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
+	if len(args) != 3 {
+		conn.WriteError(errWrongArgs("ZINCRBY"))
+		return
+	}
+	s.zadd(conn, tenant, db, args[0], args[1:], zaddOptions{incr: true})
+}
+
+// changes 按首次生效的顺序保存每个成员的最终分值。CH 计每次变更，内存只计首次新增。
+type zaddPlan struct {
+	changes        []ZMember
+	added, changed int
+	charge         int64
+	incrApplied    bool
+	incrScore      float64
+}
+
+// plan 按参数顺序应用条件，重复成员要看到前一对参数的结果。复用已读过的
+// pairs 空间，在全部校验和配额检查通过前不碰原集合的任一索引。
+func (opts zaddOptions) plan(z *SortedSet, pairs []ZMember) (zaddPlan, string) {
+	plan := zaddPlan{changes: pairs[:0]}
+	positions := make(map[string]int, len(pairs))
+	for _, pair := range pairs {
+		pos, pending := positions[pair.Member]
+		old, exists := z.Score(pair.Member)
+		if pending {
+			old, exists = plan.changes[pos].Score, true
+		}
+		if (opts.nx && exists) || (opts.xx && !exists) {
+			continue
+		}
+		if opts.incr && exists {
+			pair.Score += old
+			if math.IsNaN(pair.Score) {
+				return zaddPlan{}, "ERR resulting score is not a number (NaN)"
+			}
+		}
+		if exists && ((opts.gt && pair.Score <= old) || (opts.lt && pair.Score >= old)) {
+			continue
+		}
+		if opts.incr {
+			// 无条件 INCR 0 仍返回分值，条件未通过才返回 null。
+			plan.incrApplied, plan.incrScore = true, pair.Score
+		}
+		if exists && old == pair.Score {
+			continue
+		}
+		if !exists {
+			plan.added++
+			plan.charge += zsetMemberSize(pair.Member)
+		}
+		plan.changed++
+		if pending {
+			plan.changes[pos] = pair
+		} else {
+			positions[pair.Member] = len(plan.changes)
+			plan.changes = append(plan.changes, pair)
+		}
+	}
+	return plan, ""
+}
+
+func (s *Server) zadd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key string, args []string, opts zaddOptions) {
+	pairs := make([]ZMember, len(args)/2)
+	for i := range pairs {
+		score, ok := parseZScore(args[2*i])
+		if !ok {
+			conn.WriteError(errMsgNotFloat)
 			return
 		}
-		parsed = append(parsed, ZMember{Member: pairs[i+1], Score: score})
+		pairs[i] = ZMember{Member: args[2*i+1], Score: score}
 	}
+	s.applyZAdd(conn, tenant, db, key, pairs, opts)
+}
 
+// GEOADD 的分值是已编码的坐标，与 ZADD 共用写前配额检查和绝对分值日志。
+func (s *Server) applyZAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key string, pairs []ZMember, opts zaddOptions) {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-
 	db.expireIfNeededUnsafe(key)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if db.wrongTypeUnsafe(key, TypeZSet) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-
-	zset, exists := db.zsetVal(key)
-	if !exists {
-		zset = NewSortedSet()
-	}
-
-	var totalDelta int64
-	for _, m := range parsed {
-		if _, has := zset.Score(m.Member); !has {
-			totalDelta += zsetMemberSize(m.Member)
-		}
-	}
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + totalDelta) {
-		conn.WriteError(errMsgMemoryLimit)
+	z, exists := db.zsetVal(key)
+	plan, msg := opts.plan(z, pairs)
+	if msg != "" {
+		conn.WriteError(msg)
 		return
 	}
-
-	added := 0
-	for _, m := range parsed {
-		if zset.Add(m.Member, m.Score) {
-			added++
-		}
-	}
-	if !exists {
-		db.setKeyTypeUnsafe(key, TypeZSet).obj = zset
-	}
-	tenant.usedBytes += totalDelta
-	// 唤醒等在这个 key 上的 BZPOPMIN/BZMPOP。不发这个信号的话，
-	// 阻塞的消费者只能等到超时才发现有新数据。
-	tenant.blocking.signalReady(db.index, key, added)
-	conn.WriteInt(added)
-}
-
-// cmdZRange 处理 ZRANGE 命令（支持 WITHSCORES 与 REV）
-func (s *Server) cmdZRange(conn redcon.Conn, db *RedisDB, args []string) {
-	s.zrangeByRank(conn, db, args, false)
-}
-
-// cmdZRevRange 处理 ZREVRANGE 命令
-func (s *Server) cmdZRevRange(conn redcon.Conn, db *RedisDB, args []string) {
-	s.zrangeByRank(conn, db, args, true)
-}
-
-func (s *Server) zrangeByRank(conn redcon.Conn, db *RedisDB, args []string, reverse bool) {
-	if len(args) < 3 {
-		conn.WriteError(errWrongArgs("ZRANGE"))
-		return
-	}
-	key := args[0]
-	start, err := strconv.Atoi(args[1])
-	if err != nil {
-		conn.WriteError(errMsgNotInteger)
-		return
-	}
-	stop, err := strconv.Atoi(args[2])
-	if err != nil {
-		conn.WriteError(errMsgNotInteger)
-		return
-	}
-
-	withScores := false
-	for _, opt := range args[3:] {
-		switch strings.ToUpper(opt) {
-		case "WITHSCORES":
-			withScores = true
-		case "REV":
-			reverse = true
-		default:
-			conn.WriteError(errMsgSyntax)
+	if plan.changed == 0 {
+		suppressEffect(conn)
+	} else {
+		if !db.checkWriteRoomUnsafe(conn, db.newKeyBaseCharge(key)+plan.charge, key) {
 			return
 		}
-	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-
-	zset := s.zsetForRead(conn, db, key, func() { conn.WriteArray(0) })
-	if zset == nil {
-		return
-	}
-
-	start, stop, ok := normalizeRankRange(start, stop, zset.Len())
-	if !ok {
-		conn.WriteArray(0)
-		return
-	}
-	writeZMembers(conn, zset.RangeByRank(start, stop, reverse), withScores)
-}
-
-// cmdZRangeByScore 处理 ZRANGEBYSCORE 命令
-func (s *Server) cmdZRangeByScore(conn redcon.Conn, db *RedisDB, args []string) {
-	s.zrangeByScore(conn, db, args, false)
-}
-
-// cmdZRevRangeByScore 处理 ZREVRANGEBYSCORE 命令（区间参数为 max min）
-func (s *Server) cmdZRevRangeByScore(conn redcon.Conn, db *RedisDB, args []string) {
-	s.zrangeByScore(conn, db, args, true)
-}
-
-func (s *Server) zrangeByScore(conn redcon.Conn, db *RedisDB, args []string, reverse bool) {
-	if len(args) < 3 {
-		conn.WriteError(errWrongArgs("ZRANGEBYSCORE"))
-		return
-	}
-	key := args[0]
-
-	// ZREVRANGEBYSCORE 的区间参数是 max 在前
-	loArg, hiArg := args[1], args[2]
-	if reverse {
-		loArg, hiArg = hiArg, loArg
-	}
-	min, ok := parseScoreBound(loArg)
-	if !ok {
-		conn.WriteError("ERR min or max is not a float")
-		return
-	}
-	max, ok := parseScoreBound(hiArg)
-	if !ok {
-		conn.WriteError("ERR min or max is not a float")
-		return
-	}
-
-	withScores := false
-	offset, count := 0, -1
-	for i := 3; i < len(args); i++ {
-		switch strings.ToUpper(args[i]) {
-		case "WITHSCORES":
-			withScores = true
-		case "LIMIT":
-			if i+2 >= len(args) {
-				conn.WriteError(errMsgSyntax)
-				return
+		if !exists {
+			z = NewSortedSet()
+			db.setKeyTypeUnsafe(key, TypeZSet).obj = z
+		}
+		for _, m := range plan.changes {
+			z.Add(m.Member, m.Score)
+		}
+		tenant.usedBytes += plan.charge
+		if plan.added > 0 {
+			tenant.blocking.signalReady(db.index, key, plan.added)
+		}
+		// 回放只写已裁决的绝对分值，无需再次做条件判断或浮点加法。
+		if s.aof.Load() != nil {
+			effect := make([]string, 1, 1+2*len(plan.changes))
+			effect[0] = key
+			for _, m := range plan.changes {
+				effect = append(effect, formatScore(m.Score), m.Member)
 			}
-			var err error
-			if offset, err = strconv.Atoi(args[i+1]); err != nil {
-				conn.WriteError(errMsgNotInteger)
-				return
-			}
-			if count, err = strconv.Atoi(args[i+2]); err != nil {
-				conn.WriteError(errMsgNotInteger)
-				return
-			}
-			if offset < 0 {
-				offset = 0
-			}
-			i += 2
-		default:
-			conn.WriteError(errMsgSyntax)
-			return
+			recordEffect(conn, "ZADD", effect)
 		}
 	}
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-
-	zset := s.zsetForRead(conn, db, key, func() { conn.WriteArray(0) })
-	if zset == nil {
-		return
+	switch {
+	case opts.incr && !plan.incrApplied:
+		conn.WriteNull()
+	case opts.incr:
+		writeDouble(conn, plan.incrScore)
+	case opts.ch:
+		conn.WriteInt(plan.changed)
+	default:
+		conn.WriteInt(plan.added)
 	}
-	writeZMembers(conn, zset.RangeByScore(min, max, offset, count, reverse), withScores)
 }
 
 // cmdZRem 处理 ZREM 命令
@@ -373,14 +359,23 @@ func (s *Server) cmdZRevRank(conn redcon.Conn, db *RedisDB, args []string) {
 }
 
 func (s *Server) zrank(conn redcon.Conn, db *RedisDB, args []string, reverse bool) {
-	if len(args) != 2 {
-		conn.WriteError(errWrongArgs("ZRANK"))
+	if len(args) < 2 {
+		name := "ZRANK"
+		if reverse {
+			name = "ZREVRANK"
+		}
+		conn.WriteError(errWrongArgs(name))
+		return
+	}
+	withScore := len(args) == 3
+	if len(args) > 3 || (withScore && !equalsIgnoreCase(args[2], "WITHSCORE")) {
+		conn.WriteError(errMsgSyntax)
 		return
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
-	zset := s.zsetForRead(conn, db, args[0], func() { conn.WriteNull() })
+	zset := s.zsetForRead(conn, db, args[0], conn.WriteNull)
 	if zset == nil {
 		return
 	}
@@ -389,49 +384,12 @@ func (s *Server) zrank(conn redcon.Conn, db *RedisDB, args []string, reverse boo
 		conn.WriteNull()
 		return
 	}
+	if withScore {
+		score, _ := zset.Score(args[1])
+		conn.WriteArray(2)
+		conn.WriteInt(rank)
+		writeDouble(conn, score)
+		return
+	}
 	conn.WriteInt(rank)
-}
-
-// cmdZIncrBy 处理 ZINCRBY 命令
-func (s *Server) cmdZIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) != 3 {
-		conn.WriteError(errWrongArgs("ZINCRBY"))
-		return
-	}
-	key, member := args[0], args[2]
-	delta, err := strconv.ParseFloat(args[1], 64)
-	if err != nil {
-		conn.WriteError("ERR value is not a valid float")
-		return
-	}
-
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
-
-	db.expireIfNeededUnsafe(key)
-	if db.wrongTypeUnsafe(key, TypeZSet) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-
-	zset, exists := db.zsetVal(key)
-	if !exists {
-		zset = NewSortedSet()
-	}
-
-	current, has := zset.Score(member)
-	if !has {
-		if !tenant.hasRoomUnsafe(zsetMemberSize(member)) {
-			conn.WriteError(errMsgMemoryLimit)
-			return
-		}
-		tenant.usedBytes += zsetMemberSize(member)
-	}
-
-	newScore := current + delta
-	zset.Add(member, newScore)
-	if !exists {
-		db.setKeyTypeUnsafe(key, TypeZSet).obj = zset
-	}
-	writeDouble(conn, newScore)
 }

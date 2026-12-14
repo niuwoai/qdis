@@ -1,173 +1,230 @@
 package api
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"qlite-redis/internal/logger"
+	"qlite-redis/internal/persistence"
 	"qlite-redis/internal/redis"
+	"qlite-redis/internal/repl"
 )
 
-// 复制协议（主节点侧）
-//
-// AOF 文件即复制日志：追加点是全部变更（数据命令、租户控制面、淘汰 DEL）
-// 的唯一收口，文件字节偏移即位点，Rewrite 递增世代号（epoch）。
-//
-//	POST /api/v1/replication/bootstrap
-//	  触发一次 AOF rewrite（RDB 基线 + 边界后的 AOF 尾部），
-//	  返回 {epoch, offset:0}。从节点随后经 GET /api/v1/rdb/export 拉快照。
-//	GET  /api/v1/replication/stream?epoch=E&offset=N
-//	  NDJSON 长连接：从位点 N 起回放 AOF 行并持续追尾。
-//	  epoch 不符返回 409，从节点应重新 bootstrap（全量重同步）。
-
-// handleReplicationBootstrap 处理 POST /api/v1/replication/bootstrap
-func (s *Server) handleReplicationBootstrap(w http.ResponseWriter, r *http.Request) {
-	if s.aof == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "replication requires AOF: set AOF_ENABLED=true on master")
-		return
+// AOF 是复制日志。每个来源、世代对应一份固定 RDB 和从字节 0 开始的尾部。
+// 重写可以更换文件对，已有文件描述符仍指向打开时的那一代。
+func (s *Server) replicationLog(w http.ResponseWriter) *persistence.AOF {
+	aof := s.AOF()
+	if redis.ReplicaMode.Load() || aof == nil || s.rdb == nil ||
+		aof.HealthError() != nil || s.manager.StorageError() != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "replication requires a healthy master with AOF and RDB")
+		return nil
 	}
-	if s.rdb == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "replication requires RDB persistence")
-		return
-	}
-	// Rewrite 让「边界快照 + 边界后尾部」成为原子对。后台折叠期间在线写
-	// 仍会进入新 AOF，因此 bootstrap 必须从新世代的 0 开始拉流，不能返回
-	// 当前文件末尾；否则会跳过快照边界后的全部写入。
-	if err := s.aof.Rewrite(s.rdb); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "aof rewrite failed: "+err.Error())
-		return
-	}
-	epoch, _ := s.aof.Position()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"epoch": epoch, "offset": int64(0)})
+	return aof
 }
 
-// handleReplicationStream 处理 GET /api/v1/replication/stream
-func (s *Server) handleReplicationStream(w http.ResponseWriter, r *http.Request) {
-	if s.aof == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "replication requires AOF on master")
+func (s *Server) handleReplicationBootstrap(w http.ResponseWriter, r *http.Request) {
+	aof := s.replicationLog(w)
+	if aof == nil {
 		return
 	}
-	var reqEpoch, reqOffset int64
-	if err := parseInt64Query(r, "epoch", &reqEpoch); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid epoch")
+	// 仅全新主库没有基线。串行检查和创建，避免并发加入的从库各自触发重写。
+	s.bootstrapMu.Lock()
+	defer s.bootstrapMu.Unlock()
+	if r.Context().Err() != nil {
 		return
 	}
-	if err := parseInt64Query(r, "offset", &reqOffset); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid offset")
+	aof.RLock()
+	info, err := os.Stat(s.rdb.Path())
+	epoch, _ := aof.Position()
+	aof.RUnlock()
+	if os.IsNotExist(err) {
+		if err := aof.Rewrite(s.rdb); err != nil {
+			if errors.Is(err, persistence.ErrRewriteInProgress) {
+				writeJSONError(w, http.StatusConflict, "initial snapshot is being prepared")
+				return
+			}
+			logger.Error("replication snapshot failed", "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "replication snapshot failed")
+			return
+		}
+		epoch, _ = aof.Position()
+	} else if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		writeJSONError(w, http.StatusServiceUnavailable, "replication snapshot unavailable")
 		return
 	}
+	if aof.HealthError() != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "replication log unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, port, _ := net.SplitHostPort(s.redisPort)
+	redisPort, _ := strconv.Atoi(port)
+	json.NewEncoder(w).Encode(map[string]any{"source_id": s.sourceID, "epoch": epoch, "offset": int64(0), "redis_port": redisPort, "bound_snapshot": true})
+}
 
-	epoch, written := s.aof.Position()
-	if reqEpoch != epoch || reqOffset > written {
-		// 世代不符或位点越界（例如主节点重启后曾 rewrite）：要求全量重同步
+// openReplicationFile 在重写提交使用的顺序屏障内校验并打开文件。锁外再传输，
+// 慢连接不会阻塞重写。复制导出绝不使用普通备份下载接口的 .bak 回退。
+func (s *Server) openReplicationFile(w http.ResponseWriter, r *http.Request, aof *persistence.AOF, snapshot bool) (*os.File, int64, int64) {
+	epoch, err := strconv.ParseInt(r.URL.Query().Get("epoch"), 10, 64)
+	if err != nil || epoch < 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid replication epoch")
+		return nil, 0, 0
+	}
+	var offset int64
+	path := s.rdb.Path()
+	if !snapshot {
+		path = aof.Path()
+		offset, err = strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		if err != nil || offset < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid replication offset")
+			return nil, 0, 0
+		}
+	}
+	source := r.Header.Get(repl.SourceHeader)
+	aof.RLock()
+	current, end := aof.Position()
+	if (source != "" && source != s.sourceID) || epoch != current || offset > end {
+		aof.RUnlock()
 		writeJSONError(w, http.StatusConflict, "stale replication position, full resync required")
-		return
+		return nil, 0, 0
 	}
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	// 复制流是长连接，必须摘掉服务器的 WriteTimeout。
-	// 留着它的后果不是「慢」而是「错」：连接每 10 秒被掐一次，从节点每次
-	// 重连都走全量重引导，主节点被迫反复 rewrite，数据量越大越糟。
-	if err := clearWriteDeadline(w); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "cannot stream: "+err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	f, err := os.Open(s.aof.Path())
+	f, err := os.Open(path)
+	aof.RUnlock()
 	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "cannot open replication file")
+		return nil, 0, 0
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || (snapshot && info.Size() == 0) ||
+		(!snapshot && info.Size() < end) || aof.HealthError() != nil {
+		f.Close()
+		writeJSONError(w, http.StatusServiceUnavailable, "replication file unavailable")
+		return nil, 0, 0
+	}
+	if offset > 0 {
+		var prev [1]byte
+		if _, err := f.ReadAt(prev[:], offset-1); err != nil || prev[0] != '\n' {
+			f.Close()
+			writeJSONError(w, http.StatusConflict, "replication offset is not a record boundary")
+			return nil, 0, 0
+		}
+	}
+	w.Header().Set(repl.SourceHeader, s.sourceID)
+	w.Header().Set(repl.EpochHeader, strconv.FormatInt(epoch, 10))
+	w.Header().Set(repl.EndHeader, strconv.FormatInt(end, 10))
+	return f, epoch, offset
+}
+
+func (s *Server) handleReplicationExport(w http.ResponseWriter, r *http.Request) {
+	aof := s.replicationLog(w)
+	if aof == nil {
+		return
+	}
+	f, _, _ := s.openReplicationFile(w, r, aof, true)
+	if f == nil {
 		return
 	}
 	defer f.Close()
-	if _, err := f.Seek(reqOffset, 0); err != nil {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(w, r, safeExportName(f.Name()), time.Time{}, f)
+}
+
+func (s *Server) handleReplicationStream(w http.ResponseWriter, r *http.Request) {
+	aof := s.replicationLog(w)
+	if aof == nil {
 		return
 	}
-
-	logger.Info("replica attached", "remote", r.RemoteAddr, "epoch", reqEpoch, "offset", reqOffset)
-	reader := bufio.NewReaderSize(f, 256*1024)
-	offset := reqOffset
-	done := r.Context().Done()
-
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 && err == nil {
-			if _, werr := w.Write(line); werr != nil {
-				return
-			}
-			offset += int64(len(line))
-			// 心跳式 flush：每行即时可见，从节点延迟由网络决定
-			flusher.Flush()
-			continue
-		}
-		// 读到文件尾（半行先不消费：等写完整行再发，NDJSON 不能发半条）
-		if len(line) > 0 {
-			if _, serr := f.Seek(offset, 0); serr != nil {
-				return
-			}
-			reader.Reset(f)
-		}
-		newEpoch, _ := s.aof.WaitForData(reqEpoch, offset, done)
-		if newEpoch != reqEpoch {
-			// Rewrite 发生：本流的位点全部失效，断开让从节点重新引导
-			logger.Info("replication epoch changed, dropping stream", "remote", r.RemoteAddr)
+	f, epoch, offset := s.openReplicationFile(w, r, aof, false)
+	if f == nil {
+		return
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "cannot seek replication log")
+		return
+	}
+	controller := http.NewResponseController(w)
+	if err := clearWriteDeadline(w); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "cannot stream replication log")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Add("Trailer", repl.ResyncTrailer)
+	if err := controller.Flush(); err != nil {
+		return
+	}
+	logger.Info("replica attached", "epoch", epoch, "offset", offset)
+	// 只发送 AOF 已发布的字节区间。按块复制，不按记录长度分配缓冲区。
+	for r.Context().Err() == nil {
+		current, end := aof.WaitForData(epoch, offset, r.Context().Done())
+		if epoch != current || aof.HealthError() != nil {
+			w.Header().Set(repl.ResyncTrailer, "1")
 			return
 		}
-		select {
-		case <-done:
+		if end <= offset {
 			return
-		default:
 		}
+		if _, err := io.CopyN(w, f, end-offset); err != nil {
+			return
+		}
+		if err := controller.Flush(); err != nil {
+			return
+		}
+		offset = end
 	}
 }
 
-// handleReplicationStatus 处理 GET /api/v1/replication/status
 func (s *Server) handleReplicationStatus(w http.ResponseWriter, r *http.Request) {
-	resp := map[string]any{"aof_enabled": s.aof != nil}
-	if redis.ReplicaMode.Load() {
+	isReplica := redis.ReplicaMode.Load()
+	aof := s.AOF()
+	resp := map[string]any{"aof_enabled": aof != nil && !isReplica}
+	if isReplica {
 		resp["role"] = "slave"
-		// 从节点的位点来自复制进度，而非本地 AOF（从节点不写 AOF）
 		if s.replicaStatus != nil {
 			resp["replication"] = s.replicaStatus()
 		}
 	} else {
 		resp["role"] = "master"
-		if s.aof != nil {
-			epoch, offset := s.aof.Position()
-			resp["epoch"], resp["offset"] = epoch, offset
+		if aof != nil {
+			epoch, offset := aof.Position()
+			resp["source_id"], resp["epoch"], resp["offset"] = s.sourceID, epoch, offset
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
 
-// parseInt64Query 解析必填的 int64 查询参数。
-func parseInt64Query(r *http.Request, name string, out *int64) error {
-	v, err := strconv.ParseInt(r.URL.Query().Get(name), 10, 64)
-	if err != nil {
-		return err
-	}
-	*out = v
-	return nil
-}
-
-// handleReplicationPromote 处理 POST /api/v1/replication/promote：从节点转主。
 func (s *Server) handleReplicationPromote(w http.ResponseWriter, r *http.Request) {
+	if !s.promoteMu.TryLock() {
+		writeJSONError(w, http.StatusConflict, "promotion already in progress")
+		return
+	}
+	defer s.promoteMu.Unlock()
 	if s.promote == nil || !redis.ReplicaMode.Load() {
 		writeJSONError(w, http.StatusBadRequest, "this node is not a replica")
 		return
 	}
+	if s.stopping.Load() || s.manager.StorageError() != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "replica storage unavailable")
+		return
+	}
+	if s.replicaStatus == nil || !s.replicaStatus().Synchronized {
+		writeJSONError(w, http.StatusConflict, repl.ErrNotSynchronized.Error())
+		return
+	}
 	if err := s.promote(); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "promote failed: "+err.Error())
+		if errors.Is(err, repl.ErrNotSynchronized) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		logger.Error("promotion failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "promotion failed, replica remains read-only")
 		return
 	}
 	logger.Info("replica promoted to master")

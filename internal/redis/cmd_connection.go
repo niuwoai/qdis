@@ -69,9 +69,14 @@ func (s *Server) cmdSelect(conn redcon.Conn, args []string) {
 		conn.WriteError(errWrongArgs("SELECT"))
 		return
 	}
+	// 与 Redis 的整数解析保持一致，拒绝前导零、加号和负零。
 	dbIndex, err := strconv.Atoi(args[0])
-	if err != nil || dbIndex < 0 || dbIndex >= NumDBs {
+	if err != nil || strconv.Itoa(dbIndex) != args[0] {
 		conn.WriteError("ERR invalid DB index")
+		return
+	}
+	if dbIndex < 0 || dbIndex >= NumDBs {
+		conn.WriteError("ERR DB index is out of range")
 		return
 	}
 	setSelectedDB(conn, dbIndex)

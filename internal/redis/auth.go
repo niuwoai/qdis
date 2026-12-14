@@ -10,6 +10,7 @@ import (
 
 // connCtx 连接上下文，存储每个连接的认证状态
 type connCtx struct {
+	outcome       requestConn
 	instanceID    string
 	authenticated bool
 	subscribed    bool        // 是否处于 Pub/Sub 订阅模式
@@ -177,6 +178,8 @@ func setSelectedDB(conn redcon.Conn, db int) {
 // authenticate 认证连接
 func authenticate(conn redcon.Conn, instanceID string) {
 	c := getConnCtx(conn)
+	connMu.Lock()
+	defer connMu.Unlock()
 	c.instanceID = instanceID
 	c.authenticated = true
 }

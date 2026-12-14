@@ -135,6 +135,9 @@ func TestReplicaResumesFromOffsetInsteadOfRebootstrapping(t *testing.T) {
 	}
 
 	st := r.Snapshot()
+	if st.Reconnects < 2 || st.LastAppliedAt == "" || st.LagBytes != nil {
+		t.Fatalf("旧协议重连、应用时间或未知延迟不符: %+v", st)
+	}
 	if st.AppliedTotal < entryCount {
 		t.Fatalf("增量没应用完：应用 %d/%d 条，重引导 %d 次，最近错误 %q",
 			st.AppliedTotal, entryCount, st.Bootstraps, st.LastError)
