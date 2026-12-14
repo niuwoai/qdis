@@ -3,82 +3,55 @@ package metrics
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
-// HostMetrics 主机级指标
+// HostMetrics 保留旧字段。process_mem_bytes 与当前 RSS 同源，disk_* 对应 RDB。
+// 采集失败时数值为零，对应的 known 为 false，不能按真实的零解释。
 type HostMetrics struct {
-	// ProcessMemBytes 进程总内存占用（RSS，字节）
-	ProcessMemBytes uint64 `json:"process_mem_bytes"`
-	// GoHeapBytes Go 堆内存（字节）
-	GoHeapBytes uint64 `json:"go_heap_bytes"`
-	// DiskFreeBytes 指定路径所在磁盘的剩余空间（字节）
-	DiskFreeBytes uint64 `json:"disk_free_bytes"`
-	// DiskTotalBytes 指定路径所在磁盘的总空间（字节）
-	DiskTotalBytes uint64 `json:"disk_total_bytes"`
-	// LoadAvg1 CPU 1 分钟负载（若不可用则为 0）
-	LoadAvg1 float64 `json:"load_avg_1"`
-	// LoadAvg5 CPU 5 分钟负载
-	LoadAvg5 float64 `json:"load_avg_5"`
-	// LoadAvg15 CPU 15 分钟负载
-	LoadAvg15 float64 `json:"load_avg_15"`
+	ProcessMemBytes     uint64 `json:"process_mem_bytes"`
+	ProcessRSSBytes     uint64 `json:"process_rss_bytes"`
+	ProcessRSSKnown     bool   `json:"process_rss_known"`
+	ProcessPeakRSSBytes uint64 `json:"process_peak_rss_bytes"`
+	ProcessPeakRSSKnown bool   `json:"process_peak_rss_known"`
+	GoHeapBytes         uint64 `json:"go_heap_bytes"` // runtime.MemStats.HeapAlloc
+	ContainerMemory
+	DiskFreeBytes  uint64      `json:"disk_free_bytes"`
+	DiskTotalBytes uint64      `json:"disk_total_bytes"`
+	DiskKnown      bool        `json:"disk_known"`
+	Filesystems    Filesystems `json:"filesystems"`
+	LoadAvg1       float64     `json:"load_avg_1"`
+	LoadAvg5       float64     `json:"load_avg_5"`
+	LoadAvg15      float64     `json:"load_avg_15"`
 }
 
-// GetHostMetrics 获取主机级指标
+// GetHostMetrics 兼容仅提供 RDB 路径的调用方。
 func GetHostMetrics(diskPath string) HostMetrics {
-	m := HostMetrics{}
-	m.ProcessMemBytes, m.GoHeapBytes = getProcessMemory()
-	m.DiskFreeBytes, m.DiskTotalBytes = getDiskSpace(diskPath)
-	m.LoadAvg1, m.LoadAvg5, m.LoadAvg15 = getLoadAvg()
-	return m
+	return GetHostMetricsForStorage(StoragePaths{RDB: diskPath})
 }
 
-func getProcessMemory() (rss uint64, heap uint64) {
+// GetHostMetricsForStorage 分别采集各存储路径，单项不可用不影响其余指标。
+func GetHostMetricsForStorage(paths StoragePaths) HostMetrics {
+	var m HostMetrics
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	heap = ms.Alloc
-
-	// 尝试获取进程 RSS（系统级）
-	var r syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &r); err == nil {
-		// Linux: Maxrss 单位 KB；Darwin: Maxrss 单位 bytes
-		rss = uint64(r.Maxrss)
-		if runtime.GOOS == "linux" {
-			rss *= 1024
-		}
+	m.GoHeapBytes = ms.HeapAlloc
+	m.ProcessRSSBytes, m.ProcessRSSKnown = currentRSS()
+	m.ProcessMemBytes = m.ProcessRSSBytes
+	m.ProcessPeakRSSBytes, m.ProcessPeakRSSKnown = peakRSS()
+	if runtime.GOOS == "linux" {
+		m.ContainerMemory = readContainerMemory("/proc/self")
 	}
-	if rss == 0 {
-		rss = ms.Sys + ms.HeapInuse // 近似值
-	}
-	return rss, heap
-}
-
-func getDiskSpace(path string) (free uint64, total uint64) {
-	if path == "" {
-		return 0, 0
-	}
-	// 获取路径所在目录（若是文件则取其父目录）
-	dir := path
-	if info, err := os.Stat(path); err == nil && !info.IsDir() {
-		dir = filepath.Dir(path)
-	}
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return 0, 0
-	}
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(dir, &stat); err != nil {
-		return 0, 0
-	}
-	// 块大小 * 块数
-	bsize := uint64(stat.Bsize)
-	free = bsize * uint64(stat.Bavail)
-	total = bsize * uint64(stat.Blocks)
-	return free, total
+	m.Filesystems.RDB = filesystem(paths.RDB)
+	m.Filesystems.AOF = filesystem(paths.AOF)
+	m.Filesystems.DiskKV = filesystem(paths.DiskKV)
+	m.DiskFreeBytes = m.Filesystems.RDB.FreeBytes
+	m.DiskTotalBytes = m.Filesystems.RDB.TotalBytes
+	m.DiskKnown = m.Filesystems.RDB.Known
+	m.LoadAvg1, m.LoadAvg5, m.LoadAvg15 = getLoadAvg()
+	return m
 }
 
 func getLoadAvg() (l1, l5, l15 float64) {
