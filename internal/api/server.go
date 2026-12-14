@@ -27,6 +27,7 @@ type Server struct {
 	statusAOFPath   string
 	version         string
 	server          *http.Server
+	mountExtra      func(*http.ServeMux)
 	cancel          context.CancelFunc
 	aof             atomic.Pointer[persistence.AOF]
 	rdb             *persistence.RDB
@@ -50,8 +51,17 @@ func NewServer(addr, token string, manager *redis.TenantManager, redisPort strin
 		persistencePath: persistencePath,
 		version:         config.Version,
 	}
-	s.server = s.newHTTPServer()
+	s.server = s.httpServer()
 	return s
+}
+
+// SetDiagnostics 在启动前注入可选路由。原管理接口不接受诊断凭据。
+func (s *Server) SetDiagnostics(mount func(*http.ServeMux)) {
+	s.mountExtra = mount
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.server = s.httpServer()
 }
 
 // SetStatusAOFPath 在 Serve 前设置仅供状态采集使用的路径，未打开日志时仍可检查容量。
@@ -117,7 +127,7 @@ func (s *Server) ready() bool {
 	return aof == nil || aof.HealthError() == nil
 }
 
-func (s *Server) newHTTPServer() *http.Server {
+func (s *Server) httpServer() *http.Server {
 	mux := http.NewServeMux()
 	probes := NewHandlers(s.manager, s.redisPort, s.persistencePath)
 	mux.HandleFunc("/api/v1/live", func(w http.ResponseWriter, r *http.Request) {
@@ -232,12 +242,32 @@ func (s *Server) newHTTPServer() *http.Server {
 			h.ServeHTTP(w, r)
 		})
 	}
+	var handler http.Handler = LoggingMiddleware(mux)
+	if s.mountExtra != nil {
+		// 浏览器、MCP 和节点采集不走原控制凭据、限流器或含客户端地址的访问日志。
+		root := http.NewServeMux()
+		root.Handle("/", handler)
+		s.mountExtra(root)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 新路由仅接受 TLS 或同机反代。无需相信客户端传入的转发头。
+			if r.TLS == nil {
+				peer, _, err := net.SplitHostPort(r.RemoteAddr)
+				if err != nil || !net.ParseIP(peer).IsLoopback() {
+					if _, pattern := root.Handler(r); pattern != "/" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+				}
+			}
+			root.ServeHTTP(w, r)
+		})
+	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	return &http.Server{
 		BaseContext:  func(net.Listener) context.Context { return baseCtx },
 		Addr:         s.addr,
-		Handler:      versionHeader(LoggingMiddleware(mux)),
+		Handler:      versionHeader(handler),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  60 * time.Second,

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"qlite-redis/config"
+	"qlite-redis/internal/adminplane"
 	"qlite-redis/internal/api"
 	"qlite-redis/internal/logger"
 	"qlite-redis/internal/persistence"
@@ -106,6 +107,19 @@ func run(ctx context.Context, cfg *config.Config) error {
 	})
 	defer redis.SetRoleStatus(nil)
 
+	// 先完成所有身份配置和依赖注入，再接收请求。未启用诊断时不发现身份源。
+	diagCtx, diagCancel := context.WithTimeout(ctx, 10*time.Second)
+	plane, err := adminplane.New(diagCtx, cfg, adminplane.Local{
+		Manager: manager, Log: apiSrv.AOF, Replica: replica, DumpPath: cfg.PersistencePath, AOFPath: cfg.AOFPath, Upstream: cfg.DiagnosticUpstream,
+	})
+	diagCancel()
+	if err != nil {
+		return fmt.Errorf("initialize diagnostics: %w", err)
+	}
+	if plane != nil {
+		apiSrv.SetDiagnostics(plane.Mount)
+	}
+
 	// 所有回调与依赖就绪后才开始处理请求。任一服务意外退出都关闭整个实例。
 	exited := make(chan error, 2)
 	serve := func(name string, fn func(net.Listener) error, ln net.Listener) {
@@ -126,6 +140,9 @@ func run(ctx context.Context, cfg *config.Config) error {
 	logger.Info("shutting down")
 	// 等控制面升主请求结束后再读取最终的 AOF 指针和角色。
 	err = errors.Join(err, apiSrv.Stop())
+	if plane != nil {
+		plane.Close()
+	}
 	if replica != nil {
 		replica.Stop()
 	}

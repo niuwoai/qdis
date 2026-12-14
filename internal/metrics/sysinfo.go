@@ -1,9 +1,12 @@
 package metrics
 
 import (
+	"context"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 )
@@ -50,38 +53,62 @@ func GetHostMetricsForStorage(paths StoragePaths) HostMetrics {
 	m.DiskFreeBytes = m.Filesystems.RDB.FreeBytes
 	m.DiskTotalBytes = m.Filesystems.RDB.TotalBytes
 	m.DiskKnown = m.Filesystems.RDB.Known
-	m.LoadAvg1, m.LoadAvg5, m.LoadAvg15 = getLoadAvg()
+	m.LoadAvg1, m.LoadAvg5, m.LoadAvg15, _ = getLoadAvg(context.Background())
 	return m
 }
 
-func getLoadAvg() (l1, l5, l15 float64) {
+// HostSample 区分真实的零和无法测量，不使用估算值冒充 RSS。
+type HostSample struct {
+	Heap, PeakRSS, Free, Total *int64
+	Load                       *float64
+}
+
+func SampleHost(ctx context.Context, dir string) HostSample {
+	var s HostSample
+	values := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(values)
+	if values[0].Value.Kind() == metrics.KindUint64 {
+		if raw := values[0].Value.Uint64(); raw <= math.MaxInt64 {
+			heap := int64(raw)
+			s.Heap = &heap
+		}
+	}
+	if peak, ok := peakRSS(); ok && peak > 0 && peak <= math.MaxInt64 {
+		p := int64(peak)
+		s.PeakRSS = &p
+	}
+	s.Free, s.Total = SampleDisk(dir)
+	if one, _, _, ok := getLoadAvg(ctx); ok {
+		s.Load = &one
+	}
+	return s
+}
+
+func SampleDisk(dir string) (free, total *int64) {
+	fs := filesystem(dir)
+	if !fs.Known || fs.TotalBytes == 0 || fs.TotalBytes > math.MaxInt64 || fs.FreeBytes > fs.TotalBytes {
+		return nil, nil
+	}
+	f, t := int64(fs.FreeBytes), int64(fs.TotalBytes)
+	return &f, &t
+}
+
+func getLoadAvg(ctx context.Context) (l1, l5, l15 float64, ok bool) {
 	switch runtime.GOOS {
 	case "linux":
-		return getLoadAvgLinux()
+		if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+			return parseLoad(string(data))
+		}
 	case "darwin":
-		return getLoadAvgDarwin()
-	default:
-		return 0, 0, 0
+		if data, err := execSysctlLoadavg(ctx); err == nil {
+			return parseLoad(data)
+		}
 	}
+	return 0, 0, 0, false
 }
 
-func getLoadAvgLinux() (l1, l5, l15 float64) {
-	data, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return 0, 0, 0
-	}
-	parts := strings.Fields(string(data))
-	if len(parts) < 3 {
-		return 0, 0, 0
-	}
-	l1, _ = strconv.ParseFloat(parts[0], 64)
-	l5, _ = strconv.ParseFloat(parts[1], 64)
-	l15, _ = strconv.ParseFloat(parts[2], 64)
-	return l1, l5, l15
-}
-
-func execSysctlLoadavg() (string, error) {
-	cmd := exec.Command("sysctl", "-n", "vm.loadavg")
+func execSysctlLoadavg(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, "sysctl", "-n", "vm.loadavg")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -93,20 +120,20 @@ func execSysctlLoadavg() (string, error) {
 	return strings.TrimSpace(s), nil
 }
 
-func getLoadAvgDarwin() (l1, l5, l15 float64) {
-	// Darwin: sysctl vm.loadavg 可能返回 loadavg 结构，用 exec 获取可读格式
-	out, err := execSysctlLoadavg()
-	if err != nil {
-		return 0, 0, 0
+func parseLoad(data string) (l1, l5, l15 float64, ok bool) {
+	var loads [3]float64
+	parts := strings.Fields(data)
+	if len(parts) < len(loads) {
+		return 0, 0, 0, false
 	}
-	parts := strings.Fields(out)
-	if len(parts) < 3 {
-		return 0, 0, 0
+	for i := range loads {
+		n, err := strconv.ParseFloat(parts[i], 64)
+		if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, 0, 0, false
+		}
+		loads[i] = n
 	}
-	l1, _ = strconv.ParseFloat(parts[0], 64)
-	l5, _ = strconv.ParseFloat(parts[1], 64)
-	l15, _ = strconv.ParseFloat(parts[2], 64)
-	return l1, l5, l15
+	return loads[0], loads[1], loads[2], true
 }
 
 // DumpFileSize 获取持久化文件大小（字节）

@@ -6,6 +6,15 @@ qlite-redis-linux-amd64
 
 # 构建产物输出目录
 /dist/
+/web/node_modules/
+/web/dist/
+/test/browser/node_modules/
+/web/.vite/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
 
 # 持久化文件
 dump.rdb

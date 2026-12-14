@@ -94,3 +94,18 @@ func TestFilesystemKnownZeroAndUnavailable(t *testing.T) {
 		})
 	}
 }
+
+func TestParseLoad(t *testing.T) {
+	for _, tc := range []struct {
+		raw string
+		one float64
+		ok  bool
+	}{
+		{"0 0 0", 0, true}, {"1.5 2 3 1/12 98", 1.5, true},
+		{"", 0, false}, {"1 bad 3", 0, false}, {"NaN 1 0", 0, false}, {"1 -1 0", 0, false},
+	} {
+		if got, _, _, ok := parseLoad(tc.raw); ok != tc.ok || got != tc.one {
+			t.Errorf("parseLoad(%q): got %v, %v", tc.raw, got, ok)
+		}
+	}
+}
