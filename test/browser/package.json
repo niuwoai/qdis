@@ -1,0 +1,9 @@
+{
+  "name": "qdis-browser-checks",
+  "version": "1.18.0-rc1",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "playwright-core": "1.56.1"
+  }
+}
