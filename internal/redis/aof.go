@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"time"
 
 	"github.com/tidwall/redcon"
@@ -23,21 +24,95 @@ type AOFLogger interface {
 
 // ReplayCommand 回放一条 Redis 写命令。
 func ReplayCommand(manager *TenantManager, instanceID string, dbIndex int, command string, args []string) error {
+	return ReplayCommandAt(manager, instanceID, dbIndex, command, args, 0)
+}
+
+func (t *TenantStore) commandTime() time.Time {
+	if at := t.replayAt.Load(); at > 0 {
+		return time.Unix(0, at)
+	}
+	return time.Now()
+}
+
+// 仅真实回放使用此包装；嵌入 replayConn 的普通测试连接仍可执行阻塞命令。
+type replayWriter struct{ replayConn }
+
+func (*replayWriter) mustNotBlock() bool { return true }
+
+// ReplayCommandAt 按日志中的历史时刻判断 TTL。回放和副本应用均与该租户的
+// 业务命令及过期回收互斥，其他租户的时钟和执行不受影响。
+func ReplayCommandAt(manager *TenantManager, instanceID string, dbIndex int, command string, args []string, atUnixNano int64) error {
 	tenant, err := manager.GetTenant(instanceID)
 	if err != nil {
 		return err
 	}
-	conn := &replayConn{}
-	setConnCtx(conn, &connCtx{instanceID: instanceID, authenticated: true, selectedDB: dbIndex, remoteAddr: "127.0.0.1:0"})
-	defer removeConnCtx(conn)
-
+	if dbIndex < 0 || dbIndex >= NumDBs {
+		return fmt.Errorf("invalid AOF database %d", dbIndex)
+	}
+	tenant.txMu.Lock()
+	defer tenant.txMu.Unlock()
+	defer tenant.replayAt.Store(0)
 	s := NewServer(":0", manager)
-	db := tenant.GetDB(dbIndex)
-	s.routeCommand(conn, tenant, db, command, args)
+	if command != batchCommand {
+		if err := s.replayOne(tenant, dbIndex, command, args, atUnixNano); err != nil {
+			return err
+		}
+		tenant.appliedAt.Store(atUnixNano)
+		return nil
+	}
+	effects, err := decodeWriteBatch(args)
+	if err != nil {
+		return err
+	}
+	for i, e := range effects {
+		if err := s.replayOne(tenant, e.db, e.cmd, e.args, e.at); err != nil {
+			return fmt.Errorf("apply AOF batch entry %d: %w", i+1, err)
+		}
+	}
+	tenant.appliedAt.Store(tenant.replayAt.Load())
+	return nil
+}
+
+// 先校验整个批次的结构，不允许嵌套或截断。日志批次不是外部 Redis 命令。
+func decodeWriteBatch(args []string) ([]writeEffect, error) {
+	var effects []writeEffect
+	for len(args) > 0 {
+		if len(args) < batchFields {
+			return nil, errors.New("incomplete AOF batch")
+		}
+		db, dbErr := strconv.Atoi(args[0])
+		at, timeErr := strconv.ParseInt(args[1], 10, 64)
+		n, countErr := strconv.Atoi(args[3])
+		if dbErr != nil || db < 0 || db >= NumDBs || timeErr != nil || at <= 0 || countErr != nil || n < 0 || n > len(args)-batchFields || args[2] == batchCommand || args[2] == "" {
+			return nil, errors.New("invalid AOF batch entry")
+		}
+		effects = append(effects, writeEffect{db: db, at: at, cmd: args[2], args: args[batchFields : batchFields+n]})
+		args = args[batchFields+n:]
+	}
+	if len(effects) == 0 {
+		return nil, errors.New("empty AOF batch")
+	}
+	return effects, nil
+}
+
+func (s *Server) replayOne(t *TenantStore, index int, cmd string, args []string, at int64) error {
+	// 旧格式可能没有时间戳。用负数区分无历史时刻的回放与普通请求，
+	// commandTime 仍取当前时间，配额检查则不会重复执行随机淘汰。
+	if at <= 0 {
+		at = -1
+	}
+	t.replayAt.Store(at)
+	db := t.GetDB(index)
+	if ok, err := replayStreamEffect(t, db, cmd, args); ok || err != nil {
+		return err
+	}
+	conn := &replayWriter{}
+	conn.ctx = &connCtx{instanceID: t.InstanceID, authenticated: true, selectedDB: index}
+	s.routeCommand(conn, t, db, cmd, args)
 	if conn.err != "" {
 		return errors.New(conn.err)
 	}
-	return nil
+	return t.StorageError()
 }
 
 type trackingConn struct {

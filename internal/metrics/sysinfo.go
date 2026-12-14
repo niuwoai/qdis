@@ -1,114 +1,114 @@
 package metrics
 
 import (
+	"context"
+	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
-// HostMetrics 主机级指标
+// HostMetrics 保留旧字段。process_mem_bytes 与当前 RSS 同源，disk_* 对应 RDB。
+// 采集失败时数值为零，对应的 known 为 false，不能按真实的零解释。
 type HostMetrics struct {
-	// ProcessMemBytes 进程总内存占用（RSS，字节）
-	ProcessMemBytes uint64 `json:"process_mem_bytes"`
-	// GoHeapBytes Go 堆内存（字节）
-	GoHeapBytes uint64 `json:"go_heap_bytes"`
-	// DiskFreeBytes 指定路径所在磁盘的剩余空间（字节）
-	DiskFreeBytes uint64 `json:"disk_free_bytes"`
-	// DiskTotalBytes 指定路径所在磁盘的总空间（字节）
-	DiskTotalBytes uint64 `json:"disk_total_bytes"`
-	// LoadAvg1 CPU 1 分钟负载（若不可用则为 0）
-	LoadAvg1 float64 `json:"load_avg_1"`
-	// LoadAvg5 CPU 5 分钟负载
-	LoadAvg5 float64 `json:"load_avg_5"`
-	// LoadAvg15 CPU 15 分钟负载
-	LoadAvg15 float64 `json:"load_avg_15"`
+	ProcessMemBytes     uint64 `json:"process_mem_bytes"`
+	ProcessRSSBytes     uint64 `json:"process_rss_bytes"`
+	ProcessRSSKnown     bool   `json:"process_rss_known"`
+	ProcessPeakRSSBytes uint64 `json:"process_peak_rss_bytes"`
+	ProcessPeakRSSKnown bool   `json:"process_peak_rss_known"`
+	GoHeapBytes         uint64 `json:"go_heap_bytes"` // runtime.MemStats.HeapAlloc
+	ContainerMemory
+	DiskFreeBytes  uint64      `json:"disk_free_bytes"`
+	DiskTotalBytes uint64      `json:"disk_total_bytes"`
+	DiskKnown      bool        `json:"disk_known"`
+	Filesystems    Filesystems `json:"filesystems"`
+	LoadAvg1       float64     `json:"load_avg_1"`
+	LoadAvg5       float64     `json:"load_avg_5"`
+	LoadAvg15      float64     `json:"load_avg_15"`
 }
 
-// GetHostMetrics 获取主机级指标
+// GetHostMetrics 兼容仅提供 RDB 路径的调用方。
 func GetHostMetrics(diskPath string) HostMetrics {
-	m := HostMetrics{}
-	m.ProcessMemBytes, m.GoHeapBytes = getProcessMemory()
-	m.DiskFreeBytes, m.DiskTotalBytes = getDiskSpace(diskPath)
-	m.LoadAvg1, m.LoadAvg5, m.LoadAvg15 = getLoadAvg()
+	return GetHostMetricsForStorage(StoragePaths{RDB: diskPath})
+}
+
+// GetHostMetricsForStorage 分别采集各存储路径，单项不可用不影响其余指标。
+func GetHostMetricsForStorage(paths StoragePaths) HostMetrics {
+	var m HostMetrics
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	m.GoHeapBytes = ms.HeapAlloc
+	m.ProcessRSSBytes, m.ProcessRSSKnown = currentRSS()
+	m.ProcessMemBytes = m.ProcessRSSBytes
+	m.ProcessPeakRSSBytes, m.ProcessPeakRSSKnown = peakRSS()
+	if runtime.GOOS == "linux" {
+		m.ContainerMemory = readContainerMemory("/proc/self")
+	}
+	m.Filesystems.RDB = filesystem(paths.RDB)
+	m.Filesystems.AOF = filesystem(paths.AOF)
+	m.Filesystems.DiskKV = filesystem(paths.DiskKV)
+	m.DiskFreeBytes = m.Filesystems.RDB.FreeBytes
+	m.DiskTotalBytes = m.Filesystems.RDB.TotalBytes
+	m.DiskKnown = m.Filesystems.RDB.Known
+	m.LoadAvg1, m.LoadAvg5, m.LoadAvg15, _ = getLoadAvg(context.Background())
 	return m
 }
 
-func getProcessMemory() (rss uint64, heap uint64) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	heap = ms.Alloc
+// HostSample 区分真实的零和无法测量，不使用估算值冒充 RSS。
+type HostSample struct {
+	Heap, PeakRSS, Free, Total *int64
+	Load                       *float64
+}
 
-	// 尝试获取进程 RSS（系统级）
-	var r syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &r); err == nil {
-		// Linux: Maxrss 单位 KB；Darwin: Maxrss 单位 bytes
-		rss = uint64(r.Maxrss)
-		if runtime.GOOS == "linux" {
-			rss *= 1024
+func SampleHost(ctx context.Context, dir string) HostSample {
+	var s HostSample
+	values := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(values)
+	if values[0].Value.Kind() == metrics.KindUint64 {
+		if raw := values[0].Value.Uint64(); raw <= math.MaxInt64 {
+			heap := int64(raw)
+			s.Heap = &heap
 		}
 	}
-	if rss == 0 {
-		rss = ms.Sys + ms.HeapInuse // 近似值
+	if peak, ok := peakRSS(); ok && peak > 0 && peak <= math.MaxInt64 {
+		p := int64(peak)
+		s.PeakRSS = &p
 	}
-	return rss, heap
+	s.Free, s.Total = SampleDisk(dir)
+	if one, _, _, ok := getLoadAvg(ctx); ok {
+		s.Load = &one
+	}
+	return s
 }
 
-func getDiskSpace(path string) (free uint64, total uint64) {
-	if path == "" {
-		return 0, 0
+func SampleDisk(dir string) (free, total *int64) {
+	fs := filesystem(dir)
+	if !fs.Known || fs.TotalBytes == 0 || fs.TotalBytes > math.MaxInt64 || fs.FreeBytes > fs.TotalBytes {
+		return nil, nil
 	}
-	// 获取路径所在目录（若是文件则取其父目录）
-	dir := path
-	if info, err := os.Stat(path); err == nil && !info.IsDir() {
-		dir = filepath.Dir(path)
-	}
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return 0, 0
-	}
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(dir, &stat); err != nil {
-		return 0, 0
-	}
-	// 块大小 * 块数
-	bsize := uint64(stat.Bsize)
-	free = bsize * uint64(stat.Bavail)
-	total = bsize * uint64(stat.Blocks)
-	return free, total
+	f, t := int64(fs.FreeBytes), int64(fs.TotalBytes)
+	return &f, &t
 }
 
-func getLoadAvg() (l1, l5, l15 float64) {
+func getLoadAvg(ctx context.Context) (l1, l5, l15 float64, ok bool) {
 	switch runtime.GOOS {
 	case "linux":
-		return getLoadAvgLinux()
+		if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+			return parseLoad(string(data))
+		}
 	case "darwin":
-		return getLoadAvgDarwin()
-	default:
-		return 0, 0, 0
+		if data, err := execSysctlLoadavg(ctx); err == nil {
+			return parseLoad(data)
+		}
 	}
+	return 0, 0, 0, false
 }
 
-func getLoadAvgLinux() (l1, l5, l15 float64) {
-	data, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return 0, 0, 0
-	}
-	parts := strings.Fields(string(data))
-	if len(parts) < 3 {
-		return 0, 0, 0
-	}
-	l1, _ = strconv.ParseFloat(parts[0], 64)
-	l5, _ = strconv.ParseFloat(parts[1], 64)
-	l15, _ = strconv.ParseFloat(parts[2], 64)
-	return l1, l5, l15
-}
-
-func execSysctlLoadavg() (string, error) {
-	cmd := exec.Command("sysctl", "-n", "vm.loadavg")
+func execSysctlLoadavg(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, "sysctl", "-n", "vm.loadavg")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -120,20 +120,20 @@ func execSysctlLoadavg() (string, error) {
 	return strings.TrimSpace(s), nil
 }
 
-func getLoadAvgDarwin() (l1, l5, l15 float64) {
-	// Darwin: sysctl vm.loadavg 可能返回 loadavg 结构，用 exec 获取可读格式
-	out, err := execSysctlLoadavg()
-	if err != nil {
-		return 0, 0, 0
+func parseLoad(data string) (l1, l5, l15 float64, ok bool) {
+	var loads [3]float64
+	parts := strings.Fields(data)
+	if len(parts) < len(loads) {
+		return 0, 0, 0, false
 	}
-	parts := strings.Fields(out)
-	if len(parts) < 3 {
-		return 0, 0, 0
+	for i := range loads {
+		n, err := strconv.ParseFloat(parts[i], 64)
+		if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, 0, 0, false
+		}
+		loads[i] = n
 	}
-	l1, _ = strconv.ParseFloat(parts[0], 64)
-	l5, _ = strconv.ParseFloat(parts[1], 64)
-	l15, _ = strconv.ParseFloat(parts[2], 64)
-	return l1, l5, l15
+	return loads[0], loads[1], loads[2], true
 }
 
 // DumpFileSize 获取持久化文件大小（字节）

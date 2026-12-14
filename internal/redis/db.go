@@ -37,7 +37,7 @@ type entry struct {
 	// 破坏任一条都会造成「读出来的值悄悄变了」这类最难查的 bug，
 	// TestStringBufferAliasing 专门盯这两条。
 	buf []byte
-	obj any // 集合类容器：map[string]string / *List / map[string]struct{} / *SortedSet / *Stream
+	obj any // 集合类容器：*hashIndex / *List / *setIndex / *SortedSet / *Stream
 
 	// meta 把 order 下标、值类型与 TTL 标志压在一个 uint32 内：
 	//   bits  0..27: order 下标（单 DB 最多约 2.68 亿 key）
@@ -137,27 +137,14 @@ func newRedisDB(tenant *TenantStore, index int) *RedisDB {
 	}
 }
 
-// 按类型取值的辅助方法。返回 ok=false 表示 key 不存在或类型不符——
-// 与旧的「按类型分表直接索引」语义一致，调用方无需改判断逻辑。
-// 调用方必须已持有 tenant 锁。
+// 按类型取值的辅助方法。调用方必须已持有 tenant 锁。
+// 字符串返回 ok=false 时还要检查 StorageError，区分键不存在、类型不符和磁盘故障。
 
 // stringVal 返回值的**副本**。需要长期持有、放进结果集合、或存进另一个 entry
 // 的场合用它——拿走的是一份独立的字符串，不受后续 APPEND 影响。
 func (db *RedisDB) stringVal(key string) (string, bool) {
-	if e, ok := db.entries[key]; ok && e.valueType() == TypeString {
-		if db.tenant.storageMode == StorageModeDiskKV {
-			value, err := db.tenant.diskKV.get(db.index, key)
-			if err == nil && value != nil {
-				return string(value), true
-			}
-			if e.buf != nil {
-				return string(e.buf), true
-			}
-			return "", false
-		}
-		return string(e.buf), true
-	}
-	return "", false
+	value, ok := db.stringBytes(key)
+	return string(value), ok
 }
 
 // stringBytes 返回底层切片本身，不复制。
@@ -169,14 +156,7 @@ func (db *RedisDB) stringVal(key string) (string, bool) {
 func (db *RedisDB) stringBytes(key string) ([]byte, bool) {
 	if e, ok := db.entries[key]; ok && e.valueType() == TypeString {
 		if db.tenant.storageMode == StorageModeDiskKV {
-			value, err := db.tenant.diskKV.get(db.index, key)
-			if err == nil && value != nil {
-				return value, true
-			}
-			if e.buf != nil {
-				return e.buf, true
-			}
-			return nil, false
+			return db.tenant.diskKV.getIndexed(db.index, key)
 		}
 		return e.buf, true
 	}
@@ -185,7 +165,7 @@ func (db *RedisDB) stringBytes(key string) ([]byte, bool) {
 
 func (db *RedisDB) hashVal(key string) (map[string]string, bool) {
 	if e, ok := db.entries[key]; ok && e.valueType() == TypeHash {
-		return e.obj.(map[string]string), true
+		return e.hashIndex().dict, true
 	}
 	return nil, false
 }
@@ -199,7 +179,7 @@ func (db *RedisDB) listVal(key string) (*List, bool) {
 
 func (db *RedisDB) setVal(key string) (map[string]struct{}, bool) {
 	if e, ok := db.entries[key]; ok && e.valueType() == TypeSet {
-		return e.obj.(map[string]struct{}), true
+		return e.setIndex().dict, true
 	}
 	return nil, false
 }
@@ -241,14 +221,14 @@ func (db *RedisDB) keyExpiredNowUnsafe(key string) bool {
 	if !ok || !e.hasTTL() {
 		return false
 	}
-	return time.Now().UnixNano() > db.ttlKeys[key]
+	return db.tenant.commandTime().UnixNano() >= db.ttlKeys[key]
 }
 
 // isKeyExpiredUnsafe 检查键是否过期，调用方必须已持有 tenant 锁。
 // 批量遍历场景用它共享一次取时；单 key 场景请用 keyExpiredNowUnsafe。
 func (db *RedisDB) isKeyExpiredUnsafe(key string, nowNano int64) bool {
 	e, ok := db.entries[key]
-	return ok && e.hasTTL() && nowNano > db.ttlKeys[key]
+	return ok && e.hasTTL() && nowNano >= db.ttlKeys[key]
 }
 
 // estimateEntryMemoryUnsafe 估算一个条目的完整内存占用，
@@ -263,15 +243,15 @@ func (db *RedisDB) estimateEntryMemoryUnsafe(key string, e *entry) int64 {
 
 	switch e.valueType() {
 	case TypeString:
-		if db.tenant.storageMode == StorageModeMemory || e.buf != nil {
+		if db.tenant.storageMode == StorageModeMemory {
 			size += stringBufSize(e.buf)
 		}
 	case TypeHash:
-		size += hashTotalSize(e.obj.(map[string]string))
+		size += hashTotalSize(e.hashIndex().dict)
 	case TypeList:
 		size += listTotalSize(e.obj.(*List))
 	case TypeSet:
-		size += setTotalSize(e.obj.(map[string]struct{}))
+		size += setTotalSize(e.setIndex().dict)
 	case TypeZSet:
 		size += zsetTotalSize(e.obj.(*SortedSet))
 	case TypeStream:
@@ -296,20 +276,33 @@ func (db *RedisDB) deleteKeyUnsafe(key string) bool {
 	if !ok {
 		return false
 	}
+	if db.tenant.StorageError() != nil {
+		return false
+	}
+	if e.valueType() == TypeString && db.tenant.storageMode == StorageModeDiskKV {
+		if err := db.tenant.diskKV.delete(db.index, key); err != nil {
+			return false
+		}
+	}
+	db.removeEntryUnsafe(key, e)
+	return true
+}
+
+// removeEntryUnsafe 只更新内存索引与账目。磁盘操作须已提交，不能再次删除刚写入的值。
+func (db *RedisDB) removeEntryUnsafe(key string, e *entry) {
+	if e.valueType() == TypeStream {
+		db.signalStream(key)
+	}
 	freedBytes := db.estimateEntryMemoryUnsafe(key, e)
 	delete(db.entries, key)
 	if e.hasTTL() {
 		delete(db.ttlKeys, key)
-	}
-	if e.valueType() == TypeString && db.tenant.storageMode == StorageModeDiskKV {
-		_ = db.tenant.diskKV.delete(db.index, key)
 	}
 	db.unlinkKeyOrderUnsafe(e)
 	db.tenant.usedBytes -= freedBytes
 	if db.tenant.usedBytes < 0 {
 		db.tenant.usedBytes = 0
 	}
-	return true
 }
 
 // GetKeyCount 获取当前 db 的 key 数量
@@ -319,16 +312,25 @@ func (db *RedisDB) GetKeyCount() int {
 	return len(db.entries)
 }
 
-// cleanExpiredKeysUnsafe 清理当前 db 的过期键，调用方需未持锁
-func (db *RedisDB) cleanExpiredKeysUnsafe() {
-	db.tenant.mu.Lock()
-	defer db.tenant.mu.Unlock()
+// FinishRecovery 仅在主库启动或升主时、历史全部应用后调用。折叠和从库
+// 追赶过程中仍可能收到早于过期时间的 PERSIST，不能提前按墙钟清理。
+func (tm *TenantManager) FinishRecovery() error {
 	now := time.Now().UnixNano()
-	for key, expireAt := range db.ttlKeys {
-		if now > expireAt {
-			db.deleteKeyUnsafe(key)
+	for _, tenant := range *tm.tenantIndex.Load() {
+		tenant.mu.Lock()
+		for _, db := range tenant.dbs {
+			for key, expireAt := range db.ttlKeys {
+				if now >= expireAt && db.deleteKeyUnsafe(key) {
+					tenant.watch.touch(db.index, []string{key})
+				}
+			}
+		}
+		tenant.mu.Unlock()
+		if err := tenant.StorageError(); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 // ── 持久化访问器 ─────────────────────────────────────────────────
@@ -349,9 +351,11 @@ func (db *RedisDB) GetStringKeys() map[string]string {
 	m := make(map[string]string)
 	for k, e := range db.entries {
 		if e.valueType() == TypeString {
-			if value, ok := db.stringVal(k); ok {
-				m[k] = value
+			value, ok := db.stringVal(k)
+			if !ok {
+				return nil
 			}
+			m[k] = value
 		}
 	}
 	return m
@@ -361,7 +365,7 @@ func (db *RedisDB) GetHashKeys() map[string]map[string]string {
 	m := make(map[string]map[string]string)
 	for k, e := range db.entries {
 		if e.valueType() == TypeHash {
-			m[k] = e.obj.(map[string]string)
+			m[k] = e.hashIndex().dict
 		}
 	}
 	return m
@@ -381,7 +385,7 @@ func (db *RedisDB) GetSetKeys() map[string]map[string]struct{} {
 	m := make(map[string]map[string]struct{})
 	for k, e := range db.entries {
 		if e.valueType() == TypeSet {
-			m[k] = e.obj.(map[string]struct{})
+			m[k] = e.setIndex().dict
 		}
 	}
 	return m
@@ -436,7 +440,11 @@ type PersistenceEntry struct {
 //
 // 它只负责暴露 entry 的当前视图，不分配按类型的临时 map。可变容器只在回调
 // 期间有效；StringBytes 的生命周期见 PersistenceEntry 注释。
-func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) {
+// 磁盘故障时停止遍历，调用方应丢弃本次快照。
+func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) error {
+	if err := db.tenant.StorageError(); err != nil {
+		return err
+	}
 	for key, e := range db.entries {
 		expireAt := int64(0)
 		if e.hasTTL() {
@@ -449,13 +457,17 @@ func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) {
 		}
 		switch e.valueType() {
 		case TypeString:
-			item.StringBytes, _ = db.stringBytes(key)
+			value, ok := db.stringBytes(key)
+			if !ok {
+				return db.tenant.StorageError()
+			}
+			item.StringBytes = value
 		case TypeHash:
-			item.Hash = e.obj.(map[string]string)
+			item.Hash = e.hashIndex().dict
 		case TypeList:
 			item.List = e.obj.(*List)
 		case TypeSet:
-			item.Set = e.obj.(map[string]struct{})
+			item.Set = e.setIndex().dict
 		case TypeZSet:
 			item.ZSet = e.obj.(*SortedSet)
 		case TypeStream:
@@ -463,6 +475,7 @@ func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) {
 		}
 		visit(item)
 	}
+	return db.tenant.StorageError()
 }
 
 // ResetForPersistence 清空当前逻辑库，并按预期 key 数预分配最终 keyspace。
@@ -470,7 +483,12 @@ func (db *RedisDB) VisitForPersistence(visit func(PersistenceEntry)) {
 // 仅供持久化恢复使用，调用方必须持有 tenant 写锁。与旧的 SetKeys 不同，
 // 它不要求先物化一张 key->type 临时表；流式解码器可以随后逐条调用
 // LoadEntryForPersistence，把峰值临时内存限制在当前一条记录内。
-func (db *RedisDB) ResetForPersistence(expectedKeys int) {
+func (db *RedisDB) ResetForPersistence(expectedKeys int) error {
+	if db.tenant.storageMode == StorageModeDiskKV {
+		if err := db.tenant.diskKV.clearDB(db.index); err != nil {
+			return err
+		}
+	}
 	for key, e := range db.entries {
 		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e)
 	}
@@ -486,9 +504,7 @@ func (db *RedisDB) ResetForPersistence(expectedKeys int) {
 	db.longOrderKeyLens = nil
 	db.ttlKeys = make(map[string]int64)
 	db.tinyValues = nil
-	if db.tenant.diskKV != nil {
-		_ = db.tenant.diskKV.clearDB(db.index)
-	}
+	return nil
 }
 
 // LoadEntryForPersistence 把一条已经解码的记录直接挂入最终 keyspace。
@@ -496,7 +512,7 @@ func (db *RedisDB) ResetForPersistence(expectedKeys int) {
 // StringBytes 的所有权会移交给数据库，调用方不得再修改；集合对象同理。
 // 返回 false 表示类型无效、值缺失或 key 重复。调用方必须持有 tenant 写锁。
 func (db *RedisDB) LoadEntryForPersistence(item PersistenceEntry) bool {
-	if _, exists := db.entries[item.Key]; exists {
+	if _, exists := db.entries[item.Key]; exists || db.tenant.StorageError() != nil {
 		return false
 	}
 	typ := parseValueType(item.Type)
@@ -518,7 +534,7 @@ func (db *RedisDB) LoadEntryForPersistence(item PersistenceEntry) bool {
 		if item.Hash == nil {
 			return false
 		}
-		e.obj = item.Hash
+		e.setObject(item.Hash)
 	case TypeList:
 		if item.List == nil {
 			return false
@@ -528,7 +544,7 @@ func (db *RedisDB) LoadEntryForPersistence(item PersistenceEntry) bool {
 		if item.Set == nil {
 			return false
 		}
-		e.obj = item.Set
+		e.setObject(item.Set)
 	case TypeZSet:
 		if item.ZSet == nil {
 			return false
@@ -591,21 +607,25 @@ func (db *RedisDB) attachLoaded(key string, typ valueType, set func(e *entry)) {
 	}
 }
 
-func (db *RedisDB) SetStringKeys(m map[string]string) {
+func (db *RedisDB) SetStringKeys(m map[string]string) error {
+	if db.tenant.storageMode == StorageModeDiskKV {
+		values := make(map[string]string, len(m))
+		for key, value := range m {
+			db.attachLoaded(key, TypeString, func(*entry) { values[key] = value })
+		}
+		return db.tenant.diskKV.setMany(db.index, values)
+	}
 	for k, v := range m {
 		db.attachLoaded(k, TypeString, func(e *entry) {
-			if db.tenant.storageMode == StorageModeDiskKV {
-				_ = db.tenant.diskKV.set(db.index, k, []byte(v))
-				return
-			}
 			e.buf = exactBytes(db.canonicalTinyValueUnsafe(v))
 		})
 	}
+	return nil
 }
 
 func (db *RedisDB) SetHashKeys(m map[string]map[string]string) {
 	for k, v := range m {
-		db.attachLoaded(k, TypeHash, func(e *entry) { e.obj = v })
+		db.attachLoaded(k, TypeHash, func(e *entry) { e.setObject(v) })
 	}
 }
 
@@ -617,7 +637,7 @@ func (db *RedisDB) SetListKeys(m map[string]*List) {
 
 func (db *RedisDB) SetSetKeys(m map[string]map[string]struct{}) {
 	for k, v := range m {
-		db.attachLoaded(k, TypeSet, func(e *entry) { e.obj = v })
+		db.attachLoaded(k, TypeSet, func(e *entry) { e.setObject(v) })
 	}
 }
 

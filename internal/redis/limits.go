@@ -130,7 +130,7 @@ func nowSecond() uint32 {
 
 // CheckQPS 检查 QPS 限制（总命令数/秒）
 func (ts *TenantStore) CheckQPS() error {
-	if ts.qps.allow(ts.qpsLimit.Load(), nowSecond()) {
+	if ts.qps.allow(int64(ts.GetQPSLimit()), nowSecond()) {
 		return nil
 	}
 	return ErrRateLimit
@@ -138,7 +138,7 @@ func (ts *TenantStore) CheckQPS() error {
 
 // CheckTPS 检查 TPS 限制（写命令数/秒）
 func (ts *TenantStore) CheckTPS() error {
-	if ts.tps.allow(ts.tpsLimit.Load(), nowSecond()) {
+	if ts.tps.allow(int64(ts.GetTPSLimit()), nowSecond()) {
 		return nil
 	}
 	return ErrTPSLimit

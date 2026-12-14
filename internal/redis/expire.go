@@ -28,6 +28,9 @@ const (
 // 确定上界，与 keyspace 大小无关。
 type expirationCollector struct {
 	manager *TenantManager
+	gate    sync.Mutex // 与暂停、恢复同步，保证暂停返回后没有正在进行的回收
+	pauses  int
+	wg      sync.WaitGroup
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -44,7 +47,9 @@ func newExpirationCollector(m *TenantManager) *expirationCollector {
 }
 
 func (c *expirationCollector) start() {
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
 		ticker := time.NewTicker(expireCycleInterval)
 		defer ticker.Stop()
 		for {
@@ -62,10 +67,32 @@ func (c *expirationCollector) start() {
 
 func (c *expirationCollector) stop() {
 	c.stopOnce.Do(func() { close(c.stopCh) })
+	c.wg.Wait()
+}
+
+// PauseExpiration 保留历史基线中的 TTL，直到相关日志全部应用。允许嵌套暂停。
+func (tm *TenantManager) PauseExpiration() func() {
+	c := tm.collector
+	if c == nil {
+		return func() {}
+	}
+	c.gate.Lock()
+	c.pauses++
+	c.gate.Unlock()
+	return sync.OnceFunc(func() {
+		c.gate.Lock()
+		c.pauses--
+		c.gate.Unlock()
+	})
 }
 
 // runCycle 对当前所有租户各做一次抽样回收。
 func (c *expirationCollector) runCycle() {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	if c.pauses != 0 {
+		return
+	}
 	// 先快照租户列表，避免持有 manager 锁时去抢租户锁
 	c.manager.mu.RLock()
 	tenants := make([]*TenantStore, 0, len(c.manager.tenants))
@@ -91,6 +118,8 @@ func (c *expirationCollector) runCycle() {
 
 // collectExpired 对该租户的所有逻辑库做一次抽样过期回收。
 func (ts *TenantStore) collectExpired() {
+	shard := ts.txMu.RLock(0)
+	defer ts.txMu.RUnlock(shard)
 	for i := 0; i < NumDBs; i++ {
 		ts.dbs[i].collectExpired()
 	}
@@ -119,11 +148,14 @@ func (db *RedisDB) collectExpiredRound() (sampled, expired int) {
 	}
 
 	nowNano := time.Now().UnixNano()
+	if at := db.tenant.appliedAt.Load(); ReplicaMode.Load() && at < nowNano {
+		nowNano = at
+	}
 	// Go 的 map 遍历起点是随机的，直接截断前 N 个即可视作随机抽样
 	victims := make([]string, 0, expireSampleSize)
 	for key, expireAt := range db.ttlKeys {
 		sampled++
-		if e, ok := db.entries[key]; ok && e.hasTTL() && nowNano > expireAt {
+		if e, ok := db.entries[key]; ok && e.hasTTL() && nowNano >= expireAt {
 			victims = append(victims, key)
 		}
 		if sampled >= expireSampleSize {
@@ -132,8 +164,11 @@ func (db *RedisDB) collectExpiredRound() (sampled, expired int) {
 	}
 
 	for _, key := range victims {
-		db.deleteKeyUnsafe(key)
+		if db.deleteKeyUnsafe(key) {
+			db.tenant.watch.touch(db.index, []string{key})
+			expired++
+		}
 	}
-	db.tenant.expiredKeys.Add(int64(len(victims)))
-	return sampled, len(victims)
+	db.tenant.expiredKeys.Add(int64(expired))
+	return sampled, expired
 }

@@ -79,7 +79,7 @@ func (s *Server) push(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args [
 	for _, v := range values {
 		delta += listElementSize(v)
 	}
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
+	if !tenant.hasRoomExceptUnsafe(db.newKeyBaseCharge(key)+delta, db, key) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -291,7 +291,7 @@ func (s *Server) cmdLSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 	delta := listElementSize(value) - listElementSize(old)
-	if delta > 0 && !tenant.hasRoomUnsafe(delta) {
+	if delta > 0 && !tenant.hasRoomExceptUnsafe(delta, db, args[0]) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -389,22 +389,25 @@ func (s *Server) cmdLInsert(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 
-	list := s.listForWrite(conn, db, key, false, func() { conn.WriteInt(0) })
+	list := s.listForWrite(conn, db, key, false, func() {
+		suppressEffect(conn)
+		conn.WriteInt(0)
+	})
 	if list == nil {
 		return
 	}
-
+	// 未命中 pivot 时不会插入，必须在可能触发淘汰的配额检查之前返回。
+	if len(list.Positions(pivot, 1, 1, 0)) == 0 {
+		suppressEffect(conn)
+		conn.WriteInt(-1)
+		return
+	}
 	delta := listElementSize(value)
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
+	if !tenant.hasRoomExceptUnsafe(delta, db, key) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
-
 	n := list.Insert(before, pivot, value)
-	if n < 0 {
-		conn.WriteInt(-1) // pivot 不存在
-		return
-	}
 	tenant.usedBytes += delta
 	conn.WriteInt(n)
 }
@@ -530,6 +533,23 @@ func (s *Server) cmdLMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	s.moveBetweenLists(conn, tenant, db, args[0], args[1], fromFront, toFront)
 }
 
+// hasRoomForListMoveUnsafe 供普通和阻塞搬运共用。移动元素本身不增加用量，
+// 只需预留新键的成本，并扣除源列表清空时一并释放的键和 TTL 开销。
+// 调用方已持有租户写锁，且已完成两端的过期、类型和源非空检查。
+func (db *RedisDB) hasRoomForListMoveUnsafe(srcKey, dstKey string, src *List) bool {
+	if srcKey == dstKey {
+		return true
+	}
+	delta := db.newKeyBaseCharge(dstKey)
+	if src.Len() == 1 {
+		delta -= keyBaseSize(srcKey)
+		if db.entries[srcKey].hasTTL() {
+			delta -= ttlOverheadBytes
+		}
+	}
+	return db.tenant.hasRoomExceptUnsafe(delta, db, srcKey, dstKey)
+}
+
 // moveBetweenLists 是 RPOPLPUSH / LMOVE 的共同实现。
 // 源与目的同为一个 key 时相当于列表内部的轮转，Redis 允许这种用法。
 func (s *Server) moveBetweenLists(conn redcon.Conn, tenant *TenantStore, db *RedisDB, srcKey, dstKey string, fromFront, toFront bool) {
@@ -545,7 +565,12 @@ func (s *Server) moveBetweenLists(conn redcon.Conn, tenant *TenantStore, db *Red
 
 	src, ok := db.listVal(srcKey)
 	if !ok || src.Len() == 0 {
+		suppressEffect(conn)
 		conn.WriteNull()
+		return
+	}
+	if !db.hasRoomForListMoveUnsafe(srcKey, dstKey, src) {
+		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
 

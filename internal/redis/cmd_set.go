@@ -24,10 +24,8 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 
 	set, exists := db.setVal(key)
-	if !exists {
-		set = make(map[string]struct{})
-	}
-	uniqueMembers := make(map[string]struct{}, len(members))
+	// 新集合会直接接管去重结果，容量随唯一成员数量增长。
+	uniqueMembers := make(map[string]struct{})
 	for _, member := range members {
 		uniqueMembers[member] = struct{}{}
 	}
@@ -36,22 +34,32 @@ func (s *Server) cmdSAdd(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	added := 0
 	var totalDelta int64
 	for member := range uniqueMembers {
-		if _, exists := set[member]; !exists {
-			totalDelta += setMemberSize(member)
-			added++
+		if _, exists := set[member]; exists {
+			delete(uniqueMembers, member)
+			continue
 		}
+		totalDelta += setMemberSize(member)
+		added++
 	}
 
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + totalDelta) {
-		conn.WriteError("ERR memory limit exceeded")
+	if added == 0 {
+		suppressEffect(conn)
+		conn.WriteInt(0)
+		return
+	}
+	totalDelta += setScanOverhead(len(set)+added) - setScanOverhead(len(set))
+	if !tenant.hasRoomExceptUnsafe(db.newKeyBaseCharge(key)+totalDelta, db, key) {
+		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
 
-	for member := range uniqueMembers {
-		set[member] = struct{}{}
-	}
 	if !exists {
-		db.setKeyTypeUnsafe(key, TypeSet).obj = set
+		db.setKeyTypeUnsafe(key, TypeSet).setObject(uniqueMembers)
+	} else {
+		idx := db.entries[key].setIndex()
+		for member := range uniqueMembers {
+			idx.insert(member, struct{}{})
+		}
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -83,14 +91,16 @@ func (s *Server) cmdSRem(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	removed := 0
 	var freedBytes int64
+	idx := db.entries[key].setIndex()
 	for _, member := range members {
 		if _, exists := set[member]; exists {
 			freedBytes += setMemberSize(member)
-			delete(set, member)
+			idx.remove(member)
 			removed++
 		}
 	}
 
+	freedBytes += setScanOverhead(len(set)+removed) - setScanOverhead(len(set))
 	if len(set) == 0 {
 		db.dropEmptyCollectionUnsafe(key)
 	}

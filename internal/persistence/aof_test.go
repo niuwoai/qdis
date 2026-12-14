@@ -121,14 +121,14 @@ func TestAOFRewriteDumpsRDBAndTruncatesLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat() error = %v", err)
 	}
-	if info.Size() != 0 {
-		t.Fatalf("rewritten AOF size = %d, want 0", info.Size())
+	if info.Size() != aofBaseBytes {
+		t.Fatalf("rewritten AOF size = %d, want only the %d-byte generation record", info.Size(), aofBaseBytes)
 	}
 
-	replayManager := redis.NewTenantManager()
+	replayManager := pairTestManager(t)
 	replayRDB := NewRDB(rdbPath, 1, replayManager)
-	if err := replayRDB.Load(); err != nil {
-		t.Fatalf("RDB Load() error = %v", err)
+	if err := replayRDB.LoadForAOF(aofPath); err != nil {
+		t.Fatalf("RDB LoadForAOF() error = %v", err)
 	}
 	replayAOF := NewAOF(aofPath, AOFSyncAlways, replayManager)
 	if err := replayAOF.Replay(); err != nil {
@@ -145,6 +145,22 @@ func TestAOFRewriteDumpsRDBAndTruncatesLog(t *testing.T) {
 	tenant.RUnlock()
 	if got != "v" {
 		t.Fatalf("replayed value = %q, want v", got)
+	}
+}
+
+func TestGenerationHeaderCannotBeReplayedAsIncrement(t *testing.T) {
+	paths := pairTestPaths(t)
+	manager := pairTestManager(t)
+	rdb := NewRDB(paths.rdb, 1, manager)
+	requirePairOK(t, rdb.PreparePromotion(paths.aof))
+	header := pairTestFile(t, paths.aof)
+	if err := ApplyEntry(manager, AOFEntry{Type: aofBaseType}); err == nil {
+		t.Fatal("duplicate replication header accepted as an increment")
+	}
+	requirePairOK(t, os.WriteFile(paths.aof, append(header, header...), 0600))
+	requirePairOK(t, rdb.LoadForAOF(paths.aof))
+	if err := NewAOF(paths.aof, AOFSyncAlways, manager).Replay(); err == nil {
+		t.Fatal("generation header accepted outside the first line")
 	}
 }
 

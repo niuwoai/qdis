@@ -2,9 +2,11 @@ package redis
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -19,16 +21,15 @@ import (
 // 重新起算，本该早已过期的 key 会复活并再活 30 秒。改写成 PXAT 后，重放结果
 // 与命令写入时的语义一致。
 //
-// 已知局限：过期本身不会写入 AOF 删除记录，因此「写入 → 过期 → 重启」的 key
-// 仍可能被重放成一个已过期的 key（读取时由惰性过期兜底删除）。彻底修复需要
-// 按副作用而非按命令记录 AOF，属于后续工作。
+// 写处理器给出实际效果时优先使用该效果。此处只为没有指定替代命令的路径兜底。
+// 重放阶段按历史时刻判断 TTL，完成整段恢复后再清理最终到期的键。
 func normalizeForAOF(command string, args []string) (string, []string) {
 	switch command {
 	case "SET":
 		if len(args) < 2 {
 			return command, args
 		}
-		opts, errMsg := parseSetOptions("SET", args[2:])
+		opts, errMsg := parseSetOptions("SET", args[2:], time.Now)
 		if errMsg != "" || !opts.hasExp {
 			return command, args
 		}
@@ -112,7 +113,7 @@ type Server struct {
 	manager     *TenantManager
 	pubSub      *PubSubManager
 	redisServer *redcon.Server
-	aof         AOFLogger
+	aof         atomic.Pointer[logTarget]
 
 	// 已从 redcon 读循环接管的订阅连接。redcon.Server.Close() 管不到它们，
 	// 必须由这里在停机时逐个关闭。
@@ -202,42 +203,25 @@ func (s *Server) releaseSubscriber(sub *subscriber) {
 
 // SetAOF 设置 AOF 追加日志。
 func (s *Server) SetAOF(aof AOFLogger) {
-	s.aof = aof
+	if aof == nil {
+		s.aof.Store(nil)
+		return
+	}
+	s.aof.Store(&logTarget{AOFLogger: aof})
 }
+
+// ActivateAOF 仅在从库完成持久化准备后、解除只读之前调用。
+func (s *Server) ActivateAOF(aof AOFLogger) { s.SetAOF(aof) }
 
 // Start 启动服务器
 func (s *Server) Start() error {
-	s.redisServer = redcon.NewServer(s.addr,
-		s.handleCommand,
-		func(conn redcon.Conn) bool {
-			// 单 IP 连接数限制
-			if !globalGuard.CanAcceptConnection(conn.RemoteAddr()) {
-				logger.Warn("connection rejected: too many per IP", "remote", conn.RemoteAddr())
-				return false
-			}
-			// 连接建立时初始化上下文
-			setConnCtx(conn, &connCtx{
-				authenticated: false,
-				remoteAddr:    conn.RemoteAddr(),
-				id:            int(connSeq.Add(1)),
-			})
-			// 不发送欢迎语，否则会破坏 RESP 协议（客户端会将欢迎语误认为第一条命令的响应）
-			return true
-		},
-		func(conn redcon.Conn, err error) {
-			// detach 也会触发这个回调。被订阅循环接管的连接还活着，
-			// 清理必须留给 releaseSubscriber，否则订阅刚建立就被摘掉。
-			c := getConnCtx(conn)
-			if c.sub != nil {
-				return
-			}
-			s.releaseWatches(c)
-			removeConnCtx(conn) // 移除后 connCtxs 计数自动减少，无需手动减
-		},
-	)
-
-	logger.Info("Redis server listening", "addr", s.addr)
-	return s.redisServer.ListenAndServe()
+	s.redisServer = redcon.NewServer(s.addr, s.handleCommand, s.acceptConnection, s.closeConnection)
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return fmt.Errorf("listen for Redis on %s: %w", s.addr, err)
+	}
+	logger.Info("Redis server listening", "addr", ln.Addr().String())
+	return s.redisServer.Serve(streamListener{ln})
 }
 
 // Stop 停止服务器
@@ -280,15 +264,11 @@ func transientString(raw []byte) string {
 // 只有 LRU 类策略才需要这份数据，其余策略下这里止步于一次原子加载——
 // 默认的 noeviction 不会为此付出任何代价。
 // 切换到 LRU 策略后，此前未记录的访问时间会在第一轮淘汰后自行收敛。
-func (s *Server) touchAccessed(tenant *TenantStore, db *RedisDB, command string, args []string) {
+func (s *Server) touchAccessed(tenant *TenantStore, db *RedisDB, spec commandSpec, args []string) {
 	if !tenant.maintainLRU() {
 		return
 	}
-	spec, ok := lookupCommand(command)
-	if !ok {
-		return
-	}
-	keys := spec.affectedKeys(args)
+	keys := spec.accessedKeys(args)
 	if len(keys) == 0 {
 		return
 	}
@@ -296,20 +276,6 @@ func (s *Server) touchAccessed(tenant *TenantStore, db *RedisDB, command string,
 	defer tenant.mu.Unlock()
 	for _, key := range keys {
 		db.touchLRUUnsafe(key)
-	}
-}
-
-// appendEvictions 把命令执行期间产生的淘汰以显式 DEL 落入 AOF/复制流。
-// 必须在 tenant 锁之外调用（AOF Rewrite 持文件锁后会取 tenant 读锁，
-// 反向持锁会死锁）；调用方需已持有 aofMu 以保证与本命令的先后顺序。
-func (s *Server) appendEvictions(tenant *TenantStore) {
-	if s.aof == nil {
-		return
-	}
-	for _, ev := range tenant.DrainEvictions() {
-		if err := s.aof.AppendRedis(tenant.InstanceID, ev.db, "DEL", []string{ev.key}); err != nil {
-			logAOFFailure(tenant.InstanceID, "DEL", err)
-		}
 	}
 }
 
@@ -337,28 +303,39 @@ func (s *Server) handleTransaction(conn redcon.Conn, tenant *TenantStore, comman
 
 // dispatch 解析并执行一条命令
 func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
+	cctx := getConnCtx(conn)
+	var tenant *TenantStore
+	if cctx.authenticated {
+		tenant, _ = s.manager.GetTenant(cctx.instanceID)
+	}
+	var command string
+	if len(cmd.Args) > 0 {
+		var known bool
+		command, known = canonicalCommand(cmd.Args[0])
+		if !known {
+			command = strings.ToUpper(string(cmd.Args[0]))
+		}
+	}
+	// 订阅接管会再次分派原始帧，须在借用连接的计数器和参数缓冲前完成。
+	if tenant != nil && cctx.sub == nil && (command == "SUBSCRIBE" || command == "PSUBSCRIBE") && s.detachForSubscribe(conn, cmd) {
+		return
+	}
+	s.manager.requests.receive()
+	if tenant != nil {
+		tenant.requests.receive()
+	}
+	cctx.outcome = requestConn{Conn: conn}
+	defer cctx.outcome.finish(&s.manager.requests, tenant)
+	conn = &cctx.outcome
 	if len(cmd.Args) == 0 {
 		conn.WriteError("ERR empty command")
 		return
 	}
-
-	cctx := getConnCtx(conn)
-
-	// 协商到 RESP3 的连接统一套一层写出包装。放在这里而不是每个命令里判断：
-	// WriteNull 的调用点遍布各处，包一层才不会漏。HELLO 自己不能走这条
-	// （它要在协商成功后才切换），因此它在自己的实现里处理。
-	if cctx.proto == 3 {
+	// HELLO 由处理器按新版本包装，重复协商时不能让 resp3.Conn 指向自身。
+	if cctx.proto == 3 && command != "HELLO" {
 		cctx.resp3.Conn = conn
 		conn = &cctx.resp3
 	}
-
-	// 命令名零分配解析：已知命令映射到表内共享常量，未知命令才走分配路径
-	//（反正马上要报 unknown command）。
-	command, known := canonicalCommand(cmd.Args[0])
-	if !known {
-		command = strings.ToUpper(string(cmd.Args[0]))
-	}
-
 	// 参数切片按连接复用。先清掉上一条命令的残留引用——否则 scratch 会把
 	// 早已无用的字符串一直钉在内存里。redcon 的 Args 指向会被复用的读缓冲，
 	// 会进入事务/AOF/值存储的参数必须复制。GET 的全部参数和普通 SET 的 key
@@ -383,20 +360,22 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	cctx.argsBuf = args
 
 	// 认证前可用的命令。这里的限速只针对「尚未认证」的连接，用于抵挡暴力破解和
-	// 空连接洪水；已认证连接的 PING/SELECT 走租户自己的 QPS 配额，不再受
-	// 每 IP 阈值约束，否则连接池的心跳会因为多个实例共用出口 IP 而被误伤。
+	// 空连接洪水；已认证心跳计入请求统计，不消耗数据命令的配额。
 	switch command {
 	case "AUTH":
 		// AUTH 永远参与限速：它是唯一能被用来猜密码的命令
 		if globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
-			conn.WriteError("ERR rate limit exceeded")
+			rejectLimited(conn, "ERR rate limit exceeded")
 			return
 		}
 		s.cmdAuth(conn, args)
 		return
 	case "PING", "QUIT", "SELECT", "HELLO":
+		if (command == "PING" || command == "SELECT") && cctx.tx != nil && cctx.tx.inMulti {
+			break // 和数据命令一起入队，DISCARD 不应切换当前库。
+		}
 		if !cctx.authenticated && globalGuard.CheckUnauthCmdRate(conn.RemoteAddr()) {
-			conn.WriteError("ERR rate limit exceeded")
+			rejectLimited(conn, "ERR rate limit exceeded")
 			return
 		}
 		switch command {
@@ -431,23 +410,10 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	// 获取租户
-	instanceID := cctx.instanceID
-	tenant, err := s.manager.GetTenant(instanceID)
-	if err != nil {
+	if tenant == nil {
 		conn.WriteError("ERR tenant not found")
 		return
 	}
-
-	// 首次进入订阅模式：把连接从 redcon 的读循环里接管过来。
-	// redcon 只在连接自身的读循环里 Flush，不接管的话推送消息会一直
-	// 卡在写缓冲区里发不出去。这条 SUBSCRIBE 交由订阅循环重新执行。
-	if command == "SUBSCRIBE" || command == "PSUBSCRIBE" {
-		if cctx.sub == nil && s.detachForSubscribe(conn, cmd) {
-			return
-		}
-	}
-
 	// 命令元信息只查一次，后面全部走局部变量。
 	spec, hasSpec := lookupCommand(command)
 	dbIndex := cctx.selectedDB
@@ -458,7 +424,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	// 事务控制指令自成一路：它们不进队列，也不受事务屏障约束
 	if isTransactionCommand(command) {
 		if err := tenant.CheckQPS(); err != nil {
-			conn.WriteError("ERR rate limit exceeded")
+			rejectLimited(conn, "ERR rate limit exceeded")
 			return
 		}
 		s.handleTransaction(conn, tenant, command, args)
@@ -468,7 +434,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	// MULTI 期间：命令只入队，不执行
 	if tx := cctx.tx; tx != nil && tx.inMulti {
 		if err := tenant.CheckQPS(); err != nil {
-			conn.WriteError("ERR rate limit exceeded")
+			rejectLimited(conn, "ERR rate limit exceeded")
 			return
 		}
 		s.queueCommand(conn, tx, command, args)
@@ -478,13 +444,27 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	// 阻塞命令自行管理锁：等待期间必须把事务屏障读锁放掉，
 	// 否则一个 BLPOP 就能把该租户的所有 EXEC 卡到超时。
 	// 它们的 AOF 记录也由自己改写成非阻塞形式后追加。
-	if isBlockingCommand(command) {
-		if err := tenant.CheckQPS(); err != nil {
-			conn.WriteError("ERR rate limit exceeded")
+	// XREAD 是纯读，XREADGROUP 沿用通用日志的确定性效果，因此不放入
+	// isBlockingCommand（它还用于排除自行改写成其他命令的列表弹出）。
+	streamRead := command == "XREAD" || command == "XREADGROUP"
+	if streamRead || isBlockingCommand(command) {
+		write := spec.isWriteWith(args)
+		if write && ReplicaMode.Load() {
+			conn.WriteError(errReplicaReadOnly)
 			return
 		}
-		if err := tenant.CheckTPS(); err != nil {
-			conn.WriteError("ERR tps limit exceeded")
+		if err := tenant.CheckQPS(); err != nil {
+			rejectLimited(conn, "ERR rate limit exceeded")
+			return
+		}
+		if write {
+			if err := tenant.CheckTPS(); err != nil {
+				rejectLimited(conn, "ERR tps limit exceeded")
+				return
+			}
+		}
+		if streamRead {
+			s.readStreams(conn, tenant, dbIndex, args, command == "XREADGROUP")
 			return
 		}
 		s.routeCommand(conn, tenant, tenant.GetDB(dbIndex), command, args)
@@ -507,7 +487,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	// 检查 QPS（SUBSCRIBE 类命令跳过，避免阻塞订阅模式）
 	if command != "SUBSCRIBE" && command != "UNSUBSCRIBE" && command != "PSUBSCRIBE" && command != "PUNSUBSCRIBE" {
 		if err := tenant.CheckQPS(); err != nil {
-			conn.WriteError("ERR rate limit exceeded")
+			rejectLimited(conn, "ERR rate limit exceeded")
 			return
 		}
 	}
@@ -516,12 +496,12 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	isWrite := hasSpec && spec.isWriteWith(args)
 	if isWrite && ReplicaMode.Load() {
 		// 从节点只读；复制流的应用走 routeCommand，不经过这里
-		conn.WriteError("READONLY You can't write against a read only replica.")
+		conn.WriteError(errReplicaReadOnly)
 		return
 	}
 	if isWrite {
 		if err := tenant.CheckTPS(); err != nil {
-			conn.WriteError("ERR tps limit exceeded")
+			rejectLimited(conn, "ERR tps limit exceeded")
 			return
 		}
 	}
@@ -534,37 +514,22 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 	tracked.Conn = conn
 	tracked.hadError = false
 	tracked.effCmd, tracked.effArgs = "", nil
-	if s.aof != nil && isWrite && command != "PUBLISH" {
-		// 顺序屏障读锁只挡控制面变更，不同租户的写命令可以并行通过；
-		// 本租户的顺序由 aofMu 保证。此前这里用的是全局互斥锁，
-		// 开启 AOF 后所有租户的写命令会被排成一队。
-		s.aof.RLock()
-		defer s.aof.RUnlock()
-		tenant.aofMu.Lock()
-		defer tenant.aofMu.Unlock()
-
-		s.routeCommand(tracked, tenant, db, command, args)
-		if !tracked.hadError {
-			s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
-			// 先落本命令触发的淘汰 DEL，再落命令本身：从节点按序应用后
-			// 恰好有空间容纳本次写入，也不会替换掉主节点未淘汰的 key
-			s.appendEvictions(tenant)
-			if tracked.effCmd == effectNoop {
-				return
+	if isWrite && command != "PUBLISH" {
+		s.withWriteReply(conn, tenant, func(reply redcon.Conn) {
+			tracked.Conn = reply
+			s.routeCommand(tracked, tenant, db, command, args)
+			if !tracked.hadError && tenant.StorageError() == nil {
+				tenant.watch.touchWrite(dbIndex, spec, args, tracked.effCmd, tracked.effArgs)
+				s.touchAccessed(tenant, db, spec, args)
+				s.stageWrite(tenant, dbIndex, command, args, tracked.effCmd, tracked.effArgs)
 			}
-			aofCmd, aofArgs := normalizeForAOF(command, args)
-			if tracked.effCmd != "" {
-				aofCmd, aofArgs = tracked.effCmd, tracked.effArgs
-			}
-			if err := s.aof.AppendRedis(instanceID, dbIndex, aofCmd, aofArgs); err != nil {
-				logAOFFailure(instanceID, aofCmd, err)
-			}
-		}
+		})
+		tracked.Conn, tracked.effArgs = nil, nil
 		return
 	}
 	s.routeCommand(tracked, tenant, db, command, args)
 	if !tracked.hadError && hasSpec {
-		s.afterWrite(tenant, db, dbIndex, spec, isWrite, args)
+		s.touchAccessed(tenant, db, spec, args)
 	}
 }
 
@@ -575,7 +540,7 @@ func (s *Server) dispatch(conn redcon.Conn, cmd redcon.Command) {
 // 一把，这也是 execScriptCommand 直接调 routeCommand 的原因。
 func (s *Server) handleScriptCommand(conn redcon.Conn, cctx *connCtx, tenant *TenantStore, dbIndex int, command string, args []string) {
 	if err := tenant.CheckQPS(); err != nil {
-		conn.WriteError("ERR rate limit exceeded")
+		rejectLimited(conn, "ERR rate limit exceeded")
 		return
 	}
 
@@ -588,54 +553,25 @@ func (s *Server) handleScriptCommand(conn redcon.Conn, cctx *connCtx, tenant *Te
 	readOnly := command == "EVAL_RO" || command == "EVALSHA_RO"
 	if !readOnly {
 		if ReplicaMode.Load() {
-			conn.WriteError("READONLY You can't write against a read only replica.")
+			conn.WriteError(errReplicaReadOnly)
 			return
 		}
 		if err := tenant.CheckTPS(); err != nil {
-			conn.WriteError("ERR tps limit exceeded")
+			rejectLimited(conn, "ERR tps limit exceeded")
 			return
 		}
 	}
 
 	tenant.txMu.Lock()
 	defer tenant.txMu.Unlock()
-	if s.aof != nil && !readOnly {
-		s.aof.RLock()
-		defer s.aof.RUnlock()
-		tenant.aofMu.Lock()
-		defer tenant.aofMu.Unlock()
-	}
-
 	db := tenant.GetDB(dbIndex)
-	switch command {
-	case "EVAL":
-		s.cmdEval(conn, tenant, db, dbIndex, args, false)
-	case "EVAL_RO":
-		s.cmdEval(conn, tenant, db, dbIndex, args, true)
-	case "EVALSHA":
-		s.cmdEvalSha(conn, tenant, db, dbIndex, args, false)
-	case "EVALSHA_RO":
-		s.cmdEvalSha(conn, tenant, db, dbIndex, args, true)
+	if readOnly {
+		s.routeCommand(conn, tenant, db, command, args)
+		return
 	}
-}
-
-// afterWrite 处理命令成功后的两类副作用：WATCH 失效与 LRU 访问打点。
-// spec 由 dispatch 查好传入，避免这里再查一遍命令表。
-func (s *Server) afterWrite(tenant *TenantStore, db *RedisDB, dbIndex int, spec commandSpec, isWrite bool, args []string) {
-	if isWrite {
-		tenant.watch.touch(dbIndex, spec.affectedKeys(args))
-	}
-	if tenant.maintainLRU() {
-		keys := spec.affectedKeys(args)
-		if len(keys) == 0 {
-			return
-		}
-		tenant.mu.Lock()
-		for _, key := range keys {
-			db.touchLRUUnsafe(key)
-		}
-		tenant.mu.Unlock()
-	}
+	s.withWriteReply(conn, tenant, func(reply redcon.Conn) {
+		s.routeCommand(reply, tenant, db, command, args)
+	})
 }
 
 // routeCommand 路由命令到具体实现

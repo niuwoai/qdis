@@ -19,14 +19,11 @@ type ZMember struct {
 // 此前它就是一个 map[string]float64，ZRANGE 每次都要把全部成员取出来重新排序：
 // 10 万成员取 top1 实测 33 毫秒，而且全程占着租户读锁，整个租户跟着卡住。
 //
-// 现在用两份索引：
-//
-//   - dict 提供 O(1) 的「成员 → 分值」查询
-//   - tree 按 (分值, 成员) 排序，提供 O(log N) 的排名定位与范围遍历
-//
+// indexedMap 提供 O(1) 成员查询与独立于分值的 ZSCAN 顺序。
+// tree 按 (分值, 成员) 排序，提供 O(log N) 的排名定位与范围遍历。
 // 两者必须同时更新，任何修改都只经由本文件的方法进行。
 type SortedSet struct {
-	dict map[string]float64
+	indexedMap[float64]
 	tree *btree.BTree
 }
 
@@ -42,7 +39,7 @@ func zless(a, b interface{}) bool {
 // NewSortedSet 创建空的有序集合。
 func NewSortedSet() *SortedSet {
 	return &SortedSet{
-		dict: make(map[string]float64),
+		indexedMap: indexedMap[float64]{dict: make(map[string]float64)},
 		// 树只在持有租户锁时被访问，不需要它自己再加一层锁
 		tree: btree.NewNonConcurrent(zless),
 	}
@@ -72,12 +69,13 @@ func (z *SortedSet) Add(member string, score float64) bool {
 			return false
 		}
 		// 分值变了就要换位置：树的排序键包含分值，必须先删旧节点
+		member = z.names[z.position(member)]
 		z.tree.Delete(ZMember{Member: member, Score: old})
 		z.dict[member] = score
 		z.tree.Set(ZMember{Member: member, Score: score})
 		return false
 	}
-	z.dict[member] = score
+	z.insert(member, score)
 	z.tree.Set(ZMember{Member: member, Score: score})
 	return true
 }
@@ -88,7 +86,7 @@ func (z *SortedSet) Remove(member string) bool {
 	if !exists {
 		return false
 	}
-	delete(z.dict, member)
+	z.remove(member)
 	z.tree.Delete(ZMember{Member: member, Score: score})
 	return true
 }
@@ -152,7 +150,7 @@ func (z *SortedSet) RangeByRank(start, stop int, reverse bool) []ZMember {
 
 // RangeByScore 按分值区间取成员。offset/count 用于 LIMIT，count < 0 表示不限。
 func (z *SortedSet) RangeByScore(min, max scoreBound, offset, count int, reverse bool) []ZMember {
-	if z == nil || z.tree.Len() == 0 {
+	if offset < 0 || offset >= z.Len() || count == 0 || min.value > max.value {
 		return nil
 	}
 
@@ -275,30 +273,17 @@ func (b scoreBound) acceptsHigh(score float64) bool {
 	return score <= b.value
 }
 
-// parseScoreBound 解析 ZRANGEBYSCORE 的端点：
-// 支持 "1.5"、"(1.5"（开区间）、"-inf"、"+inf"。
-func parseScoreBound(s string) (scoreBound, bool) {
-	b := scoreBound{}
-	if strings.HasPrefix(s, "(") {
-		b.exclusive = true
-		s = s[1:]
-	}
-	switch strings.ToLower(s) {
-	case "-inf":
-		b.value = math.Inf(-1)
-		b.exclusive = false
-		return b, true
-	case "+inf", "inf":
-		b.value = math.Inf(1)
-		b.exclusive = false
-		return b, true
-	}
+// parseZScore 接受显式的正负无穷，拒绝 NaN、溢出及 Go 数字字面量的下划线。
+func parseZScore(s string) (float64, bool) {
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return b, false
-	}
-	b.value = v
-	return b, true
+	return v, err == nil && !math.IsNaN(v) && !strings.Contains(s, "_")
+}
+
+// 无穷也可以作为成员分值，所以 (-inf 和 (+inf 必须保留开区间标志。
+func parseScoreBound(s string) (scoreBound, bool) {
+	s, exclusive := strings.CutPrefix(s, "(")
+	v, ok := parseZScore(s)
+	return scoreBound{value: v, exclusive: exclusive}, ok
 }
 
 // formatScore 按 Redis 的方式输出分值。

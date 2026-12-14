@@ -114,63 +114,97 @@ const (
 	evictionMaxRounds = 1000
 )
 
-// hasRoomUnsafe 判断本次写入能否放下；放不下时按淘汰策略腾空间后再判断一次。
-// 调用方必须已持有 tenant 写锁。
-//
-// 注意这里腾的是「够放下 delta」而不只是「回到上限以内」：写命令的限额判断
-// 是硬前置检查，只把内存降到上限以下的话，紧接着的写入照样会被拒绝。
-//
-// 采用抽样而非全局排序：精确 LRU 需要维护一条链表并在每次访问时移动节点，
-// 代价压在读路径上；Redis 同样选择了抽样近似。
-func (ts *TenantStore) hasRoomUnsafe(delta int64) bool {
-	// 从节点不做配额与淘汰裁决：主节点已经裁决过，流里带着淘汰产生的
-	// 显式 DEL。从节点若自行按随机抽样淘汰，主从必然分叉。
-	if ReplicaMode.Load() {
-		return true
-	}
-	limit := ts.memoryLimit.Load()
-	if ts.usedBytes+delta <= limit {
-		return true
-	}
+// hasRoomUnsafe 适用于没有依赖键的写入。调用方必须已持有租户写锁。
+func (ts *TenantStore) hasRoomUnsafe(add int64) bool {
+	return ts.hasRoomExceptUnsafe(add, nil)
+}
 
+// hasRoomExceptUnsafe 为净增量腾出空间，保护指定逻辑库内的源键和目标键。
+// 必须在租户写锁内完成参数、类型和条件检查后调用，成功后立即提交写入。
+func (ts *TenantStore) hasRoomExceptUnsafe(add int64, db *RedisDB, keys ...string) bool {
+	return ts.hasRoomWithSourceUnsafe(add, nil, db, keys...)
+}
+
+// source 可以位于其他逻辑库，不能用目标库中的同名键代替。
+func (ts *TenantStore) hasRoomWithSourceUnsafe(add int64, source *entry, db *RedisDB, keys ...string) bool {
+	// 日志包含在线写入已经裁决的 DEL，回放时不能重新随机抽样淘汰。
+	if ts.replayAt.Load() != 0 || ReplicaMode.Load() {
+		return true
+	}
+	limit := ts.GetMemoryLimit()
+	if limit < 0 || add > limit {
+		return false
+	}
+	// 先减后比，避免 usedBytes + add 回绕。运行时下调过配额的租户
+	// 即使本次写入是负增量，也按写入后的总用量判断。
+	if add <= limit-ts.usedBytes {
+		return true
+	}
 	policy := ts.EvictionPolicy()
 	if policy == EvictNone {
 		return false
 	}
-	for round := 0; round < evictionMaxRounds; round++ {
-		if !ts.evictOneUnsafe(policy) {
-			// 没有可淘汰的对象了（例如 volatile-* 策略下全是永久 key）
-			return false
-		}
-		if ts.usedBytes+delta <= limit {
-			return true
-		}
-	}
-	return ts.usedBytes+delta <= limit
-}
 
-// evictOneUnsafe 抽样并淘汰一个 key，返回是否真的淘汰了。
-// 调用方必须已持有 tenant 写锁。
-func (ts *TenantStore) evictOneUnsafe(policy EvictionPolicy) bool {
-	best := evictionCandidate{score: 0}
-	for i := 0; i < NumDBs; i++ {
-		db := ts.dbs[i]
-		if len(db.order) == 0 {
-			continue
-		}
-		if c := db.sampleVictimUnsafe(policy); c.found {
-			if !best.found || c.score < best.score {
-				best = c
+	// 同一把写锁保证条目指针稳定。用指针排除保护键和已选键，其他库的
+	// 同名键仍可淘汰。仅在确实需要腾空间时构造集合。
+	excluded := make(map[*entry]struct{})
+	if source != nil {
+		excluded[source] = struct{}{}
+	}
+	if db != nil {
+		for _, key := range keys {
+			if e := db.entries[key]; e != nil {
+				excluded[e] = struct{}{}
 			}
 		}
 	}
+	need := ts.usedBytes - (limit - add)
+	var victims []evictedKey
+	for len(victims) < evictionMaxRounds {
+		var best evictionCandidate
+		for _, candidateDB := range ts.dbs {
+			if len(candidateDB.order) == 0 {
+				continue
+			}
+			c := candidateDB.sampleVictimUnsafe(policy, excluded)
+			if c.found && (!best.found || c.score < best.score) {
+				best = c
+			}
+		}
+		if !best.found {
+			return false
+		}
+		e := best.db.entries[best.key]
+		excluded[e] = struct{}{}
+		victims = append(victims, evictedKey{db: best.db.index, key: best.key})
+		need -= best.db.estimateEntryMemoryUnsafe(best.key, e)
+		if need <= 0 {
+			return ts.applyEvictionsUnsafe(victims)
+		}
+	}
+	// 候选不足或用尽轮次时，数据、统计、WATCH 和待传播队列均未变化。
+	return false
+}
 
-	if !best.found {
+// applyEvictionsUnsafe 在完整计划可行后一次性提交。数据锁内只通知 WATCH，
+// 显式 DEL 由顺序锁内的调用方在释放数据锁后取出。
+func (ts *TenantStore) applyEvictionsUnsafe(victims []evictedKey) bool {
+	if ts.storageMode == StorageModeDiskKV && !ts.evictDiskStringsUnsafe(victims) {
 		return false
 	}
-	best.db.deleteKeyUnsafe(best.key)
-	ts.evictedKeys.Add(1)
-	ts.pendingEvictions = append(ts.pendingEvictions, evictedKey{db: best.db.index, key: best.key})
+	for _, victim := range victims {
+		db := ts.dbs[victim.db]
+		db.removeEntryUnsafe(victim.key, db.entries[victim.key])
+		ts.watch.touch(victim.db, []string{victim.key})
+	}
+	ts.evictedKeys.Add(int64(len(victims)))
+	if ts.collectEvictions {
+		if len(ts.pendingEvictions) == 0 {
+			ts.pendingEvictions = victims
+		} else {
+			ts.pendingEvictions = append(ts.pendingEvictions, victims...)
+		}
+	}
 	return true
 }
 
@@ -197,40 +231,54 @@ func (ts *TenantStore) DrainEvictions() []evictedKey {
 	return ts.drainEvictionsUnsafe()
 }
 
-// sampleVictimUnsafe 在单个逻辑库内抽样并挑出最该淘汰的 key。
-// 调用方必须已持有 tenant 写锁。
-func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
-	best := evictionCandidate{db: db}
-	total := len(db.order)
-	if total == 0 {
-		return best
-	}
-
-	for i := 0; i < evictionSampleSize; i++ {
-		pos := rand.Intn(total)
-		key := db.orderKeyUnsafe(pos)
-		e, ok := db.entries[key]
-		if !ok {
-			continue
+// sampleVictimUnsafe 在单个逻辑库内抽样。调用方必须已持有租户写锁。
+func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy, excluded map[*entry]struct{}) evictionCandidate {
+	var best evictionCandidate
+	volatile := policy.volatileOnly()
+	consider := func(key string) bool {
+		e := db.entries[key]
+		if _, skip := excluded[e]; skip || e == nil || (volatile && !e.hasTTL()) {
+			return false
 		}
-		if policy.volatileOnly() && !e.hasTTL() {
-			continue
-		}
-
 		var score int64
 		switch policy {
 		case EvictAllKeysLRU, EvictVolatileLRU:
-			// 越久未访问越该淘汰，因此直接用时钟值作为分数
 			score = int64(e.lru)
 		case EvictVolatileTTL:
-			// 越早过期越该淘汰
 			score = db.ttlKeys[key]
-		default: // random 系列
+		default:
 			score = int64(rand.Int31())
 		}
-
 		if !best.found || score < best.score {
 			best = evictionCandidate{db: db, key: key, score: score, found: true}
+		}
+		return true
+	}
+
+	if volatile {
+		// 直接从 TTL 索引抽样，即使只有一个带 TTL 的候选也不会随机误拒。
+		sampled := 0
+		for key := range db.ttlKeys {
+			if !consider(key) {
+				continue
+			}
+			sampled++
+			if sampled == evictionSampleSize {
+				break
+			}
+		}
+		return best
+	}
+	for i := 0; i < evictionSampleSize; i++ {
+		consider(db.orderKeyUnsafe(rand.Intn(len(db.order))))
+	}
+	if !best.found {
+		// 随机样本全是保护键或已选键时，找出遗漏的候选再决定是否拒绝。
+		for key := range db.entries {
+			consider(key)
+			if best.found {
+				break
+			}
 		}
 	}
 	return best
@@ -238,12 +286,12 @@ func (db *RedisDB) sampleVictimUnsafe(policy EvictionPolicy) evictionCandidate {
 
 // EvictionPolicy 返回租户当前的淘汰策略。
 func (ts *TenantStore) EvictionPolicy() EvictionPolicy {
-	return EvictionPolicy(ts.evictionPolicy.Load())
+	return ts.config.Load().Policy
 }
 
 // SetEvictionPolicy 设置淘汰策略。
 func (ts *TenantStore) SetEvictionPolicy(p EvictionPolicy) {
-	ts.evictionPolicy.Store(int32(p))
+	ts.changeConfig(func(c *TenantConfig) { c.Policy = p })
 }
 
 // EvictedKeys 返回累计淘汰的 key 数量，供监控使用。

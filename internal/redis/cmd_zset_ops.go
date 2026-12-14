@@ -277,21 +277,16 @@ func (s *Server) cmdZSetOpStore(conn redcon.Conn, tenant *TenantStore, db *Redis
 		conn.WriteError(e)
 		return
 	}
-	s.storeZSetResult(conn, tenant, db, dst, result)
+	s.storeZSetResult(conn, tenant, db, dst, result, spec.keys)
 }
 
 // storeZSetResult 把运算结果写成目标 zset。
 // 与 Redis 一致：结果为空时删除目标，而不是留一个空集合。
-func (s *Server) storeZSetResult(conn redcon.Conn, tenant *TenantStore, db *RedisDB, dst string, result map[string]float64) {
+func (s *Server) storeZSetResult(conn redcon.Conn, tenant *TenantStore, db *RedisDB, dst string, result map[string]float64, sources []string) {
 	// 目标是什么类型都不影响：STORE 是整体替换，会把旧值连类型一起换掉。
 	// 这里若加类型校验，`ZINTERSTORE 一个已存在的 string` 会误报 WRONGTYPE。
-	oldSize := db.estimateKeyMemoryUnsafe(dst)
-
 	if len(result) == 0 {
-		if _, exists := db.entries[dst]; exists {
-			db.deleteKeyUnsafe(dst)
-		}
-		conn.WriteInt(0)
+		db.storeEmptyUnsafe(conn, dst)
 		return
 	}
 
@@ -299,16 +294,9 @@ func (s *Server) storeZSetResult(conn redcon.Conn, tenant *TenantStore, db *Redi
 	for member, score := range result {
 		z.Add(member, score)
 	}
-	newSize := tenant.EstimateMemory(dst, z)
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.replaceValueUnsafe(conn, dst, TypeZSet, z, 0, nil, sources...) {
 		return
 	}
-	if _, exists := db.entries[dst]; exists {
-		db.deleteKeyUnsafe(dst)
-	}
-	db.setKeyTypeUnsafe(dst, TypeZSet).obj = z
-	tenant.usedBytes += newSize - keyBaseSize(dst)
 	tenant.blocking.signalReady(db.index, dst, len(result))
 	conn.WriteInt(len(result))
 }
@@ -353,7 +341,7 @@ func (db *RedisDB) zinterCard(keys []string, limit int) (int, string) {
 		}
 		switch e.valueType() {
 		case TypeSet:
-			sources[i].set = e.obj.(map[string]struct{})
+			sources[i].set = e.setIndex().dict
 		case TypeZSet:
 			sources[i].zset = e.obj.(*SortedSet)
 		default:
@@ -433,130 +421,56 @@ func zinterMemberInAllSources(sources []zinterCardSource, smallest int, member s
 	return true
 }
 
-// cmdZRangeStore 处理 ZRANGESTORE dst src min max [BYSCORE|BYLEX] [REV] [LIMIT o c]
-//
-// 它是 ZRANGE 的「把结果存起来」版本，因此三种取值方式（按排名、按分值、
-// 按字典序）都要支持——这也是它比其他 STORE 命令啰嗦的原因。
+// cmdZRangeStore 先解析所有选项和边界。源不存在时，非法范围也不能清空目标。
 func (s *Server) cmdZRangeStore(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
 	if len(args) < 4 {
 		conn.WriteError(errWrongArgs("ZRANGESTORE"))
 		return
 	}
-	dst, src, minArg, maxArg := args[0], args[1], args[2], args[3]
-
-	byScore, byLex, rev := false, false, false
-	hasLimit := false
-	offset, count := 0, -1
-	for i := 4; i < len(args); i++ {
-		switch {
-		case equalsIgnoreCase(args[i], "BYSCORE"):
-			byScore = true
-		case equalsIgnoreCase(args[i], "BYLEX"):
-			byLex = true
-		case equalsIgnoreCase(args[i], "REV"):
-			rev = true
-		case equalsIgnoreCase(args[i], "LIMIT") && i+2 < len(args):
-			o, err1 := strconv.Atoi(args[i+1])
-			c, err2 := strconv.Atoi(args[i+2])
-			if err1 != nil || err2 != nil {
-				conn.WriteError(errMsgNotInteger)
-				return
-			}
-			offset, count, hasLimit = o, c, true
-			i += 2
-		default:
-			conn.WriteError(errMsgSyntax)
-			return
-		}
-	}
-	if byScore && byLex {
-		conn.WriteError(errMsgSyntax)
-		return
-	}
-	if hasLimit && !byScore && !byLex {
-		conn.WriteError("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")
+	dst, src := args[0], args[1]
+	spec, msg := parseZRange("ZRANGESTORE", args[1:])
+	if msg != "" {
+		conn.WriteError(msg)
 		return
 	}
 
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(src)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if db.wrongTypeUnsafe(src, TypeZSet) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	zset, _ := db.zsetVal(src)
-
-	picked, errMsg := zrangeStoreSelect(zset, minArg, maxArg, byScore, byLex, rev, offset, count)
-	if errMsg != "" {
-		conn.WriteError(errMsg)
+	z, _ := db.zsetVal(src)
+	picked := spec.members(z)
+	if src != dst {
+		db.expireIfNeededUnsafe(dst)
+		if tenant.writeStorageError(conn) {
+			return
+		}
+		// 命令表只登记写入目标，源仍然参与 LRU 访问统计。
+		if tenant.maintainLRU() {
+			db.touchLRUUnsafe(src)
+		}
+	}
+	if len(picked) == 0 {
+		db.storeEmptyUnsafe(conn, dst)
 		return
 	}
-	result := make(map[string]float64, len(picked))
+
+	// 先物化再替换，以便原地截取；配额预检必须同时保护源和目标。
+	result := NewSortedSet()
 	for _, m := range picked {
-		result[m.Member] = m.Score
+		result.Add(m.Member, m.Score)
 	}
-	s.storeZSetResult(conn, tenant, db, dst, result)
-}
-
-// zrangeStoreSelect 按三种取值方式之一挑出成员。
-func zrangeStoreSelect(zset *SortedSet, minArg, maxArg string,
-	byScore, byLex, rev bool, offset, count int) ([]ZMember, string) {
-
-	if zset == nil {
-		return nil, ""
+	if !db.replaceValueUnsafe(conn, dst, TypeZSet, result, 0, db.entries[src]) {
+		return
 	}
-	switch {
-	case byLex:
-		lo, hi := minArg, maxArg
-		if rev {
-			lo, hi = maxArg, minArg
-		}
-		min, ok1 := parseLexBound(lo)
-		max, ok2 := parseLexBound(hi)
-		if !ok1 || !ok2 {
-			return nil, "ERR min or max not valid string range item"
-		}
-		names := lexMembers(zset, min, max)
-		if rev {
-			for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
-				names[i], names[j] = names[j], names[i]
-			}
-		}
-		names = applyLexLimit(names, offset, count)
-		out := make([]ZMember, 0, len(names))
-		for _, n := range names {
-			sc, _ := zset.Score(n)
-			out = append(out, ZMember{Member: n, Score: sc})
-		}
-		return out, ""
-
-	case byScore:
-		lo, hi := minArg, maxArg
-		if rev {
-			lo, hi = maxArg, minArg
-		}
-		min, ok1 := parseScoreBound(lo)
-		max, ok2 := parseScoreBound(hi)
-		if !ok1 || !ok2 {
-			return nil, "ERR min or max is not a float"
-		}
-		return zset.RangeByScore(min, max, offset, count, rev), ""
-
-	default:
-		start, err1 := strconv.Atoi(minArg)
-		stop, err2 := strconv.Atoi(maxArg)
-		if err1 != nil || err2 != nil {
-			return nil, errMsgNotInteger
-		}
-		// RangeByRank 只认非负下标，负数要先归一化——ZRANGE 走的也是这条，
-		// 漏掉它会让 `0 -1` 这种「取全部」的常见写法返回空
-		s, e, ok := normalizeRankRange(start, stop, zset.Len())
-		if !ok {
-			return nil, ""
-		}
-		return zset.RangeByRank(s, e, rev), ""
-	}
+	tenant.blocking.signalReady(db.index, dst, len(picked))
+	conn.WriteInt(len(picked))
 }
 
 // stableSortByScore 按分值稳定排序，保留同分值时输入的相对顺序。

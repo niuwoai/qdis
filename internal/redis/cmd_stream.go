@@ -24,6 +24,11 @@ func writeStreamEntries(conn redcon.Conn, entries []StreamEntry) {
 	for _, e := range entries {
 		conn.WriteArray(2)
 		conn.WriteBulkString(e.ID.String())
+		if e.Fields == nil {
+			// 历史重读时已删除的待确认项保留 ID，字段位置为 nil。
+			conn.WriteNull()
+			continue
+		}
 		conn.WriteArray(len(e.Fields))
 		for _, f := range e.Fields {
 			conn.WriteBulkString(f)
@@ -82,34 +87,44 @@ func parseTrimSpec(args []string, i int) (streamTrimSpec, int, string) {
 	return spec, i - start, ""
 }
 
-// trimStream 按裁剪参数删除头部条目，返回删除条数与释放的字节数。
-//
-// 返回字节数而不是让调用方前后各算一次 streamTotalSize：那样每次 XADD 都要
-// 扫一遍整条流，建一条 N 条记录的流就是 O(N²)。
-func trimStream(st *Stream, spec streamTrimSpec) (int, int64) {
+// planStreamTrim 只计算即将被裁掉的条目。XADD 按追加后长度计算净增量，
+// 在配额检查成功前不写切片。零 ID 表示单独执行 XTRIM。
+func planStreamTrim(st *Stream, spec streamTrimSpec, added StreamID) (int, int64) {
+	n := len(st.Entries)
+	if !added.IsZero() {
+		n++
+	}
 	cut := 0
-	if spec.hasMaxLen && len(st.Entries) > spec.maxLen {
-		cut = len(st.Entries) - spec.maxLen
+	if spec.hasMaxLen && n > spec.maxLen {
+		cut = n - spec.maxLen
 	}
 	if spec.hasMinID {
-		if i := st.searchIndex(spec.minID); i > cut {
-			cut = i
+		cut = st.searchIndex(spec.minID)
+		if !added.IsZero() && added.Less(spec.minID) {
+			cut = n
 		}
 	}
-	if cut <= 0 {
-		return 0, 0
-	}
 	var freed int64
-	for i := 0; i < cut; i++ {
-		freed += streamFlatEntrySize(st.Entries[i].ID, st.Entries[i].Fields)
+	for _, entry := range st.Entries[:min(cut, len(st.Entries))] {
+		freed += streamFlatEntrySize(entry.ID, entry.Fields)
 	}
-	// 记住被删掉的最大 ID：XSETID 的校验与 XINFO 的 max-deleted-entry-id 要用
+	return cut, freed
+}
+
+func trimStream(st *Stream, cut int) {
+	if cut == 0 {
+		return
+	}
 	last := st.Entries[cut-1].ID
 	if st.MaxDeletedID.Less(last) {
 		st.MaxDeletedID = last
 	}
-	st.Entries = append([]StreamEntry(nil), st.Entries[cut:]...)
-	return cut, freed
+	// 释放字段引用，窗口前移时由 append 摊销扩容，避免每追加一项复制整个窗口。
+	clear(st.Entries[:cut])
+	st.Entries = st.Entries[cut:]
+	if cut >= len(st.Entries) {
+		st.Entries = append([]StreamEntry(nil), st.Entries...)
+	}
 }
 
 // cmdXAdd 处理 XADD key [NOMKSTREAM] [MAXLEN|MINID [=|~] n [LIMIT c]] <*|id> field value ...
@@ -163,6 +178,7 @@ optLoop:
 	stream, exists := db.streamVal(key)
 	if !exists {
 		if noMkStream {
+			suppressEffect(conn)
 			conn.WriteNull()
 			return
 		}
@@ -176,7 +192,13 @@ optLoop:
 	}
 
 	added := streamFlatEntrySize(id, fields)
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + added) {
+	cut, freed := planStreamTrim(stream, trim, id)
+	if cut > len(stream.Entries) {
+		// MAXLEN 0 或 MINID 超过本次 ID，追加的条目也会被立即裁剪。
+		freed += added
+	}
+	delta := db.newKeyBaseCharge(key) + added - freed
+	if delta > 0 && !tenant.hasRoomExceptUnsafe(delta, db, key) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
@@ -184,16 +206,20 @@ optLoop:
 	stream.Entries = append(stream.Entries, StreamEntry{ID: id, Fields: append([]string(nil), fields...)})
 	stream.LastID = id
 	stream.EntriesAdded++
-	_, freed := trimStream(stream, trim)
+	trimStream(stream, cut)
 
 	if !exists {
 		db.setKeyTypeUnsafe(key, TypeStream).obj = stream
 	}
 	tenant.usedBytes += added - freed
+	if exists && len(stream.Entries) > 0 {
+		// 新键的唤醒由 setKeyTypeUnsafe 统一处理。
+		db.signalStream(key)
+	}
 
 	// 自动生成的 ID 取自当前时间，原样记进 AOF 的话从节点会算出另一个 ID。
 	// 固化成具体 ID 再传播，主从的条目标识才一致。
-	if idArg == "*" {
+	if idArg == "*" || strings.HasSuffix(idArg, "-*") {
 		eff := append([]string{key}, args[1:optEnd]...)
 		eff = append(eff, id.String())
 		eff = append(eff, fields...)
@@ -206,6 +232,9 @@ optLoop:
 // resolveXAddID 解析 XADD 的 ID 参数：`*` 自动生成，`ms-*` 自动补序号，
 // 其余必须严格大于流的当前最大 ID。
 func resolveXAddID(st *Stream, arg string) (StreamID, string) {
+	if st.LastID == maxStreamID {
+		return StreamID{}, errMsgStreamIDTooSmall
+	}
 	if arg == "*" {
 		return st.nextAutoID(uint64(nowMillis())), ""
 	}
@@ -377,6 +406,7 @@ func (s *Server) cmdXDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 	}
 	stream, ok := db.streamVal(args[0])
 	if !ok {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
@@ -389,13 +419,19 @@ func (s *Server) cmdXDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 			continue
 		}
 		freed += streamFlatEntrySize(stream.Entries[i].ID, stream.Entries[i].Fields)
-		stream.Entries = append(stream.Entries[:i], stream.Entries[i+1:]...)
+		copy(stream.Entries[i:], stream.Entries[i+1:])
+		last := len(stream.Entries) - 1
+		stream.Entries[last] = StreamEntry{}
+		stream.Entries = stream.Entries[:last]
 		if stream.MaxDeletedID.Less(id) {
 			stream.MaxDeletedID = id
 		}
 		deleted++
 	}
 	// 与 Redis 一致：删空也保留这个 key，消费组还挂在它上面
+	if deleted == 0 {
+		suppressEffect(conn)
+	}
 	tenant.usedBytes -= freed
 	conn.WriteInt(deleted)
 }
@@ -429,10 +465,15 @@ func (s *Server) cmdXTrim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 	}
 	stream, ok := db.streamVal(args[0])
 	if !ok {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
-	removed, freed := trimStream(stream, spec)
+	removed, freed := planStreamTrim(stream, spec, StreamID{})
+	trimStream(stream, removed)
+	if removed == 0 {
+		suppressEffect(conn)
+	}
 	tenant.usedBytes -= freed
 	conn.WriteInt(removed)
 }
@@ -510,86 +551,32 @@ func (s *Server) cmdXSetID(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 }
 
 // cmdXRead 处理 XREAD [COUNT n] [BLOCK ms] STREAMS key... id...
-//
-// BLOCK 被接受但按非阻塞处理，且这一点写在了 README 里。真正的阻塞式 XREAD
-// 需要接进 blockingRegistry 与 BLPOP 共用等待机制；在此之前明确说明，
-// 好过静默忽略超时参数让调用方以为自己在等待、实际在空转轮询。
 func (s *Server) cmdXRead(conn redcon.Conn, db *RedisDB, args []string) {
-	count, streamsIdx := 0, -1
-	for i := 0; i < len(args) && streamsIdx < 0; i++ {
-		switch {
-		case equalsIgnoreCase(args[i], "COUNT") && i+1 < len(args):
-			n, err := strconv.Atoi(args[i+1])
-			if err != nil {
-				conn.WriteError(errMsgNotInteger)
-				return
-			}
-			count = n
-			i++
-		case equalsIgnoreCase(args[i], "BLOCK") && i+1 < len(args):
-			if _, err := strconv.Atoi(args[i+1]); err != nil {
-				conn.WriteError("ERR timeout is not an integer or out of range")
-				return
-			}
-			i++
-		case equalsIgnoreCase(args[i], "STREAMS"):
-			streamsIdx = i
+	s.readStreams(conn, db.tenant, db.index, args, false)
+}
+
+// 首次扫描在同一把锁下为所有 $ 取锚点。空流的锚点是 0-0，后续唤醒不刷新。
+func (r *streamRead) readPlain(conn redcon.Conn, db *RedisDB) ([]streamReadResult, bool) {
+	var results []streamReadResult
+	for i, key := range r.keys {
+		if db.keyExpiredNowUnsafe(key) {
+			continue
 		}
-	}
-	if streamsIdx < 0 {
-		conn.WriteError(errMsgSyntax)
-		return
-	}
-	rest := args[streamsIdx+1:]
-	if len(rest) == 0 || len(rest)%2 != 0 {
-		conn.WriteError("ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.")
-		return
-	}
-	keys, ids := rest[:len(rest)/2], rest[len(rest)/2:]
-
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-
-	type result struct {
-		key     string
-		entries []StreamEntry
-	}
-	var results []result
-	for i, key := range keys {
 		if db.wrongTypeUnsafe(key, TypeStream) {
 			conn.WriteError(ErrMsgWrongType)
-			return
+			return nil, false
 		}
-		var stream *Stream
-		if !db.keyExpiredNowUnsafe(key) {
-			stream, _ = db.streamVal(key)
-		}
-		if stream == nil {
-			continue
-		}
-		if ids[i] == "$" {
-			// $ 表示「只要此刻之后的新消息」，非阻塞下必然为空
-			continue
-		}
-		after, ok := parseStreamIDWithDefault(ids[i], 0)
+		stream, ok := db.streamVal(key)
 		if !ok {
-			conn.WriteError(errMsgStreamBadID)
-			return
+			continue
 		}
-		entries := stream.Range(after.Next(), maxStreamID, count)
-		if len(entries) > 0 {
-			results = append(results, result{key: key, entries: entries})
+		if r.waiter == nil && r.ids[i] == "$" {
+			r.cursors[i] = stream.LastID
+			continue
+		}
+		if entries := stream.entriesAfter(r.cursors[i], r.count); len(entries) > 0 {
+			results = append(results, streamReadResult{key, entries})
 		}
 	}
-
-	if len(results) == 0 {
-		conn.WriteNull()
-		return
-	}
-	conn.WriteArray(len(results))
-	for _, r := range results {
-		conn.WriteArray(2)
-		conn.WriteBulkString(r.key)
-		writeStreamEntries(conn, r.entries)
-	}
+	return results, true
 }

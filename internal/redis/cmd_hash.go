@@ -58,9 +58,6 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		return
 	}
 	hash, exists := db.hashVal(key)
-	if !exists {
-		hash = make(map[string]string)
-	}
 	updates := make(map[string]string)
 	for i := 0; i < len(pairs); i += 2 {
 		updates[pairs[i]] = pairs[i+1]
@@ -73,24 +70,23 @@ func (s *Server) cmdHSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		oldSize := int64(0)
 		if oldVal, exists := hash[field]; exists {
 			oldSize = hashFieldSize(field, oldVal)
-		}
-		newSize := hashFieldSize(field, value)
-		totalDelta += newSize - oldSize
-
-		if _, exists := hash[field]; !exists {
+		} else {
 			added++
 		}
+		totalDelta += hashFieldSize(field, value) - oldSize
 	}
 
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + totalDelta) {
-		conn.WriteError("ERR memory limit exceeded")
+	if !tenant.hasRoomExceptUnsafe(db.newKeyBaseCharge(key)+totalDelta, db, key) {
+		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
-	for field, value := range updates {
-		hash[field] = value
-	}
 	if !exists {
-		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
+		db.setKeyTypeUnsafe(key, TypeHash).setObject(updates)
+	} else {
+		idx := db.entries[key].hashIndex()
+		for field, value := range updates {
+			idx.put(field, value)
+		}
 	}
 	tenant.usedBytes += totalDelta
 	conn.WriteInt(added)
@@ -154,10 +150,11 @@ func (s *Server) cmdHDel(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 
 	deleted := 0
 	var freedBytes int64
+	idx := db.entries[key].hashIndex()
 	for _, field := range fields {
 		if val, exists := hash[field]; exists {
 			freedBytes += hashFieldSize(field, val)
-			delete(hash, field)
+			idx.remove(field)
 			deleted++
 		}
 	}
@@ -181,51 +178,43 @@ func (s *Server) cmdHIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, 
 	}
 	key := args[0]
 	field := args[1]
-	incr, err := strconv.ParseInt(args[2], 10, 64)
-	if err != nil {
-		conn.WriteError("ERR value is not an integer or out of range")
+	incr, valid := parseCommandInt64(conn, args[2])
+	if !valid {
+		conn.WriteError(errMsgNotInteger)
 		return
 	}
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	db.expireIfNeededUnsafe(key)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if db.wrongTypeUnsafe(key, TypeHash) {
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	hash, ok := db.hashVal(key)
-	if !ok {
-		hash = make(map[string]string)
-		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
-	}
-
-	var val int64
-	if strVal, exists := hash[field]; exists {
-		val, err = strconv.ParseInt(strVal, 10, 64)
-		if err != nil {
+	hash, _ := db.hashVal(key)
+	var val, oldSize int64
+	if old, ok := hash[field]; ok {
+		val, valid = parseCommandInt64(conn, old)
+		if !valid {
 			conn.WriteError("ERR hash value is not an integer")
 			return
 		}
+		oldSize = hashFieldSize(field, old)
 	}
-
-	val += incr
-	newVal := strconv.FormatInt(val, 10)
-
-	// 计算内存变化
-	oldSize := int64(0)
-	if oldVal, exists := hash[field]; exists {
-		oldSize = hashFieldSize(field, oldVal)
-	}
-	newSize := hashFieldSize(field, newVal)
-	delta := newSize - oldSize
-
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + delta) {
-		conn.WriteError("ERR memory limit exceeded")
+	val, ok := checkedAddInt64(val, incr)
+	if !ok {
+		conn.WriteError(errMsgCounterOverflow)
 		return
 	}
-
-	hash[field] = newVal
+	newVal := strconv.FormatInt(val, 10)
+	delta := hashFieldSize(field, newVal) - oldSize
+	if !db.checkWriteRoomUnsafe(conn, db.newKeyBaseCharge(key)+delta, key) {
+		return
+	}
+	// 只有新键和字段的全部开销都通过预检后才登记，拒绝时不留下空哈希。
+	db.putHashFieldUnsafe(key, field, newVal)
 	tenant.usedBytes += delta
-
-	conn.WriteInt(int(val))
+	conn.WriteInt64(val)
 }

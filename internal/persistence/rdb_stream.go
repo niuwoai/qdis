@@ -50,6 +50,7 @@ var jsonASCIIEscape = func() [utf8.RuneSelf]string {
 // entry.buf 的只读视图。后续的流式编码直接消费这些切片，不会再复制一份
 // 大字符串 keyspace。
 type tenantWriteSnapshot struct {
+	readErr          error
 	instanceID       string
 	password         string
 	memoryLimitBytes int64
@@ -101,8 +102,8 @@ func (r *RDB) collectTenantWriteSnapshot(instanceID string) *tenantWriteSnapshot
 		return nil
 	}
 
-	tenant.RLock()
-	defer tenant.RUnlock()
+	unlock := tenant.LockSnapshot()
+	defer unlock()
 
 	snapshot := &tenantWriteSnapshot{
 		instanceID:       instanceID,
@@ -114,12 +115,15 @@ func (r *RDB) collectTenantWriteSnapshot(instanceID string) *tenantWriteSnapshot
 		storageMode:      string(tenant.StorageMode()),
 		databases:        make(map[int]dbWriteSnapshot),
 	}
-	nowNano := time.Now().UnixNano()
+	nowNano := r.snapshotAt
+	if nowNano == 0 {
+		nowNano = time.Now().UnixNano()
+	}
 
 	for dbIndex := 0; dbIndex < redis.NumDBs; dbIndex++ {
 		dbData := newDBWriteSnapshot()
 		db := tenant.GetDBForPersistence(dbIndex)
-		db.VisitForPersistence(func(item redis.PersistenceEntry) {
+		err := db.VisitForPersistence(func(item redis.PersistenceEntry) {
 			// 惰性过期的 key 可能尚未被后台回收。若只省略 TTL 而仍保存值，
 			// Load 后它会复活成永久 key；快照必须直接跳过整个条目。
 			if item.ExpireAtUnixNano != 0 && item.ExpireAtUnixNano <= nowNano {
@@ -127,6 +131,12 @@ func (r *RDB) collectTenantWriteSnapshot(instanceID string) *tenantWriteSnapshot
 			}
 			switch item.Type {
 			case persistenceTypeString:
+				// Pebble 成功读出的空串是非 nil 的零长切片；内存有索引却读不到
+				// 磁盘值时不能用空串替换原数据并覆盖上一代快照。
+				if item.StringBytes == nil && snapshot.storageMode == string(redis.StorageModeDiskKV) {
+					snapshot.readErr = fmt.Errorf("snapshot database %d: missing disk string value", dbIndex)
+					return
+				}
 				dbData.stringKeys[item.Key] = item.StringBytes
 			case persistenceTypeHash:
 				value := make(map[string]string, len(item.Hash))
@@ -164,6 +174,10 @@ func (r *RDB) collectTenantWriteSnapshot(instanceID string) *tenantWriteSnapshot
 				dbData.ttl[item.Key] = seconds
 			}
 		})
+		if err != nil {
+			snapshot.readErr = fmt.Errorf("snapshot database %d: %w", dbIndex, err)
+			return snapshot
+		}
 		if !dbData.empty() {
 			snapshot.databases[dbIndex] = dbData
 		}
@@ -188,6 +202,9 @@ func (r *RDB) writeLegacyJSONSnapshot(out io.Writer) error {
 		snapshot := r.collectTenantWriteSnapshot(instanceID)
 		if snapshot == nil {
 			continue
+		}
+		if snapshot.readErr != nil {
+			return snapshot.readErr
 		}
 		if wroteTenant {
 			writer.raw(",")

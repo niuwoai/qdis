@@ -16,11 +16,12 @@ type commandSpec struct {
 	// 它是最宽的静态声明，供 COMMAND INFO 这类拿不到参数的场合使用。
 	write bool
 	// writeOnlyIf 非 nil 时按实际参数收窄 write 的判定。
-	// SORT 是唯一需要它的：不带 STORE 时是纯读，静态标成写会让从节点
+	// SORT 等命令不带 STORE 时是纯读，静态标成写会让从节点
 	// 直接回 READONLY 拒绝一条本来合法的读命令。
 	writeOnlyIf func(args []string) bool
-	// keys 返回受影响的 key，供 WATCH 失效使用；nil 表示不针对具体 key
-	keys func(args []string) []string
+	// keys 用于 LRU 访问统计，默认也用于 WATCH。只写目标的命令可以单独指定 watchKeys。
+	keys      func(args []string) []string
+	watchKeys func(args []string) []string
 }
 
 // isWriteWith 按实际参数判定这次调用是否为写命令。
@@ -161,16 +162,16 @@ var commandTable = map[string]commandSpec{
 
 	// 键
 	"EXISTS":      {minArgs: 1, maxArgs: -1, keys: allArgKeys},
-	"EXPIRE":      {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
-	"PEXPIRE":     {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
-	"EXPIREAT":    {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
-	"PEXPIREAT":   {minArgs: 2, maxArgs: 2, write: true, keys: firstArgKey},
+	"EXPIRE":      {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"PEXPIRE":     {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"EXPIREAT":    {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
+	"PEXPIREAT":   {minArgs: 2, maxArgs: -1, write: true, keys: firstArgKey},
 	"EXPIRETIME":  {minArgs: 1, maxArgs: 1, keys: firstArgKey},
 	"PEXPIRETIME": {minArgs: 1, maxArgs: 1, keys: firstArgKey},
 	"PERSIST":     {minArgs: 1, maxArgs: 1, write: true, keys: firstArgKey},
 	"RENAME":      {minArgs: 2, maxArgs: 2, write: true, keys: firstTwoKeys},
 	"RENAMENX":    {minArgs: 2, maxArgs: 2, write: true, keys: firstTwoKeys},
-	"COPY":        {minArgs: 2, maxArgs: 4, write: true, keys: firstTwoKeys},
+	"COPY":        {minArgs: 2, maxArgs: -1, write: true}, // 目标可能跨库，由执行路径通知 WATCH
 	"UNLINK":      {minArgs: 1, maxArgs: -1, write: true, keys: allArgKeys},
 	"TOUCH":       {minArgs: 1, maxArgs: -1, keys: allArgKeys},
 	"RANDOMKEY":   {minArgs: 0, maxArgs: 0},
@@ -230,9 +231,9 @@ var commandTable = map[string]commandSpec{
 	"SINTER":      {minArgs: 1, maxArgs: -1, keys: allArgKeys},
 	"SUNION":      {minArgs: 1, maxArgs: -1, keys: allArgKeys},
 	"SDIFF":       {minArgs: 1, maxArgs: -1, keys: allArgKeys},
-	"SINTERSTORE": {minArgs: 2, maxArgs: -1, write: true, keys: allArgKeys},
-	"SUNIONSTORE": {minArgs: 2, maxArgs: -1, write: true, keys: allArgKeys},
-	"SDIFFSTORE":  {minArgs: 2, maxArgs: -1, write: true, keys: allArgKeys},
+	"SINTERSTORE": {minArgs: 2, maxArgs: -1, write: true, keys: allArgKeys, watchKeys: firstArgKey},
+	"SUNIONSTORE": {minArgs: 2, maxArgs: -1, write: true, keys: allArgKeys, watchKeys: firstArgKey},
+	"SDIFFSTORE":  {minArgs: 2, maxArgs: -1, write: true, keys: allArgKeys, watchKeys: firstArgKey},
 	"SPOP":        {minArgs: 1, maxArgs: 2, write: true, keys: firstArgKey},
 	"SRANDMEMBER": {minArgs: 1, maxArgs: 2, keys: firstArgKey},
 	"SMOVE":       {minArgs: 3, maxArgs: 3, write: true, keys: firstTwoKeys},
@@ -249,8 +250,8 @@ var commandTable = map[string]commandSpec{
 	"ZCARD":            {minArgs: 1, maxArgs: 1, keys: firstArgKey},
 	"ZSCORE":           {minArgs: 2, maxArgs: 2, keys: firstArgKey},
 	"ZCOUNT":           {minArgs: 3, maxArgs: 3, keys: firstArgKey},
-	"ZRANK":            {minArgs: 2, maxArgs: 2, keys: firstArgKey},
-	"ZREVRANK":         {minArgs: 2, maxArgs: 2, keys: firstArgKey},
+	"ZRANK":            {minArgs: 2, maxArgs: 3, keys: firstArgKey},
+	"ZREVRANK":         {minArgs: 2, maxArgs: 3, keys: firstArgKey},
 	"ZINCRBY":          {minArgs: 3, maxArgs: 3, write: true, keys: firstArgKey},
 	"ZPOPMIN":          {minArgs: 1, maxArgs: 2, write: true, keys: firstArgKey},
 	"ZPOPMAX":          {minArgs: 1, maxArgs: 2, write: true, keys: firstArgKey},
@@ -308,8 +309,8 @@ var commandTable = map[string]commandSpec{
 	"COMMAND": {minArgs: 0, maxArgs: -1},
 	"ROLE":    {minArgs: 0, maxArgs: 0},
 
-	// 排序。SORT 只在带 STORE 时才写，静态标 write 会让从节点拒掉纯读的 SORT
-	"SORT":    {minArgs: 1, maxArgs: -1, write: true, writeOnlyIf: sortIsWrite, keys: sortKeys},
+	// 空字符串也是合法的目标键，按执行器解析出的 STORE 标记判定写入。
+	"SORT":    {minArgs: 1, maxArgs: -1, write: true, keys: sortKeys, writeOnlyIf: sortIsWrite},
 	"SORT_RO": {minArgs: 1, maxArgs: -1, keys: firstArgKey},
 
 	// 地理位置。底层就是 zset，因此 ZREM/ZCARD 等对 GEO key 照常可用
@@ -317,10 +318,10 @@ var commandTable = map[string]commandSpec{
 	"GEOPOS":            {minArgs: 1, maxArgs: -1, keys: firstArgKey},
 	"GEOHASH":           {minArgs: 1, maxArgs: -1, keys: firstArgKey},
 	"GEODIST":           {minArgs: 3, maxArgs: 4, keys: firstArgKey},
-	"GEOSEARCH":         {minArgs: 4, maxArgs: -1, keys: firstArgKey},
-	"GEOSEARCHSTORE":    {minArgs: 5, maxArgs: -1, write: true, keys: firstTwoKeys},
-	"GEORADIUS":         {minArgs: 5, maxArgs: -1, write: true, writeOnlyIf: geoRadiusIsWrite, keys: geoRadiusKeys},
-	"GEORADIUSBYMEMBER": {minArgs: 4, maxArgs: -1, write: true, writeOnlyIf: geoRadiusIsWrite, keys: geoRadiusKeys},
+	"GEOSEARCH":         {minArgs: 6, maxArgs: -1, keys: firstArgKey},
+	"GEOSEARCHSTORE":    {minArgs: 7, maxArgs: -1, write: true, keys: firstTwoKeys, watchKeys: firstArgKey},
+	"GEORADIUS":         {minArgs: 5, maxArgs: -1, write: true, writeOnlyIf: geoRadiusIsWrite, keys: geoRadiusKeys, watchKeys: geoRadiusDestination},
+	"GEORADIUSBYMEMBER": {minArgs: 4, maxArgs: -1, write: true, writeOnlyIf: geoRadiusIsWrite, keys: geoRadiusKeys, watchKeys: geoRadiusDestination},
 	"GEORADIUS_RO":      {minArgs: 5, maxArgs: -1, keys: firstArgKey},
 
 	"GEORADIUSBYMEMBER_RO": {minArgs: 4, maxArgs: -1, keys: firstArgKey},
@@ -343,10 +344,10 @@ var commandTable = map[string]commandSpec{
 	"ZINTER":         {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
 	"ZDIFF":          {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
 	"ZINTERCARD":     {minArgs: 2, maxArgs: -1, keys: numkeysKeys},
-	"ZUNIONSTORE":    {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys},
-	"ZINTERSTORE":    {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys},
-	"ZDIFFSTORE":     {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys},
-	"ZRANGESTORE":    {minArgs: 4, maxArgs: -1, write: true, keys: firstTwoKeys},
+	"ZUNIONSTORE":    {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys, watchKeys: firstArgKey},
+	"ZINTERSTORE":    {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys, watchKeys: firstArgKey},
+	"ZDIFFSTORE":     {minArgs: 3, maxArgs: -1, write: true, keys: storeAndNumkeysKeys, watchKeys: firstArgKey},
+	"ZRANGESTORE":    {minArgs: 4, maxArgs: -1, write: true, keys: firstArgKey}, // 仅目标键触发 WATCH
 
 	// 位域与最长公共子序列
 	"BITFIELD":    {minArgs: 1, maxArgs: -1, write: true, keys: firstArgKey},
@@ -464,8 +465,14 @@ func (spec commandSpec) checkArity(n int) bool {
 	return spec.maxArgs < 0 || n <= spec.maxArgs
 }
 
-// affectedKeys 返回该命令会读写的 key 列表。
 func (spec commandSpec) affectedKeys(args []string) []string {
+	if spec.watchKeys != nil {
+		return spec.watchKeys(args)
+	}
+	return spec.accessedKeys(args)
+}
+
+func (spec commandSpec) accessedKeys(args []string) []string {
 	if spec.keys == nil {
 		return nil
 	}

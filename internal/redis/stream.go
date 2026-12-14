@@ -4,6 +4,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tidwall/btree"
 )
 
 // Stream 的存储模型。
@@ -126,6 +128,7 @@ type StreamConsumer struct {
 	SeenTime   int64 // 最后一次与服务器交互的时刻
 	ActiveTime int64 // 最后一次真的取到记录的时刻
 	Pending    map[StreamID]struct{}
+	ordered    *btree.BTree
 }
 
 // StreamGroup 是一个消费组。
@@ -140,6 +143,7 @@ type StreamGroup struct {
 	EntriesReadValid bool
 	Pending          map[StreamID]*StreamPending
 	Consumers        map[string]*StreamConsumer
+	ordered          *btree.BTree
 }
 
 // Stream 是一条流的全部状态。
@@ -167,6 +171,16 @@ func (st *Stream) findEntry(id StreamID) (StreamEntry, bool) {
 		return st.Entries[i], true
 	}
 	return StreamEntry{}, false
+}
+
+// entriesAfter 在持锁期间返回游标后的只读视图，避免复制整批字段和最大 ID 回绕。
+func (st *Stream) entriesAfter(cursor StreamID, count int) []StreamEntry {
+	first := sort.Search(len(st.Entries), func(i int) bool { return cursor.Less(st.Entries[i].ID) })
+	entries := st.Entries[first:]
+	if count > 0 && count < len(entries) {
+		entries = entries[:count]
+	}
+	return entries
 }
 
 // Range 返回 [start, end] 区间内的条目，count <= 0 表示不限。
@@ -226,41 +240,50 @@ func (st *Stream) group(name string) (*StreamGroup, bool) {
 	return g, ok
 }
 
-// consumer 取出消费者，create 为真时不存在则创建。
-// 返回的 created 供 XGROUP CREATECONSUMER 判断是否真的新建了。
-func (g *StreamGroup) consumer(name string, nowMs int64, create bool) (*StreamConsumer, bool) {
-	if g.Consumers == nil {
-		g.Consumers = make(map[string]*StreamConsumer)
+// 有序索引仅在持租户写锁的历史读取和自动认领中按需构建。快照、COPY 只需
+// 携带原始映射。其后每次定位游标都可直接查树，无需全量排序 PEL。
+func orderedPendingIDs[V any](index **btree.BTree, pending map[StreamID]V) *btree.BTree {
+	if *index == nil {
+		tree := btree.NewNonConcurrent(func(a, b any) bool { return a.(StreamID).Less(b.(StreamID)) })
+		for id := range pending {
+			tree.Set(id)
+		}
+		*index = tree
 	}
-	if c, ok := g.Consumers[name]; ok {
-		c.SeenTime = nowMs
-		return c, false
-	}
-	if !create {
-		return nil, false
-	}
-	c := &StreamConsumer{
-		Name:       name,
-		SeenTime:   nowMs,
-		ActiveTime: nowMs,
-		Pending:    make(map[StreamID]struct{}),
-	}
-	g.Consumers[name] = c
-	return c, true
+	return *index
 }
 
-// addPending 把一条记录挂进 PEL 与消费者的待确认集合。
-func (g *StreamGroup) addPending(id StreamID, c *StreamConsumer, nowMs int64) {
+func (c *StreamConsumer) forgetPending(id StreamID) {
+	delete(c.Pending, id)
+	if c.ordered != nil {
+		c.ordered.Delete(id)
+	}
+}
+
+// setPending 同时更新组和消费者的索引。SETID 回退游标后重新投递旧 ID，
+// 也应从原消费者名下摘掉，避免删除原消费者时误删新归属的待确认项。
+func (g *StreamGroup) setPending(p *StreamPending, c *StreamConsumer) {
 	if g.Pending == nil {
 		g.Pending = make(map[StreamID]*StreamPending)
 	}
-	g.Pending[id] = &StreamPending{
-		ID:            id,
-		Consumer:      c.Name,
-		DeliveryTime:  nowMs,
-		DeliveryCount: 1,
+	// 多次认领同名消费者时复用已有名称，避免为每条 PEL 长期保留另一份名字。
+	p.Consumer = c.Name
+	old := g.Pending[p.ID]
+	g.Pending[p.ID] = p
+	if old != nil {
+		if old.Consumer == c.Name {
+			return
+		}
+		if prev := g.Consumers[old.Consumer]; prev != nil {
+			prev.forgetPending(p.ID)
+		}
+	} else if g.ordered != nil {
+		g.ordered.Set(p.ID)
 	}
-	c.Pending[id] = struct{}{}
+	c.Pending[p.ID] = struct{}{}
+	if c.ordered != nil {
+		c.ordered.Set(p.ID)
+	}
 }
 
 // removePending 从 PEL 中摘除一条记录，返回是否确实存在。
@@ -270,8 +293,11 @@ func (g *StreamGroup) removePending(id StreamID) bool {
 		return false
 	}
 	delete(g.Pending, id)
+	if g.ordered != nil {
+		g.ordered.Delete(id)
+	}
 	if c, has := g.Consumers[p.Consumer]; has {
-		delete(c.Pending, id)
+		c.forgetPending(id)
 	}
 	return true
 }

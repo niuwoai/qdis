@@ -18,7 +18,7 @@ func newCardinalityBenchDB(b *testing.B, sizes ...int) (*RedisDB, []string) {
 		for member := 0; member < size; member++ {
 			set["member:"+strconv.Itoa(member)] = struct{}{}
 		}
-		db.setKeyTypeUnsafe(key, TypeSet).obj = set
+		db.setKeyTypeUnsafe(key, TypeSet).setObject(set)
 	}
 	return db, keys
 }

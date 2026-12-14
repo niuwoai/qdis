@@ -80,37 +80,36 @@ func TestRewriteKeepsConcurrentWrites(t *testing.T) {
 		}
 	}
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	counts := make([]int, tenantCount)
-	for i := range tenants {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			id := fmt.Sprintf("tenant-%d", idx)
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				mimicDispatch(t, aof, manager, tenants[idx], id, "INCR", []string{"counter"})
-				counts[idx]++
+	// 每轮先写一条进入前缀，再让每个租户至少一条写入落在边界之后，其余写入
+	// 与折叠并发。固定写入总量，避免慢机器上重放越慢、下一轮待重放记录越多。
+	const rounds, writesAfterBoundary = 3, 512
+	for round := range rounds {
+		for i, tenant := range tenants {
+			mimicDispatch(t, aof, manager, tenant, fmt.Sprintf("tenant-%d", i), "INCR", []string{"counter"})
+		}
+		var writers sync.WaitGroup
+		aof.rewriteBoundaryHook = func() {
+			var firstWrites sync.WaitGroup
+			firstWrites.Add(len(tenants))
+			for i, tenant := range tenants {
+				writers.Go(func() {
+					id := fmt.Sprintf("tenant-%d", i)
+					for n := range writesAfterBoundary {
+						mimicDispatch(t, aof, manager, tenant, id, "INCR", []string{"counter"})
+						if n == 0 {
+							firstWrites.Done()
+						}
+					}
+				})
 			}
-		}(i)
-	}
-
-	// 写入进行中连续做多次 rewrite，覆盖「分流 → 截断 → sidelog 落新纪元」
-	for round := 0; round < 3; round++ {
-		time.Sleep(20 * time.Millisecond)
-		if err := aof.Rewrite(rdb); err != nil {
-			close(stop)
-			wg.Wait()
+			firstWrites.Wait()
+		}
+		err := aof.Rewrite(rdb)
+		writers.Wait()
+		if err != nil {
 			t.Fatalf("Rewrite round %d: %v", round, err)
 		}
 	}
-	close(stop)
-	wg.Wait()
 	if err := aof.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +126,7 @@ func TestRewriteKeepsConcurrentWrites(t *testing.T) {
 
 	for i := 0; i < tenantCount; i++ {
 		id := fmt.Sprintf("tenant-%d", i)
-		want := strconv.Itoa(counts[i])
+		want := strconv.Itoa(rounds * (1 + writesAfterBoundary))
 		if got := liveStringValue(t, manager, id, "counter"); got != want {
 			t.Errorf("%s live counter = %s, want %s", id, got, want)
 		}
@@ -157,6 +156,10 @@ func TestSetAutoRewriteBytesRuntime(t *testing.T) {
 	}
 	defer aof.Close()
 	aof.EnableAutoRewrite(1<<40, rdb) // 高到永远达不到
+	initialEpoch, _ := aof.Position()
+	if initialEpoch <= 0 {
+		t.Fatalf("initial epoch = %d, want a positive epoch", initialEpoch)
+	}
 
 	if err := manager.CreateTenantWithStorageMode("t", "pw", 1<<20, 0, 0, redis.StorageModeMemory); err != nil {
 		t.Fatal(err)
@@ -167,8 +170,8 @@ func TestSetAutoRewriteBytesRuntime(t *testing.T) {
 	if err := aof.AppendRedis("t", 0, "SET", []string{"k", "v"}); err != nil {
 		t.Fatal(err)
 	}
-	if epoch, _ := aof.Position(); epoch != 0 {
-		t.Fatalf("epoch = %d before lowering threshold, want 0", epoch)
+	if epoch, _ := aof.Position(); epoch != initialEpoch {
+		t.Fatalf("epoch = %d before lowering threshold, want %d", epoch, initialEpoch)
 	}
 
 	aof.SetAutoRewriteBytes(1)
@@ -177,7 +180,7 @@ func TestSetAutoRewriteBytesRuntime(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if epoch, _ := aof.Position(); epoch == 1 {
+		if epoch, _ := aof.Position(); epoch == initialEpoch+1 {
 			break
 		}
 		if time.Now().After(deadline) {

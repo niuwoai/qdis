@@ -99,9 +99,9 @@ func (db *RedisDB) wrongTypeUnsafe(key string, want valueType) bool {
 // expireIfNeededUnsafe 惰性过期：key 已过期则删除并返回 true。
 // 调用方必须已持有 tenant 写锁。
 func (db *RedisDB) expireIfNeededUnsafe(key string) bool {
-	if db.keyExpiredNowUnsafe(key) {
-		db.deleteKeyUnsafe(key)
+	if db.keyExpiredNowUnsafe(key) && db.deleteKeyUnsafe(key) {
 		db.tenant.expiredKeys.Add(1)
+		db.tenant.watch.touch(db.index, []string{key})
 		return true
 	}
 	return false
@@ -120,6 +120,9 @@ func (db *RedisDB) setKeyTypeUnsafe(key string, typ valueType) *entry {
 		// key 的固定成本在这里一次性计入，命令实现只负责值的增量。
 		// 收费点集中，才不会出现「建 key 时漏记、删 key 时照退」的漂移。
 		db.tenant.usedBytes += keyBaseSize(key)
+	}
+	if !exists || e.valueType() != typ {
+		db.signalStream(key)
 	}
 	e.setType(typ)
 	return e
@@ -284,10 +287,35 @@ func (db *RedisDB) dropEmptyCollectionUnsafe(key string) {
 // TTL，原地改值（APPEND/SETRANGE/SETBIT/PFADD/PFMERGE）保留。别用这个函数，
 // 用下面两个具名包装——名字本身就是调用点对语义的表态。
 // 调用方必须已持有 tenant 写锁，且已完成配额检查。
-func (db *RedisDB) writeStringEntryUnsafe(key, value string, clearTTL bool) {
+func (db *RedisDB) writeStringEntryUnsafe(key, value string, clearTTL bool) error {
 	// 整值替换一律换新 buffer，且按精确容量分配：既满足「已有字节不可改」
 	// 的不变式，也让 cap 等于 len，计量口径与改造前完全一致。
-	db.replaceStringBufUnsafe(key, exactBytes(value), clearTTL)
+	buf := exactBytes(value)
+	if db.tenant.storageMode == StorageModeDiskKV {
+		if err := db.tenant.diskKV.set(db.index, key, buf); err != nil {
+			return err
+		}
+		buf = nil
+	}
+	db.replaceStringBufUnsafe(key, buf, clearTTL)
+	return nil
+}
+
+// MSET 和 MSETNX 先整体提交磁盘，再统一更新类型、TTL 和账目。
+func (db *RedisDB) setStringsUnsafe(values map[string]string) error {
+	if db.tenant.storageMode == StorageModeDiskKV {
+		if err := db.tenant.diskKV.setMany(db.index, values); err != nil {
+			return err
+		}
+		for key := range values {
+			db.replaceStringBufUnsafe(key, nil, true)
+		}
+		return nil
+	}
+	for key, value := range values {
+		db.replaceStringBufUnsafe(key, exactBytes(db.canonicalTinyValueUnsafe(value)), true)
+	}
+	return nil
 }
 
 // canonicalTinyValueUnsafe 为整值写入复用高重复的小字符串 backing。
@@ -347,13 +375,8 @@ func exactBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
-// replaceStringBufUnsafe 把 key 的值整体换成 buf（buf 的所有权移交给 entry）。
+// replaceStringBufUnsafe 只更新内存。磁盘模式必须先完成写入，且传入 nil。
 func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool) {
-	if db.tenant.storageMode == StorageModeDiskKV {
-		if err := db.tenant.diskKV.set(db.index, key, buf); err == nil {
-			buf = nil
-		}
-	}
 	if e, ok := db.entries[key]; ok {
 		db.tenant.usedBytes -= db.estimateEntryMemoryUnsafe(key, e) - keyBaseSize(key)
 		hadTTL := e.hasTTL()
@@ -366,6 +389,9 @@ func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool)
 			// 上面按「含 TTL」整体退了账，保留 TTL 就得把这笔开销加回来
 			db.tenant.usedBytes += ttlOverheadBytes
 		}
+		if e.valueType() == TypeStream {
+			db.signalStream(key)
+		}
 		e.setType(TypeString)
 		e.obj = nil
 		e.buf = buf
@@ -373,9 +399,7 @@ func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool)
 	} else {
 		db.setKeyTypeUnsafe(key, TypeString).buf = buf
 	}
-	if db.tenant.storageMode == StorageModeMemory || buf != nil {
-		db.tenant.usedBytes += stringBufSize(buf)
-	}
+	db.tenant.usedBytes += stringBufSize(buf)
 }
 
 // appendStringEntryUnsafe 在原 buffer 上向后追加，返回追加后的总长度。
@@ -384,44 +408,52 @@ func (db *RedisDB) replaceStringBufUnsafe(key string, buf []byte, clearTTL bool)
 // 因此更早通过 stringBytes 拿到切片的读者不受影响——这正是 entry.buf
 // 上不变式第 1 条要保住的东西。
 // key 不存在或类型不符时由调用方先处理；这里假定已完成校验与配额检查。
-func (db *RedisDB) appendStringEntryUnsafe(key, suffix string) int {
+func (db *RedisDB) appendStringEntryUnsafe(key, suffix string) (int, error) {
 	if db.tenant.storageMode == StorageModeDiskKV {
 		current, _ := db.stringVal(key)
+		if err := db.tenant.StorageError(); err != nil {
+			return 0, err
+		}
 		value := current + suffix
-		db.replaceStringBufUnsafe(key, exactBytes(value), false)
-		return len(value)
+		return len(value), db.updateStringEntryUnsafe(key, value)
 	}
 	e, ok := db.entries[key]
 	if !ok {
 		// 首次写入：按精确大小建 buffer，与 SET 的口径一致
 		db.replaceStringBufUnsafe(key, exactBytes(suffix), false)
-		return len(suffix)
+		return len(suffix), nil
 	}
 	before := stringBufSize(e.buf)
-	e.buf = append(e.buf, suffix...)
+	next := append(e.buf, suffix...)
+	// 预检只要求容纳实际字节。若倍增的额外容量超额，则只保留精确容量。
+	if cap(next) > cap(e.buf) && db.tenant.usedBytes+stringBufSize(next)-before > db.tenant.GetMemoryLimit() {
+		tight := make([]byte, len(next))
+		copy(tight, next)
+		next = tight
+	}
+	e.buf = next
 	e.lru = currentLRUClock()
 	// 按 cap 计量：append 的倍增会真的占住那么多内存，只记 len 会让
 	// 「反复追加」的租户悄悄突破配额
 	db.tenant.usedBytes += stringBufSize(e.buf) - before
-	return len(e.buf)
+	return len(e.buf), nil
 }
 
 // setStringEntryUnsafe 用于整值替换：与 Redis 一致地清掉原有 TTL
 // （KEEPTTL/EX 由调用方随后重设）。
-func (db *RedisDB) setStringEntryUnsafe(key, value string) {
-	if db.tenant.storageMode == StorageModeDiskKV {
-		db.writeStringEntryUnsafe(key, value, true)
-		return
+func (db *RedisDB) setStringEntryUnsafe(key, value string) error {
+	if db.tenant.storageMode == StorageModeMemory {
+		value = db.canonicalTinyValueUnsafe(value)
 	}
-	db.writeStringEntryUnsafe(key, db.canonicalTinyValueUnsafe(value), true)
+	return db.writeStringEntryUnsafe(key, value, true)
 }
 
 // updateStringEntryUnsafe 用于原地改值：保留原有 TTL。
 //
 // 这条区分不是细节——SETEX 一个会话 key 之后再 APPEND，若 TTL 被抹掉，
 // 这个 key 就永生了，且没有任何报错。
-func (db *RedisDB) updateStringEntryUnsafe(key, value string) {
-	db.writeStringEntryUnsafe(key, value, false)
+func (db *RedisDB) updateStringEntryUnsafe(key, value string) error {
+	return db.writeStringEntryUnsafe(key, value, false)
 }
 
 // matchGlobPattern 按 Redis glob 语义匹配：* 任意序列、? 单字符、[...] 字符类、\ 转义。

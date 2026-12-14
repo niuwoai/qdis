@@ -148,10 +148,10 @@ func (s *Server) tryMPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key
 		effArgs := []string{key, strconv.Itoa(len(out))}
 		if selfAOF {
 			s.recordMPopEffect(tenant, db.index, name, effArgs)
+			s.invalidateWatchers(tenant, db.index, name, []string{key})
 		} else {
 			recordEffect(conn, name, effArgs)
 		}
-		s.invalidateWatchers(tenant, db.index, name, []string{key})
 		return &mpopResult{key: key, members: out}, true, ""
 	}
 
@@ -185,12 +185,7 @@ func mpopEffectName(low, forZSet bool) string {
 // 原样记下 BZMPOP 之类会让重放卡住；而且多键形式在重放时未必选中同一个 key
 // （各 key 的状态可能已不同），必须固化成「从这个 key 弹 n 个」。
 func (s *Server) recordMPopEffect(tenant *TenantStore, dbIndex int, name string, args []string) {
-	if s.aof == nil {
-		return
-	}
-	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, name, args); err != nil {
-		logAOFFailure(tenant.InstanceID, name, err)
-	}
+	s.stageWrite(tenant, dbIndex, name, args, "", nil)
 }
 
 // writeMPopReply 输出 LMPOP/ZMPOP 的回复：[key, [成员...]]。

@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ type setOptions struct {
 
 // parseSetOptions 解析 SET key value 之后的可选参数。
 // 支持 Redis 6.0 的 EX/PX/EXAT/PXAT/KEEPTTL/NX/XX，以及 6.2 引入的 GET。
-func parseSetOptions(cmdName string, args []string) (setOptions, string) {
+func parseSetOptions(cmdName string, args []string, now func() time.Time) (setOptions, string) {
 	var opts setOptions
 
 	for i := 0; i < len(args); i++ {
@@ -63,9 +64,9 @@ func parseSetOptions(cmdName string, args []string) (setOptions, string) {
 			// time.Now 只在真的携带过期选项时才取：绝大多数 SET 不带，
 			// 而这里位于每条 SET 的必经之路
 			case "EX":
-				opts.expireAt = time.Now().Add(time.Duration(n) * time.Second)
+				opts.expireAt = now().Add(time.Duration(n) * time.Second)
 			case "PX":
-				opts.expireAt = time.Now().Add(time.Duration(n) * time.Millisecond)
+				opts.expireAt = now().Add(time.Duration(n) * time.Millisecond)
 			case "EXAT":
 				opts.expireAt = time.Unix(n, 0)
 			case "PXAT":
@@ -88,7 +89,7 @@ func (s *Server) cmdSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 		return
 	}
 
-	opts, errMsg := parseSetOptions("SET", args[2:])
+	opts, errMsg := parseSetOptions("SET", args[2:], tenant.commandTime)
 	if errMsg != "" {
 		conn.WriteError(errMsg)
 		return
@@ -97,13 +98,35 @@ func (s *Server) cmdSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 	s.applySet(conn, tenant, db, args[0], args[1], opts)
 }
 
-// applySet 是 SET / SETNX / SETEX / PSETEX / GETSET 的共同写入路径。
+// checkWriteRoomUnsafe 在淘汰前后检查磁盘错误。调用方已持有租户写锁。
+func (db *RedisDB) checkWriteRoomUnsafe(conn redcon.Conn, delta int64, protected ...string) bool {
+	return db.checkRoomWithSourceUnsafe(conn, delta, nil, protected...)
+}
+
+func (db *RedisDB) checkRoomWithSourceUnsafe(conn redcon.Conn, delta int64, source *entry, protected ...string) bool {
+	t := db.tenant
+	if t.writeStorageError(conn) {
+		return false
+	}
+	if !t.hasRoomWithSourceUnsafe(delta, source, db, protected...) {
+		if !t.writeStorageError(conn) {
+			conn.WriteError(errMsgMemoryLimit)
+		}
+		return false
+	}
+	return !t.writeStorageError(conn)
+}
+
+// applySet 是 SET / SETEX / PSETEX / GETSET 的共同写入路径。
 func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key, value string, opts setOptions) {
 	db.tenant.mu.Lock()
 	defer db.tenant.mu.Unlock()
 
 	// 先做惰性过期，否则 NX 会把「已过期但未回收」的 key 误判为仍然存在
 	db.expireIfNeededUnsafe(key)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 
 	oldEntry, exists := db.entries[key]
 	oldType := typeNone
@@ -126,6 +149,7 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 	}
 
 	if (opts.nx && exists) || (opts.xx && !exists) {
+		suppressEffect(conn)
 		if opts.get {
 			s.writeOldString(conn, db, key, exists && oldType == TypeString)
 			return
@@ -134,10 +158,19 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 		return
 	}
 
+	oldValue, hadOldValue := "", false
+	if opts.get && exists {
+		oldValue, hadOldValue = db.stringVal(key)
+		if tenant.writeStorageError(conn) {
+			return
+		}
+	}
 	oldSize := db.estimateKeyMemoryUnsafe(key)
 	newSize := tenant.EstimateMemory(key, value)
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if opts.hasExp || (opts.keepTTL && exists && oldEntry.hasTTL()) {
+		newSize += ttlOverheadBytes
+	}
+	if !db.checkWriteRoomUnsafe(conn, newSize-oldSize, key) {
 		return
 	}
 
@@ -147,11 +180,6 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 		storedKey = strings.Clone(key)
 	}
 
-	oldValue, hadOldValue := "", false
-	if opts.get && exists {
-		oldValue, hadOldValue = db.stringVal(key)
-	}
-
 	// KEEPTTL 需要在删除旧 key 之前把过期时间取出来
 	var keptTTL time.Time
 	var hasKeptTTL bool
@@ -159,13 +187,19 @@ func (s *Server) applySet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ke
 		keptTTL, hasKeptTTL = time.Unix(0, db.ttlKeys[key]), true
 	}
 
-	db.setStringEntryUnsafe(storedKey, value)
+	if err := db.setStringEntryUnsafe(storedKey, value); err != nil {
+		conn.WriteError(errMsgDiskKV)
+		return
+	}
 
 	switch {
 	case opts.hasExp:
-		db.setTTLUnsafe(storedKey, opts.expireAt)
+		db.setTTLUnsafe(storedKey, opts.expireAt.Truncate(time.Millisecond))
 	case hasKeptTTL:
 		db.setTTLUnsafe(storedKey, keptTTL)
+	}
+	if tenant.collectEvictions && (opts.hasExp || opts.keepTTL || opts.nx || opts.xx || opts.get) {
+		db.recordStringEffect(conn, storedKey, value)
 	}
 
 	if opts.get {
@@ -189,7 +223,9 @@ func (s *Server) writeOldString(conn redcon.Conn, db *RedisDB, key string, isStr
 		conn.WriteBulkString(val)
 		return
 	}
-	conn.WriteNull()
+	if !db.tenant.writeStorageError(conn) {
+		conn.WriteNull()
+	}
 }
 
 // cmdSetNX 处理 SETNX 命令：仅当 key 不存在时写入，返回 1/0
@@ -204,18 +240,23 @@ func (s *Server) cmdSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 
 	key, value := args[0], args[1]
 	db.expireIfNeededUnsafe(key)
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	if _, exists := db.entries[key]; exists {
+		suppressEffect(conn)
 		conn.WriteInt(0)
 		return
 	}
 
 	newSize := tenant.EstimateMemory(key, value)
-	if !tenant.hasRoomUnsafe(newSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.checkWriteRoomUnsafe(conn, newSize, key) {
 		return
 	}
-
-	db.setStringEntryUnsafe(key, value)
+	if err := db.setStringEntryUnsafe(key, value); err != nil {
+		conn.WriteError(errMsgDiskKV)
+		return
+	}
 	conn.WriteInt(1)
 }
 
@@ -236,7 +277,7 @@ func (s *Server) cmdSetEX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		return
 	}
 
-	opts := setOptions{hasExp: true, expireAt: time.Now().Add(time.Duration(n) * unit)}
+	opts := setOptions{hasExp: true, expireAt: tenant.commandTime().Add(time.Duration(n) * unit)}
 	s.applySet(conn, tenant, db, args[0], args[2], opts)
 }
 
@@ -261,6 +302,9 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
 
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	// 过期判定只需读锁：实际回收交给写命令的惰性过期与后台回收器，
 	// 读命令不再为此抢独占锁
 	if db.keyExpiredNowUnsafe(key) {
@@ -277,6 +321,9 @@ func (s *Server) cmdGet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args
 	// 不会留住这个切片，因此可以直接把底层数组交出去
 	val, ok := db.stringBytes(key)
 	if !ok {
+		if tenant.writeStorageError(conn) {
+			return
+		}
 		conn.WriteNull()
 		return
 	}
@@ -289,13 +336,84 @@ func (s *Server) cmdDel(conn redcon.Conn, db *RedisDB, args []string) {
 		conn.WriteError(errWrongArgs("DEL"))
 		return
 	}
-	deleted := 0
-	for _, key := range args {
-		if db.DeleteKey(key) {
-			deleted++
+	db.tenant.mu.Lock()
+	defer db.tenant.mu.Unlock()
+	if db.tenant.writeStorageError(conn) {
+		return
+	}
+	if db.tenant.storageMode == StorageModeDiskKV {
+		var diskKeys []string
+		for _, key := range args {
+			if e := db.entries[key]; e != nil && e.valueType() == TypeString {
+				diskKeys = append(diskKeys, key)
+			}
+		}
+		if len(diskKeys) != 0 {
+			if err := db.tenant.diskKV.deleteMany(db.index, diskKeys); err != nil {
+				conn.WriteError(errMsgDiskKV)
+				return
+			}
 		}
 	}
+	deleted := 0
+	var removed []string
+	if len(args) > 1 && (db.tenant.collectEvictions || db.tenant.watch.active.Load() != 0) {
+		removed = make([]string, 0, len(args))
+	}
+	now := db.tenant.commandTime().UnixNano()
+	for _, key := range args {
+		if e := db.entries[key]; e != nil {
+			if db.isKeyExpiredUnsafe(key, now) {
+				db.tenant.expiredKeys.Add(1)
+				db.tenant.watch.touch(db.index, []string{key})
+			} else {
+				deleted++
+				if removed != nil {
+					removed = append(removed, key)
+				}
+			}
+			db.removeEntryUnsafe(key, e)
+		}
+	}
+	if deleted == 0 {
+		suppressEffect(conn)
+	} else if removed != nil && deleted != len(args) {
+		recordEffect(conn, "DEL", removed)
+	}
 	conn.WriteInt(deleted)
+}
+
+// 旧 AOF 记录的是当时已成功执行的原始命令，可能包含 +1、001 或 -0。
+// 只为内部回放保留原解析规则，客户端、事务及脚本均使用严格格式。
+func parseCommandInt64(conn redcon.Conn, raw string) (int64, bool) {
+	if _, replay := conn.(*replayWriter); replay {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		return n, err == nil
+	}
+	return parseRedisInt64(raw)
+}
+
+// parseRedisInt64 只接受 0 或首位非零的十进制数，可带负号。先限制长度，
+// 避免 ParseInt 在错误路径上复制整个超长值。
+func parseRedisInt64(raw string) (int64, bool) {
+	if raw == "0" {
+		return 0, true
+	}
+	digits := strings.TrimPrefix(raw, "-")
+	if len(digits) == 0 || len(digits) > len("9223372036854775807") || digits[0] < '1' || digits[0] > '9' {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	return n, err == nil
+}
+
+const errMsgCounterOverflow = "ERR increment or decrement would overflow"
+
+func checkedAddInt64(value, delta int64) (int64, bool) {
+	if (delta > 0 && value > math.MaxInt64-delta) || (delta < 0 && value < math.MinInt64-delta) {
+		return 0, false
+	}
+	return value + delta, true
 }
 
 // incrBy 是 INCR/INCRBY/DECR/DECRBY 的共同实现。
@@ -316,35 +434,41 @@ func (s *Server) incrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, key 
 	var val int64
 	oldSize := int64(0)
 	if strVal, ok := db.stringVal(key); ok {
-		parsed, err := strconv.ParseInt(strVal, 10, 64)
-		if err != nil {
+		parsed, valid := parseCommandInt64(conn, strVal)
+		if !valid {
 			conn.WriteError(errMsgNotInteger)
 			return
 		}
 		val = parsed
 		if tenant.StorageMode() == StorageModeMemory {
-			oldSize = stringValueSize(strVal)
+			oldSize = stringBufSize(db.entries[key].buf)
 		}
 	}
-
-	// 溢出检测：Redis 对越界递增返回错误而不是回绕
-	if (delta > 0 && val > (1<<63-1)-delta) || (delta < 0 && val < -(1<<63)-delta) {
-		conn.WriteError("ERR increment or decrement would overflow")
+	if tenant.writeStorageError(conn) {
 		return
 	}
-	val += delta
+
+	val, ok := checkedAddInt64(val, delta)
+	if !ok {
+		conn.WriteError(errMsgCounterOverflow)
+		return
+	}
 
 	newVal := strconv.FormatInt(val, 10)
 	newSize := int64(0)
 	if tenant.StorageMode() == StorageModeMemory {
 		newSize = stringValueSize(newVal)
 	}
-	if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key) + newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.checkWriteRoomUnsafe(conn, db.newKeyBaseCharge(key)+newSize-oldSize, key) {
 		return
 	}
-
-	db.updateStringEntryUnsafe(key, newVal)
+	if err := db.updateStringEntryUnsafe(key, newVal); err != nil {
+		conn.WriteError(errMsgDiskKV)
+		return
+	}
+	if tenant.collectEvictions {
+		db.recordStringEffect(conn, key, newVal)
+	}
 	conn.WriteInt64(val)
 }
 
@@ -372,8 +496,8 @@ func (s *Server) cmdIncrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		conn.WriteError(errWrongArgs("INCRBY"))
 		return
 	}
-	incr, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
+	incr, ok := parseCommandInt64(conn, args[1])
+	if !ok {
 		conn.WriteError(errMsgNotInteger)
 		return
 	}
@@ -386,14 +510,14 @@ func (s *Server) cmdDecrBy(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		conn.WriteError(errWrongArgs("DECRBY"))
 		return
 	}
-	decr, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
+	decr, ok := parseCommandInt64(conn, args[1])
+	if !ok {
 		conn.WriteError(errMsgNotInteger)
 		return
 	}
-	// -(-9223372036854775808) 会溢出，直接交给 incrBy 的溢出检测拦截
-	if decr == -(1 << 63) {
-		conn.WriteError("ERR increment or decrement would overflow")
+	// 最小负数无法先取相反数再交给 incrBy。
+	if decr == math.MinInt64 {
+		conn.WriteError("ERR decrement would overflow")
 		return
 	}
 	s.incrBy(conn, tenant, db, args[0], -decr)
@@ -407,7 +531,28 @@ func (s *Server) cmdMGet(conn redcon.Conn, db *RedisDB, args []string) {
 	}
 	db.tenant.mu.RLock()
 	defer db.tenant.mu.RUnlock()
-	now := time.Now().UnixNano()
+	now := db.tenant.commandTime().UnixNano()
+	if db.tenant.storageMode == StorageModeDiskKV {
+		// 先读完再输出数组头，避免中途 I/O 失败时客户端收到残缺的 RESP 数组。
+		values := make([][]byte, len(args))
+		for i, key := range args {
+			if !db.isKeyExpiredUnsafe(key, now) {
+				values[i], _ = db.stringBytes(key)
+			}
+			if db.tenant.writeStorageError(conn) {
+				return
+			}
+		}
+		conn.WriteArray(len(values))
+		for _, value := range values {
+			if value == nil {
+				conn.WriteNull()
+			} else {
+				conn.WriteBulk(value)
+			}
+		}
+		return
+	}
 	conn.WriteArray(len(args))
 	for _, key := range args {
 		// MGET 对类型不符的 key 返回 nil 而非报错，与 Redis 一致
@@ -429,25 +574,43 @@ func (s *Server) cmdMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(errWrongArgs("MSET"))
 		return
 	}
+	s.applyMSet(conn, tenant, db, args, false)
+}
+
+// 同名参数以最后一个值为准，配额和磁盘批次都按去重后的键计算。
+func (s *Server) applyMSet(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string, nx bool) {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
-
+	if tenant.writeStorageError(conn) {
+		return
+	}
 	updates := make(map[string]string, len(args)/2)
 	for i := 0; i < len(args); i += 2 {
+		if nx && db.entries[args[i]] != nil && !db.keyExpiredNowUnsafe(args[i]) {
+			suppressEffect(conn)
+			conn.WriteInt(0)
+			return
+		}
 		updates[args[i]] = args[i+1]
 	}
 
 	var totalDelta int64
+	keys := make([]string, 0, len(updates))
 	for key, value := range updates {
+		keys = append(keys, key)
 		totalDelta += tenant.EstimateMemory(key, value) - db.estimateKeyMemoryUnsafe(key)
 	}
-	if !tenant.hasRoomUnsafe(totalDelta) {
-		conn.WriteError(errMsgMemoryLimit)
+	if !db.checkWriteRoomUnsafe(conn, totalDelta, keys...) {
 		return
 	}
-
-	for key, value := range updates {
-		db.setStringEntryUnsafe(key, value)
+	if err := db.setStringsUnsafe(updates); err != nil {
+		conn.WriteError(errMsgDiskKV)
+		return
 	}
-	conn.WriteString("OK")
+	if nx {
+		recordEffect(conn, "MSET", args)
+		conn.WriteInt(1)
+	} else {
+		conn.WriteString("OK")
+	}
 }

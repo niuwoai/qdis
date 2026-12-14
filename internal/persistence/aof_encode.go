@@ -1,26 +1,69 @@
 package persistence
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strconv"
 	"unicode/utf8"
 )
 
-// 手写的 AOF 行序列化。
-//
-// AOF 追加位于每条写命令的必经之路。组提交消掉系统调用后，剩余成本的
-// 大头就是 encoding/json 的反射编码（每条约 1µs）。这里改成纯字节追加，
-// 直接写进组提交缓冲，全程零分配。
-//
-// 兼容性约束：输出必须能被 json.Unmarshal 解析回同一个 AOFEntry——
-// 重放、复制流、旧文件混排都依赖这一点。字段顺序与 omitempty 语义
-// 照抄结构体 tag；字符串走「无需转义则原样拷贝」的快路径，含引号、
-// 反斜杠、控制字符或非 ASCII 的罕见值回退到 encoding/json，
-// 转义行为与旧实现逐字节相同。
+// 旧日志没有版本号，参数均为 JSON 字符串。第二版遇到非 UTF-8 字节时整组
+// 参数改用独立的 args_b64 字段，避免与合法文本（包括看似 Base64 的键）混淆。
+const aofEntryVersion = 2
 
-// appendEntryLine 把一条记录（含结尾换行）追加到 dst。
+// MarshalJSON 与在线追加走同一条编码路径，避免复制或转存时丢失二进制参数。
+func (e AOFEntry) MarshalJSON() ([]byte, error) {
+	return appendEntryJSON(nil, &e), nil
+}
+
+// UnmarshalJSON 统一处理重放、重写和复制流。解码失败时不发布半条记录。
+func (e *AOFEntry) UnmarshalJSON(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("invalid UTF-8 in AOF JSON")
+	}
+	type fields AOFEntry
+	var record struct {
+		fields
+		Version    int       `json:"version"`
+		BinaryArgs []*string `json:"args_b64"`
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return err
+	}
+	if record.Version != 0 && record.Version != aofEntryVersion {
+		return fmt.Errorf("unsupported AOF entry version %d", record.Version)
+	}
+	if record.BinaryArgs != nil {
+		if record.Version != aofEntryVersion || record.Args != nil {
+			return errors.New("invalid AOF argument encoding")
+		}
+		record.Args = make([]string, len(record.BinaryArgs))
+		for i, arg := range record.BinaryArgs {
+			if arg == nil {
+				return fmt.Errorf("null AOF binary argument %d", i)
+			}
+			b, err := base64.StdEncoding.Strict().DecodeString(*arg)
+			if err != nil {
+				return fmt.Errorf("decode AOF binary argument %d: %w", i, err)
+			}
+			record.Args[i] = string(b)
+		}
+	}
+	*e = AOFEntry(record.fields)
+	return nil
+}
+
 func appendEntryLine(dst []byte, e *AOFEntry) []byte {
-	dst = append(dst, `{"type":`...)
+	return append(appendEntryJSON(dst, e), '\n')
+}
+
+// 直接追加到组提交缓冲，纯 ASCII 的常见路径不需要中间分配。
+func appendEntryJSON(dst []byte, e *AOFEntry) []byte {
+	dst = append(dst, `{"version":`...)
+	dst = strconv.AppendInt(dst, aofEntryVersion, 10)
+	dst = append(dst, `,"type":`...)
 	dst = appendJSONString(dst, e.Type)
 	dst = append(dst, `,"at_unix_nano":`...)
 	dst = strconv.AppendInt(dst, e.AtUnixNano, 10)
@@ -48,6 +91,10 @@ func appendEntryLine(dst []byte, e *AOFEntry) []byte {
 		dst = append(dst, `,"storage_mode":`...)
 		dst = appendJSONString(dst, e.StorageMode)
 	}
+	if e.MaxmemoryPolicy != "" {
+		dst = append(dst, `,"maxmemory_policy":`...)
+		dst = appendJSONString(dst, e.MaxmemoryPolicy)
+	}
 	if e.DB != 0 {
 		dst = append(dst, `,"db":`...)
 		dst = strconv.AppendInt(dst, int64(e.DB), 10)
@@ -57,16 +104,33 @@ func appendEntryLine(dst []byte, e *AOFEntry) []byte {
 		dst = appendJSONString(dst, e.Command)
 	}
 	if len(e.Args) > 0 {
-		dst = append(dst, `,"args":[`...)
-		for i, a := range e.Args {
+		binaryArgs := false
+		for _, arg := range e.Args {
+			if !utf8.ValidString(arg) {
+				binaryArgs = true
+				break
+			}
+		}
+		if binaryArgs {
+			dst = append(dst, `,"args_b64":[`...)
+		} else {
+			dst = append(dst, `,"args":[`...)
+		}
+		for i, arg := range e.Args {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			dst = appendJSONString(dst, a)
+			if binaryArgs {
+				dst = append(dst, '"')
+				dst = base64.StdEncoding.AppendEncode(dst, []byte(arg))
+				dst = append(dst, '"')
+			} else {
+				dst = appendJSONString(dst, arg)
+			}
 		}
 		dst = append(dst, ']')
 	}
-	return append(dst, '}', '\n')
+	return append(dst, '}')
 }
 
 // appendJSONString 追加一个 JSON 字符串字面量。
@@ -76,8 +140,7 @@ func appendJSONString(dst []byte, s string) []byte {
 		dst = append(dst, s...)
 		return append(dst, '"')
 	}
-	// 罕见路径：交给标准库，转义（含 HTML 转义与非法 UTF-8 归一化）
-	// 与旧实现完全一致
+	// 二进制参数已走 Base64 分支，这里只需处理普通文本的 JSON 转义。
 	b, err := json.Marshal(s)
 	if err != nil {
 		return append(dst, '"', '"')

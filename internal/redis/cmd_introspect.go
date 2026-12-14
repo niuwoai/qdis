@@ -125,18 +125,27 @@ func (s *Server) cmdHello(conn redcon.Conn, args []string) {
 
 // cmdRole 处理 ROLE 命令。
 func (s *Server) cmdRole(conn redcon.Conn, args []string) {
-	if ReplicaMode.Load() {
+	if len(args) != 0 {
+		conn.WriteError(errWrongArgs("ROLE"))
+		return
+	}
+	isReplica := ReplicaMode.Load()
+	status := RoleStatus{State: "connect"}
+	if fn := roleStatus.Load(); fn != nil {
+		status = (*fn)(isReplica)
+	}
+	if isReplica {
 		conn.WriteArray(5)
 		conn.WriteBulkString("slave")
-		conn.WriteBulkString("") // 主节点地址由控制面配置，协议层不感知
-		conn.WriteInt(0)
-		conn.WriteBulkString("connected")
-		conn.WriteInt(0)
+		conn.WriteBulkString(status.Host)
+		conn.WriteInt(status.Port)
+		conn.WriteBulkString(status.State)
+		conn.WriteInt64(status.Offset)
 		return
 	}
 	conn.WriteArray(3)
 	conn.WriteBulkString("master")
-	conn.WriteInt(0)
+	conn.WriteInt64(status.Offset)
 	conn.WriteArray(0)
 }
 
@@ -291,7 +300,7 @@ var configParamOrder = []string{"maxmemory", "maxmemory-policy", "appendonly", "
 // 这里的值都是**当前租户**的实际配置，不是编造的占位值。
 func (s *Server) configParams(tenant *TenantStore) map[string]string {
 	appendonly := "no"
-	if s.aof != nil {
+	if s.aof.Load() != nil {
 		appendonly = "yes"
 	}
 	return map[string]string{
@@ -304,84 +313,46 @@ func (s *Server) configParams(tenant *TenantStore) map[string]string {
 	}
 }
 
-// cmdCommand 处理 COMMAND 命令的子集。
+// cmdCommand 只查询启动时从 commandTable 构建的只读目录，不执行待查询的命令。
 func (s *Server) cmdCommand(conn redcon.Conn, args []string) {
 	if len(args) == 0 {
-		// 无参数时 Redis 返回全部命令的描述，这里只给出与命令表一致的条目
-		conn.WriteArray(len(commandTable))
-		for name := range commandTable {
-			writeCommandInfo(conn, name, commandTable[name])
-		}
+		writeCommandInfos(conn, discovery.top)
 		return
 	}
-
-	switch strings.ToUpper(args[0]) {
-	case "COUNT":
-		conn.WriteInt(len(commandTable))
-
-	case "INFO":
-		names := args[1:]
-		if len(names) == 0 {
-			conn.WriteArray(0)
-			return
-		}
-		conn.WriteArray(len(names))
-		for _, name := range names {
-			spec, ok := lookupCommand(strings.ToUpper(name))
-			if !ok {
-				conn.WriteNull()
-				continue
-			}
-			writeCommandInfo(conn, strings.ToLower(name), spec)
-		}
-
-	case "DOCS":
-		// redis-cli 用它做补全提示，拿不到就退化成无提示，回空 map 即可
-		conn.WriteArray(0)
-
-	case "HELP":
+	sub := discovery.byName["COMMAND|"+strings.ToUpper(args[0])]
+	if sub == nil {
+		conn.WriteError(errUnknownSubcommand(args[0], "COMMAND"))
+		return
+	}
+	if !sub.accepts(len(args) + 1) {
+		conn.WriteError(errWrongArgs(sub.name))
+		return
+	}
+	switch sub.name {
+	case "COMMAND|COUNT":
+		conn.WriteInt(len(discovery.top))
+	case "COMMAND|INFO":
+		writeCommandInfos(conn, discovery.selectCommands(args[1:], false))
+	case "COMMAND|DOCS":
+		writeCommandDocs(conn, discovery.selectCommands(args[1:], true))
+	case "COMMAND|LIST":
+		discovery.writeList(conn, args[1:])
+	case "COMMAND|GETKEYS", "COMMAND|GETKEYSANDFLAGS":
+		discovery.writeKeys(conn, args[1:], sub.name == "COMMAND|GETKEYSANDFLAGS")
+	case "COMMAND|HELP":
 		writeSimpleHelp(conn, "COMMAND", []string{
 			"COUNT",
-			"    Return the total number of commands in this server.",
-			"INFO [<command-name> ...]",
-			"    Return details about the specified Redis commands.",
+			"    Return the number of top-level commands.",
 			"DOCS [<command-name> ...]",
-			"    Return documentation details about multiple Redis commands.",
+			"    Return documentation for the given commands or all commands.",
+			"GETKEYS <command> [<arg> ...]",
+			"    Extract keys from the given command.",
+			"GETKEYSANDFLAGS <command> [<arg> ...]",
+			"    Extract keys and their access flags.",
+			"INFO [<command-name> ...]",
+			"    Return metadata for the given commands or all commands.",
+			"LIST [FILTERBY <MODULE <name> | ACLCAT <category> | PATTERN <pattern>>]",
+			"    Return the names of matching commands and subcommands.",
 		})
-	default:
-		conn.WriteError(errUnknownSubcommand(args[0], "COMMAND"))
 	}
-}
-
-// writeCommandInfo 输出单条命令的元信息，格式对齐 Redis 的 COMMAND INFO。
-func writeCommandInfo(conn redcon.Conn, name string, spec commandSpec) {
-	conn.WriteArray(6)
-	conn.WriteBulkString(strings.ToLower(name))
-	// arity：正数表示固定参数个数，负数表示「至少」，均含命令名本身
-	if spec.maxArgs < 0 {
-		conn.WriteInt(-(spec.minArgs + 1))
-	} else if spec.minArgs == spec.maxArgs {
-		conn.WriteInt(spec.minArgs + 1)
-	} else {
-		conn.WriteInt(-(spec.minArgs + 1))
-	}
-	// flags
-	if spec.write {
-		conn.WriteArray(2)
-		conn.WriteBulkString("write")
-		conn.WriteBulkString("denyoom")
-	} else {
-		conn.WriteArray(1)
-		conn.WriteBulkString("readonly")
-	}
-	// first key / last key / step
-	if spec.keys == nil {
-		conn.WriteInt(0)
-		conn.WriteInt(0)
-		conn.WriteInt(0)
-		return
-	}
-	conn.WriteInt(1)
-	conn.WriteInt(1)
-	conn.WriteInt(1)
 }

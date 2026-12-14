@@ -19,10 +19,14 @@ type RDB struct {
 	path     string
 	interval time.Duration
 	manager  *redis.TenantManager
-	mu       sync.Mutex
-	ticker   *time.Ticker
-	stopCh   chan struct{}
-	stopOnce sync.Once // 确保 stopCh 只关闭一次
+	// 只在隔离的重写实例中设置。按截断时刻而非折叠结束时刻判断 TTL。
+	snapshotAt int64
+	mu         sync.Mutex
+	ticker     *time.Ticker
+	stopCh     chan struct{}
+	stopOnce   sync.Once // 确保 stopCh 只关闭一次
+	workers    sync.WaitGroup
+	stopErr    error
 }
 
 // NewRDB 创建 RDB 管理器
@@ -43,6 +47,11 @@ func (r *RDB) Start() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	select {
+	case <-r.stopCh:
+		return
+	default:
+	}
 	// 防止重复启动 goroutine
 	if r.ticker != nil {
 		return
@@ -50,7 +59,7 @@ func (r *RDB) Start() {
 
 	ticker := time.NewTicker(r.interval)
 	r.ticker = ticker
-	go func() {
+	r.workers.Go(func() {
 		for {
 			select {
 			case <-ticker.C:
@@ -61,27 +70,24 @@ func (r *RDB) Start() {
 				return
 			}
 		}
-	}()
+	})
 }
 
-// Stop 停止定时快照
-func (r *RDB) Stop() {
-	r.mu.Lock()
-	if r.ticker != nil {
-		r.ticker.Stop()
-		r.ticker = nil
-	}
-	r.mu.Unlock()
-
+// Stop 等待周期快照结束。最后一次保存失败时，调用方必须能据此返回非零退出码。
+func (r *RDB) Stop() error {
 	r.stopOnce.Do(func() {
+		r.mu.Lock()
+		if r.ticker != nil {
+			r.ticker.Stop()
+		}
 		close(r.stopCh)
-		// 最后保存一次
+		r.mu.Unlock()
+		r.workers.Wait()
 		if err := r.Dump(); err != nil {
-			logger.Error("error dumping RDB on stop", "error", err, "path", r.path)
-		} else {
-			logger.Info("RDB dumped successfully", "path", r.path)
+			r.stopErr = fmt.Errorf("final RDB snapshot: %w", err)
 		}
 	})
+	return r.stopErr
 }
 
 // Dump 保存快照
@@ -97,10 +103,16 @@ func (r *RDB) Load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	decoded, exists, primaryErr := decodeRDBFile(r.path, r.manager)
-	if primaryErr != nil {
+	decoded, exists, primaryErr := decodeRDBFile(r.path, r.manager, false)
+	if primaryErr != nil || !exists {
 		bakPath := backupPath(r.path)
-		backup, backupExists, backupErr := decodeRDBFile(bakPath, r.manager)
+		backup, backupExists, backupErr := decodeRDBFile(bakPath, r.manager, false)
+		if primaryErr == nil && !backupExists && backupErr == nil {
+			return nil
+		}
+		if primaryErr == nil {
+			primaryErr = os.ErrNotExist
+		}
 		if backupErr != nil {
 			return fmt.Errorf("failed to load RDB and backup: primary=%w backup=%v", primaryErr, backupErr)
 		}
@@ -108,7 +120,6 @@ func (r *RDB) Load() error {
 			return fmt.Errorf("failed to load RDB and no backup is available: %w", primaryErr)
 		}
 		decoded = backup
-		exists = true
 		logger.Warn(
 			"loaded RDB backup after primary snapshot failed",
 			"path", r.path,
@@ -116,9 +127,11 @@ func (r *RDB) Load() error {
 			"error", primaryErr,
 		)
 	}
-	if !exists {
-		return nil
-	}
+	r.installSnapshot(decoded)
+	return nil
+}
+
+func (r *RDB) installSnapshot(decoded decodedRDB) {
 	for _, tenant := range decoded.tenants {
 		r.manager.SetTenant(tenant)
 	}
@@ -130,7 +143,6 @@ func (r *RDB) Load() error {
 			"path", r.path,
 		)
 	}
-	return nil
 }
 
 func writeAtomicWithBackup(path string, data []byte) error {

@@ -3,6 +3,7 @@ package redis
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tidwall/redcon"
@@ -17,6 +18,11 @@ import (
 type blockingRegistry struct {
 	mu     sync.Mutex
 	queues map[watchKey][]*listWaiter
+
+	// Stream 读者按键广播，不占用列表与有序集合的 FIFO 名额。
+	streams     map[watchKey]map[*streamWaiter]struct{}
+	streamCount atomic.Int32
+	streamDone  chan struct{}
 }
 
 // listWaiter 是一个被阻塞的客户端。
@@ -81,7 +87,7 @@ func (r *blockingRegistry) waiterCount() int {
 			seen[w] = struct{}{}
 		}
 	}
-	return len(seen)
+	return len(seen) + int(r.streamCount.Load())
 }
 
 // signalReady 唤醒等待该 key 的前 n 个连接（按 FIFO）。
@@ -293,16 +299,21 @@ func (s *Server) attemptWithLocks(
 	txShard := tenant.txMu.RLock(0)
 	defer tenant.txMu.RUnlock(txShard)
 
-	if s.aof != nil {
-		s.aof.RLock()
-		defer s.aof.RUnlock()
-		tenant.aofMu.Lock()
-		defer tenant.aofMu.Unlock()
+	if ReplicaMode.Load() {
+		return nil, false, errReplicaReadOnly
 	}
+	log, msg := s.beginEffects(tenant)
+	if msg != "" {
+		return nil, false, msg
+	}
+	defer log.release(tenant)
 
 	// waiter 交给 attempt：注册必须与「判空」在同一次持锁内完成，
 	// 在这里补一次 Lock 会留下缝隙，落在缝隙里的 push 不会唤醒任何人。
 	result, ok, errMsg := attempt(waiter)
+	if msg := log.finish(tenant); msg != "" {
+		return nil, false, msg
+	}
 	if errMsg != "" {
 		return nil, false, errMsg
 	}
@@ -426,26 +437,13 @@ func sideName(front bool) string {
 // 必须改写成非阻塞形式：原样记录 BLPOP 的话，重放时会在一个空列表上
 // 无限等待，服务直接起不来。
 func (s *Server) recordBlockingPop(tenant *TenantStore, dbIndex int, key string, front bool) {
-	if s.aof == nil {
-		return
-	}
-	s.appendEvictions(tenant)
-	cmd := popCommandName(front)
-	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, cmd, []string{key}); err != nil {
-		logAOFFailure(tenant.InstanceID, cmd, err)
-	}
+	s.stageWrite(tenant, dbIndex, popCommandName(front), []string{key}, "", nil)
 }
 
 // recordBlockingMove 把阻塞搬运记成非阻塞的 LMOVE。
 func (s *Server) recordBlockingMove(tenant *TenantStore, dbIndex int, srcKey, dstKey string, fromFront, toFront bool) {
-	if s.aof == nil {
-		return
-	}
-	s.appendEvictions(tenant)
 	args := []string{srcKey, dstKey, sideName(fromFront), sideName(toFront)}
-	if err := s.aof.AppendRedis(tenant.InstanceID, dbIndex, "LMOVE", args); err != nil {
-		logAOFFailure(tenant.InstanceID, "LMOVE", err)
-	}
+	s.stageWrite(tenant, dbIndex, "LMOVE", args, "", nil)
 }
 
 // writeNullArray 输出 RESP 的空数组（*-1）。

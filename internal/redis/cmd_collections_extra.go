@@ -3,7 +3,6 @@ package redis
 import (
 	"math/rand"
 	"strconv"
-	"strings"
 
 	"github.com/tidwall/redcon"
 )
@@ -14,8 +13,6 @@ import (
 // trackingConn.effective 把实际弹出的成员改写成确定性的 SREM 进入
 // AOF/复制流（机制同阻塞命令的 BLPOP→LPOP）。
 // SRANDMEMBER/HRANDFIELD/ZRANDMEMBER 只读，不受此约束。
-// HSCAN/SSCAN/ZSCAN 采用单批返回（游标恒回 0）：SCAN 契约允许服务端
-// 一次给全；容器内元素数受租户内存配额约束，不会失控。
 
 // ── 哈希 ─────────────────────────────────────────────────────────
 
@@ -156,15 +153,11 @@ func (s *Server) cmdHSetNX(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		}
 	}
 	delta := hashFieldSize(field, value) + db.newKeyBaseCharge(key)
-	if !tenant.hasRoomUnsafe(delta) {
+	if !tenant.hasRoomExceptUnsafe(delta, db, key) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
-	if !exists {
-		hash = make(map[string]string)
-		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
-	}
-	hash[field] = value
+	db.putHashFieldUnsafe(key, field, value)
 	tenant.usedBytes += hashFieldSize(field, value)
 	conn.WriteInt(1)
 }
@@ -206,15 +199,11 @@ func (s *Server) cmdHIncrByFloat(conn redcon.Conn, tenant *TenantStore, db *Redi
 	if !exists {
 		charge += db.newKeyBaseCharge(key)
 	}
-	if !tenant.hasRoomUnsafe(charge) {
+	if !tenant.hasRoomExceptUnsafe(charge, db, key) {
 		conn.WriteError(errMsgMemoryLimit)
 		return
 	}
-	if !exists {
-		hash = make(map[string]string)
-		db.setKeyTypeUnsafe(key, TypeHash).obj = hash
-	}
-	hash[field] = newVal
+	db.putHashFieldUnsafe(key, field, newVal)
 	tenant.usedBytes += hashFieldSize(field, newVal) - oldCost
 	conn.WriteBulkString(newVal)
 }
@@ -287,63 +276,9 @@ func pickRandom(pool []string, count int) []string {
 	return pool[:count]
 }
 
-// scanReply 输出 *SCAN 家族的单批完整结果（游标恒 0）
-func scanReply(conn redcon.Conn, pairs []string) {
-	conn.WriteArray(2)
-	conn.WriteBulkString("0")
-	conn.WriteArray(len(pairs))
-	for _, p := range pairs {
-		conn.WriteBulkString(p)
-	}
-}
-
-// parseSubScan 解析 HSCAN/SSCAN/ZSCAN 的 cursor [MATCH p] [COUNT n]
-func parseSubScan(args []string) (pattern string, errMsg string) {
-	if _, err := strconv.ParseUint(args[0], 10, 64); err != nil {
-		return "", "ERR invalid cursor"
-	}
-	pattern = "*"
-	rest := args[1:]
-	for i := 0; i < len(rest); i++ {
-		switch strings.ToUpper(rest[i]) {
-		case "MATCH":
-			if i+1 >= len(rest) {
-				return "", errMsgSyntax
-			}
-			pattern = rest[i+1]
-			i++
-		case "COUNT":
-			if i+1 >= len(rest) {
-				return "", errMsgSyntax
-			}
-			i++ // 单批返回，COUNT 仅作校验
-		default:
-			return "", errMsgSyntax
-		}
-	}
-	return pattern, ""
-}
-
 // cmdHScan 处理 HSCAN
 func (s *Server) cmdHScan(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) < 2 {
-		conn.WriteError(errWrongArgs("HSCAN"))
-		return
-	}
-	pattern, errMsg := parseSubScan(args[1:])
-	if errMsg != "" {
-		conn.WriteError(errMsg)
-		return
-	}
-	s.hashRead(conn, db, args[0], func(h map[string]string) {
-		pairs := make([]string, 0, len(h)*2)
-		for f, v := range h {
-			if matchGlobPattern(pattern, f) {
-				pairs = append(pairs, f, v)
-			}
-		}
-		scanReply(conn, pairs)
-	})
+	scanCollection(conn, db, "HSCAN", TypeHash, args)
 }
 
 // ── 集合 ─────────────────────────────────────────────────────────
@@ -417,21 +352,12 @@ func (s *Server) cmdSetAlgebraStore(conn redcon.Conn, tenant *TenantStore, db *R
 		conn.WriteError(errMsg)
 		return
 	}
-	oldSize := db.estimateKeyMemoryUnsafe(dst)
-	newSize := int64(0)
-	if len(result) > 0 {
-		newSize = tenant.EstimateMemory(dst, result)
-	}
-	if !tenant.hasRoomUnsafe(newSize - oldSize) {
-		conn.WriteError(errMsgMemoryLimit)
+	if len(result) == 0 {
+		db.storeEmptyUnsafe(conn, dst)
 		return
 	}
-	if _, exists := db.entries[dst]; exists {
-		db.deleteKeyUnsafe(dst)
-	}
-	if len(result) > 0 {
-		db.setKeyTypeUnsafe(dst, TypeSet).obj = result
-		tenant.usedBytes += newSize - keyBaseSize(dst)
+	if !db.replaceValueUnsafe(conn, dst, TypeSet, result, 0, nil, args[1:]...) {
+		return
 	}
 	conn.WriteInt(len(result))
 }
@@ -488,9 +414,10 @@ func (s *Server) cmdSPop(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		}
 		picked = pickRandom(members, count)
 	}
-	var freed int64
+	freed := setScanOverhead(len(set)) - setScanOverhead(len(set)-len(picked))
+	idx := db.entries[key].setIndex()
 	for _, m := range picked {
-		delete(set, m)
+		idx.remove(m)
 		freed += setMemberSize(m)
 	}
 	tenant.usedBytes -= freed
@@ -587,26 +514,38 @@ func (s *Server) cmdSMove(conn redcon.Conn, tenant *TenantStore, db *RedisDB, ar
 		conn.WriteInt(0)
 		return
 	}
+	if src == dst {
+		conn.WriteInt(1)
+		return
+	}
 	dstSet, dstExists := db.setVal(dst)
-	// 源减目标增，成员成本相抵；仅目标可能新建 key
-	if !dstExists {
-		if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(dst)) {
-			conn.WriteError(errMsgMemoryLimit)
-			return
-		}
-		dstSet = make(map[string]struct{})
-		db.setKeyTypeUnsafe(dst, TypeSet).obj = dstSet
-	}
-	delete(srcSet, member)
-	if _, dup := dstSet[member]; dup {
-		// 目标已有该成员：净效果是源侧成本被释放
-		tenant.usedBytes -= setMemberSize(member)
-		if tenant.usedBytes < 0 {
-			tenant.usedBytes = 0
-		}
+	// 成员成本通常相抵，但两边可能跨越反向索引阈值。
+	_, dup := dstSet[member]
+	delta := setScanOverhead(len(srcSet)-1) - setScanOverhead(len(srcSet))
+	if dup {
+		delta -= setMemberSize(member)
 	} else {
-		dstSet[member] = struct{}{}
+		delta += setScanOverhead(len(dstSet)+1) - setScanOverhead(len(dstSet))
 	}
+	charge := db.newKeyBaseCharge(dst) + delta
+	if len(srcSet) == 1 {
+		charge -= keyBaseSize(src)
+		if db.entries[src].hasTTL() {
+			charge -= ttlOverheadBytes
+		}
+	}
+	if charge > 0 && !tenant.hasRoomExceptUnsafe(charge, db, src, dst) {
+		conn.WriteError(errMsgMemoryLimit)
+		return
+	}
+	if !dstExists {
+		db.setKeyTypeUnsafe(dst, TypeSet).setObject(make(map[string]struct{}))
+	}
+	db.entries[src].setIndex().remove(member)
+	if !dup {
+		db.entries[dst].setIndex().insert(member, struct{}{})
+	}
+	tenant.usedBytes += delta
 	if len(srcSet) == 0 {
 		db.dropEmptyCollectionUnsafe(src)
 	}
@@ -641,32 +580,7 @@ func (s *Server) cmdSMIsMember(conn redcon.Conn, db *RedisDB, args []string) {
 
 // cmdSScan 处理 SSCAN
 func (s *Server) cmdSScan(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) < 2 {
-		conn.WriteError(errWrongArgs("SSCAN"))
-		return
-	}
-	pattern, errMsg := parseSubScan(args[1:])
-	if errMsg != "" {
-		conn.WriteError(errMsg)
-		return
-	}
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-	if db.wrongTypeUnsafe(args[0], TypeSet) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-	var set map[string]struct{}
-	if !db.keyExpiredNowUnsafe(args[0]) {
-		set, _ = db.setVal(args[0])
-	}
-	out := make([]string, 0, len(set))
-	for m := range set {
-		if matchGlobPattern(pattern, m) {
-			out = append(out, m)
-		}
-	}
-	scanReply(conn, out)
+	scanCollection(conn, db, "SSCAN", TypeSet, args)
 }
 
 // ── 有序集合 ─────────────────────────────────────────────────────
@@ -876,31 +790,5 @@ func (s *Server) cmdZRandMember(conn redcon.Conn, db *RedisDB, args []string) {
 
 // cmdZScan 处理 ZSCAN
 func (s *Server) cmdZScan(conn redcon.Conn, db *RedisDB, args []string) {
-	if len(args) < 2 {
-		conn.WriteError(errWrongArgs("ZSCAN"))
-		return
-	}
-	pattern, errMsg := parseSubScan(args[1:])
-	if errMsg != "" {
-		conn.WriteError(errMsg)
-		return
-	}
-	db.tenant.mu.RLock()
-	defer db.tenant.mu.RUnlock()
-	if db.wrongTypeUnsafe(args[0], TypeZSet) {
-		conn.WriteError(ErrMsgWrongType)
-		return
-	}
-	var pairs []string
-	if !db.keyExpiredNowUnsafe(args[0]) {
-		if zset, ok := db.zsetVal(args[0]); ok {
-			zset.Each(func(m string, score float64) bool {
-				if matchGlobPattern(pattern, m) {
-					pairs = append(pairs, m, formatScore(score))
-				}
-				return true
-			})
-		}
-	}
-	scanReply(conn, pairs)
+	scanCollection(conn, db, "ZSCAN", TypeZSet, args)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,7 @@ type CreateTenantRequest struct {
 
 // UpdateTenantRequest 更新租户请求
 type UpdateTenantRequest struct {
+	ConfigVersion    *string `json:"config_version,omitempty"`
 	MemoryLimitBytes *int64  `json:"memory_limit_bytes,omitempty"`
 	QPSLimit         *int    `json:"qps_limit,omitempty"`
 	TPSLimit         *int    `json:"tps_limit,omitempty"`
@@ -46,6 +48,7 @@ type UpdateTenantRequest struct {
 
 // TenantResponse 租户响应
 type TenantResponse struct {
+	ConfigVersion    string    `json:"config_version"`
 	InstanceID       string    `json:"instance_id"`
 	MemoryLimitBytes int64     `json:"memory_limit_bytes"`
 	QPSLimit         int       `json:"qps_limit"`
@@ -58,14 +61,17 @@ type TenantResponse struct {
 
 // StatsResponse 统计响应
 type StatsResponse struct {
-	InstanceID       string `json:"instance_id"`
-	UsedBytes        int64  `json:"used_bytes"`
-	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
-	KeyCount         int    `json:"key_count"`
-	QPSLimit         int    `json:"qps_limit"`
-	TPSLimit         int    `json:"tps_limit"`
-	MaxmemoryPolicy  string `json:"maxmemory_policy"`
-	StorageMode      string `json:"storage_mode"`
+	ConnectedClients int                `json:"connected_clients"`
+	Requests         redis.RequestStats `json:"requests"`
+	ConfigVersion    string             `json:"config_version"`
+	InstanceID       string             `json:"instance_id"`
+	UsedBytes        int64              `json:"used_bytes"`
+	MemoryLimitBytes int64              `json:"memory_limit_bytes"`
+	KeyCount         int                `json:"key_count"`
+	QPSLimit         int                `json:"qps_limit"`
+	TPSLimit         int                `json:"tps_limit"`
+	MaxmemoryPolicy  string             `json:"maxmemory_policy"`
+	StorageMode      string             `json:"storage_mode"`
 	// EvictedKeys 累计因内存上限被淘汰的 key 数量，持续增长说明配额偏紧
 	EvictedKeys int64 `json:"evicted_keys"`
 }
@@ -79,28 +85,25 @@ type HealthResponse struct {
 
 // StatusResponse 全局状态响应
 type StatusResponse struct {
-	// 空间占用
-	DumpFileBytes   int64 `json:"dump_file_bytes"`   // 持久化文件大小
-	TenantUsedBytes int64 `json:"tenant_used_bytes"` // 所有租户内存占用
-	// 进程与主机
-	ProcessMemBytes uint64  `json:"process_mem_bytes"` // 进程总内存（RSS）
-	GoHeapBytes     uint64  `json:"go_heap_bytes"`     // Go 堆内存
-	DiskFreeBytes   uint64  `json:"disk_free_bytes"`   // 磁盘剩余
-	DiskTotalBytes  uint64  `json:"disk_total_bytes"`  // 磁盘总空间
-	LoadAvg1        float64 `json:"load_avg_1"`        // CPU 1 分钟负载
-	LoadAvg5        float64 `json:"load_avg_5"`
-	LoadAvg15       float64 `json:"load_avg_15"`
+	Requests redis.RequestStats `json:"requests"`
+	metrics.HostMetrics
+	DumpFileBytes         int64 `json:"dump_file_bytes"`
+	TenantUsedBytes       int64 `json:"tenant_used_bytes"` // 兼容字段，与租户账面估算同源
+	TenantEstimatedBytes  int64 `json:"tenant_estimated_bytes"`
+	PebbleBlockCacheBytes int64 `json:"pebble_block_cache_bytes"`
 	// QPS
 	TotalQPS int `json:"total_qps"` // 当前总 QPS
 }
 
 // TenantStatusResponse 指定租户状态响应
 type TenantStatusResponse struct {
-	InstanceID  string `json:"instance_id"`
-	UsedBytes   int64  `json:"used_bytes"`
-	MemoryLimit int64  `json:"memory_limit_bytes"`
-	CurrentQPS  int    `json:"current_qps"`
-	QPSLimit    int    `json:"qps_limit"`
+	ConnectedClients int                `json:"connected_clients"`
+	Requests         redis.RequestStats `json:"requests"`
+	InstanceID       string             `json:"instance_id"`
+	UsedBytes        int64              `json:"used_bytes"`
+	MemoryLimit      int64              `json:"memory_limit_bytes"`
+	CurrentQPS       int                `json:"current_qps"`
+	QPSLimit         int                `json:"qps_limit"`
 }
 
 // RDBExportInfo RDB 导出元信息
@@ -116,6 +119,7 @@ type Handlers struct {
 	manager         *redis.TenantManager
 	redisPort       string
 	persistencePath string
+	statusAOFPath   string
 	aof             *persistence.AOF
 	rdb             *persistence.RDB
 }
@@ -182,42 +186,48 @@ func (h *Handlers) CreateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.aof != nil {
-		h.aof.Lock()
-		defer h.aof.Unlock()
-	}
-
-	err := h.manager.CreateTenantWithStorageMode(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, storageMode)
-	if err != nil {
-		if err == redis.ErrTenantExists {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
-			json.NewEncoder(w).Encode(map[string]string{"error": "tenant already exists"})
+	var tenant *redis.TenantStore
+	if aof := h.aof; aof != nil {
+		aof.Lock()
+		defer aof.Unlock()
+		if _, err := h.manager.GetTenant(req.InstanceID); !errors.Is(err, redis.ErrTenantNotFound) {
+			if err == nil {
+				writeJSONError(w, http.StatusConflict, "tenant already exists")
+			} else {
+				writeJSONError(w, http.StatusInternalServerError, "tenant lookup failed")
+			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	if h.aof != nil {
-		if err := h.aof.AppendTenantCreateWithStorageLocked(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, storageMode); err != nil {
-			logger.Error("failed to append AOF tenant_create", "error", err, "instance_id", req.InstanceID)
+		// 先在顺序屏障内准备完整租户，追加成功后才发布，避免回滚删除磁盘目录。
+		tenant = h.manager.NewTenantForPersistence(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit)
+		if err := tenant.SetStorageMode(storageMode); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "tenant storage unavailable")
+			return
+		}
+		tenant.SetEvictionPolicy(policy)
+		if err := aof.AppendTenantCreateWithPolicyLocked(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, storageMode, policy); err != nil {
+			logger.Error("failed to append AOF tenant_create", "error", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "persistence unavailable")
+			return
+		}
+		h.manager.SetTenant(tenant)
+	} else {
+		err := h.manager.CreateTenantWithPolicy(req.InstanceID, req.Password, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, storageMode, policy)
+		if errors.Is(err, redis.ErrTenantExists) {
+			writeJSONError(w, http.StatusConflict, "tenant already exists")
+			return
+		}
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "tenant creation failed")
+			return
+		}
+		tenant, err = h.manager.GetTenant(req.InstanceID)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "tenant not found")
+			return
 		}
 	}
-
-	tenant, _ := h.manager.GetTenant(req.InstanceID)
-	tenant.SetEvictionPolicy(policy)
-	resp := TenantResponse{
-		InstanceID:       req.InstanceID,
-		MemoryLimitBytes: req.MemoryLimitBytes,
-		QPSLimit:         req.QPSLimit,
-		TPSLimit:         req.TPSLimit,
-		MaxmemoryPolicy:  policy.String(),
-		StorageMode:      string(storageMode),
-		Status:           "active",
-		CreatedAt:        tenant.CreatedAt,
-	}
+	resp := tenantResponse(tenant, tenant.Config())
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -240,9 +250,18 @@ func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.aof != nil {
-		h.aof.Lock()
-		defer h.aof.Unlock()
+	if aof := h.aof; aof != nil {
+		aof.Lock()
+		defer aof.Unlock()
+		if _, err := h.manager.GetTenant(instanceID); err != nil {
+			writeJSONError(w, http.StatusNotFound, "tenant not found")
+			return
+		}
+		if err := aof.AppendTenantDeleteLocked(instanceID); err != nil {
+			logger.Error("failed to append AOF tenant_delete", "error", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "persistence unavailable")
+			return
+		}
 	}
 
 	err := h.manager.DeleteTenant(instanceID)
@@ -258,12 +277,6 @@ func (h *Handlers) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
-	if h.aof != nil {
-		if err := h.aof.AppendTenantDeleteLocked(instanceID); err != nil {
-			logger.Error("failed to append AOF tenant_delete", "error", err, "instance_id", instanceID)
-		}
-	}
-
 	w.WriteHeader(http.StatusNoContent)
 	logger.Info("tenant deleted", "instance_id", instanceID)
 }
@@ -297,16 +310,7 @@ func (h *Handlers) GetTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := TenantResponse{
-		InstanceID:       tenant.InstanceID,
-		MemoryLimitBytes: tenant.GetMemoryLimit(),
-		QPSLimit:         tenant.GetQPSLimit(),
-		TPSLimit:         tenant.GetTPSLimit(),
-		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
-		StorageMode:      string(tenant.StorageMode()),
-		Status:           "active",
-		CreatedAt:        tenant.CreatedAt,
-	}
+	resp := tenantResponse(tenant, tenant.Config())
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -337,14 +341,16 @@ func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cfg := tenant.Config()
 	resp := StatsResponse{
+		Requests: tenant.RequestStats(), ConnectedClients: tenant.ConnectedClients(), ConfigVersion: cfg.Version,
 		InstanceID:       tenant.InstanceID,
 		UsedBytes:        tenant.GetUsedBytes(),
-		MemoryLimitBytes: tenant.GetMemoryLimit(),
+		MemoryLimitBytes: cfg.Memory,
 		KeyCount:         tenant.GetKeyCount(),
-		QPSLimit:         tenant.GetQPSLimit(),
-		TPSLimit:         tenant.GetTPSLimit(),
-		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
+		QPSLimit:         cfg.QPS,
+		TPSLimit:         cfg.TPS,
+		MaxmemoryPolicy:  cfg.Policy.String(),
 		StorageMode:      string(tenant.StorageMode()),
 		EvictedKeys:      tenant.EvictedKeys(),
 	}
@@ -354,7 +360,12 @@ func (h *Handlers) GetTenantStats(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+func tenantResponse(tenant *redis.TenantStore, cfg redis.TenantConfig) TenantResponse {
+	return TenantResponse{InstanceID: tenant.InstanceID, ConfigVersion: cfg.Version, MemoryLimitBytes: cfg.Memory, QPSLimit: cfg.QPS, TPSLimit: cfg.TPS, MaxmemoryPolicy: cfg.Policy.String(), StorageMode: string(tenant.StorageMode()), Status: "active", CreatedAt: tenant.CreatedAt}
+}
+
 // UpdateTenant 更新租户配额
+
 func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPatch {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -369,118 +380,87 @@ func (h *Handlers) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tenant, err := h.manager.GetTenant(instanceID)
-	if err != nil {
-		if err == redis.ErrTenantNotFound {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(w).Encode(map[string]string{"error": "tenant not found"})
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-
 	var req UpdateTenantRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "invalid request body"})
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || !errors.Is(decoder.Decode(new(json.RawMessage)), io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
-	if h.aof != nil {
-		h.aof.Lock()
-		defer h.aof.Unlock()
+	if req.MemoryLimitBytes == nil && req.QPSLimit == nil && req.TPSLimit == nil && req.MaxmemoryPolicy == nil && req.Password == nil {
+		writeJSONError(w, http.StatusBadRequest, "no tenant configuration supplied")
+		return
 	}
-
-	// 验证内存限制
-	if req.MemoryLimitBytes != nil {
-		if *req.MemoryLimitBytes <= 0 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": "memory_limit_bytes must be greater than 0"})
-			return
-		}
-		currentUsed := tenant.GetUsedBytes()
-		if *req.MemoryLimitBytes < currentUsed {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":      "memory_limit_bytes cannot be less than current used bytes",
-				"used_bytes": currentUsed,
-			})
-			return
-		}
-		tenant.SetMemoryLimit(*req.MemoryLimitBytes)
+	if req.MemoryLimitBytes != nil && *req.MemoryLimitBytes <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "memory_limit_bytes must be greater than 0")
+		return
 	}
-
-	// 更新 QPS 限制
-	if req.QPSLimit != nil {
-		if *req.QPSLimit <= 0 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": "qps_limit must be greater than 0"})
-			return
-		}
-		tenant.SetQPSLimit(*req.QPSLimit)
+	if req.QPSLimit != nil && *req.QPSLimit <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "qps_limit must be greater than 0")
+		return
 	}
-
-	// 更新 TPS 限制
-	if req.TPSLimit != nil {
-		if *req.TPSLimit <= 0 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": "tps_limit must be greater than 0"})
-			return
-		}
-		tenant.SetTPSLimit(*req.TPSLimit)
+	if req.TPSLimit != nil && *req.TPSLimit <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "tps_limit must be greater than 0")
+		return
 	}
-
-	// 更新淘汰策略
+	var policy *redis.EvictionPolicy
 	if req.MaxmemoryPolicy != nil {
-		policy, ok := redis.ParseEvictionPolicy(*req.MaxmemoryPolicy)
+		parsed, ok := redis.ParseEvictionPolicy(*req.MaxmemoryPolicy)
 		if !ok {
 			writeJSONError(w, http.StatusBadRequest, "invalid maxmemory_policy, must be one of: "+
 				strings.Join(redis.EvictionPolicyNames(), ", "))
 			return
 		}
-		tenant.SetEvictionPolicy(policy)
+		policy = &parsed
 	}
-
-	// 更新密码
-	if req.Password != nil {
-		if *req.Password == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": "password must not be empty"})
-			return
-		}
-		tenant.SetPassword(*req.Password)
+	if req.Password != nil && *req.Password == "" {
+		writeJSONError(w, http.StatusBadRequest, "password must not be empty")
+		return
 	}
-	if h.aof != nil {
-		if err := h.aof.AppendTenantUpdateLocked(instanceID, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, req.Password); err != nil {
-			logger.Error("failed to append AOF tenant_update", "error", err, "instance_id", instanceID)
-		}
+	resp, used, err := h.patchTenant(instanceID, req, policy)
+	switch {
+	case errors.Is(err, redis.ErrTenantNotFound):
+		writeJSONError(w, http.StatusNotFound, "tenant not found")
+		return
+	case errors.Is(err, redis.ErrConfigConflict):
+		writeJSONError(w, http.StatusConflict, redis.ErrConfigConflict.Error())
+		return
+	case errors.Is(err, redis.ErrBelowUsage):
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": redis.ErrBelowUsage.Error(), "used_bytes": used})
+		return
+	case err != nil:
+		logger.Error("failed to persist tenant_update", "error", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "persistence unavailable")
+		return
 	}
-
-	// 返回更新后的租户信息
-	resp := TenantResponse{
-		InstanceID:       tenant.InstanceID,
-		MemoryLimitBytes: tenant.GetMemoryLimit(),
-		QPSLimit:         tenant.GetQPSLimit(),
-		TPSLimit:         tenant.GetTPSLimit(),
-		MaxmemoryPolicy:  tenant.EvictionPolicy().String(),
-		StorageMode:      string(tenant.StorageMode()),
-		Status:           "active",
-		CreatedAt:        tenant.CreatedAt,
-	}
-
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp)
+}
+
+func (h *Handlers) patchTenant(id string, req UpdateTenantRequest, policy *redis.EvictionPolicy) (TenantResponse, int64, error) {
+	aof := h.aof
+	if aof != nil {
+		aof.Lock()
+		defer aof.Unlock()
+	}
+	tenant, err := h.manager.GetTenant(id)
+	if err != nil {
+		return TenantResponse{}, 0, err
+	}
+	patch := redis.TenantPatch{Version: req.ConfigVersion, Memory: req.MemoryLimitBytes, QPS: req.QPSLimit, TPS: req.TPSLimit, Password: req.Password, Policy: policy}
+	cfg, used, err := h.manager.PatchTenant(id, patch, func() error {
+		if current, _ := h.manager.GetTenant(id); current != tenant {
+			return redis.ErrConfigConflict
+		}
+		if aof == nil {
+			return nil
+		}
+		return aof.AppendTenantUpdateWithPolicyLocked(id, req.MemoryLimitBytes, req.QPSLimit, req.TPSLimit, req.Password, policy)
+	})
+	return tenantResponse(tenant, cfg), used, err
 }
 
 // RewriteAOF 将边界状态折叠进 RDB，并保留边界后的 AOF 增量
@@ -512,6 +492,11 @@ func (h *Handlers) RewriteAOF(w http.ResponseWriter, r *http.Request) {
 
 // AOFConfigResponse 是 AOF 运行时配置与状态。
 type AOFConfigResponse struct {
+	LastAttempt      string `json:"last_rewrite_attempt_at,omitempty"`
+	LastFailure      string `json:"last_rewrite_failure_at,omitempty"`
+	LastDurationMS   int64  `json:"last_rewrite_duration_ms"`
+	Failures         uint64 `json:"rewrite_failures"`
+	PendingBytes     int64  `json:"pending_bytes"`
 	AutoRewriteBytes int64  `json:"auto_rewrite_bytes"`
 	RewriteRunning   bool   `json:"rewrite_running"`
 	LastRewriteAt    string `json:"last_rewrite_at,omitempty"`
@@ -561,14 +546,16 @@ func (h *Handlers) AOFConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	minBytes, running, lastAt, aofBytes := h.aof.AutoRewriteStatus()
-	resp := AOFConfigResponse{
-		AutoRewriteBytes: minBytes,
-		RewriteRunning:   running,
-		AOFBytes:         aofBytes,
+	st := h.aof.RewriteStatus()
+	resp := AOFConfigResponse{AutoRewriteBytes: st.Threshold, RewriteRunning: st.Running, AOFBytes: st.Bytes, PendingBytes: st.Pending, Failures: st.Failures, LastDurationMS: st.Duration.Milliseconds()}
+	if !st.Succeeded.IsZero() {
+		resp.LastRewriteAt = st.Succeeded.Format(time.RFC3339Nano)
 	}
-	if !lastAt.IsZero() {
-		resp.LastRewriteAt = lastAt.Format(time.RFC3339)
+	if !st.Attempted.IsZero() {
+		resp.LastAttempt = st.Attempted.Format(time.RFC3339Nano)
+	}
+	if !st.Failed.IsZero() {
+		resp.LastFailure = st.Failed.Format(time.RFC3339Nano)
 	}
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp)
@@ -599,12 +586,14 @@ func (h *Handlers) Status(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		cfg := tenant.Config()
 		resp := TenantStatusResponse{
+			Requests: tenant.RequestStats(), ConnectedClients: tenant.ConnectedClients(),
 			InstanceID:  tenant.InstanceID,
 			UsedBytes:   tenant.GetUsedBytes(),
-			MemoryLimit: tenant.GetMemoryLimit(),
-			CurrentQPS:  tenant.GetCurrentQPS(),
-			QPSLimit:    tenant.GetQPSLimit(),
+			MemoryLimit: cfg.Memory,
+			CurrentQPS:  tenant.RequestQPS(),
+			QPSLimit:    cfg.QPS,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -612,21 +601,23 @@ func (h *Handlers) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 全局状态
-	host := metrics.GetHostMetrics(h.persistencePath)
-	dumpSize := metrics.DumpFileSize(h.persistencePath)
-
+	// 全局状态。优先使用当前已发布的持久化实例路径。
+	paths := metrics.StoragePaths{RDB: h.persistencePath, AOF: h.statusAOFPath, DiskKV: h.manager.DiskKVBasePath()}
+	if h.rdb != nil {
+		paths.RDB = h.rdb.Path()
+	}
+	if h.aof != nil {
+		paths.AOF = h.aof.Path()
+	}
+	estimated := h.manager.GetTotalUsedBytes()
 	resp := StatusResponse{
-		DumpFileBytes:   dumpSize,
-		TenantUsedBytes: h.manager.GetTotalUsedBytes(),
-		ProcessMemBytes: host.ProcessMemBytes,
-		GoHeapBytes:     host.GoHeapBytes,
-		DiskFreeBytes:   host.DiskFreeBytes,
-		DiskTotalBytes:  host.DiskTotalBytes,
-		LoadAvg1:        host.LoadAvg1,
-		LoadAvg5:        host.LoadAvg5,
-		LoadAvg15:       host.LoadAvg15,
-		TotalQPS:        h.manager.GetTotalQPS(),
+		Requests:              h.manager.RequestStats(),
+		HostMetrics:           metrics.GetHostMetricsForStorage(paths),
+		DumpFileBytes:         metrics.DumpFileSize(paths.RDB),
+		TenantUsedBytes:       estimated,
+		TenantEstimatedBytes:  estimated,
+		PebbleBlockCacheBytes: h.manager.PebbleBlockCacheBytes(),
+		TotalQPS:              h.manager.GetTotalQPS(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")

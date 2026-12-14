@@ -1,19 +1,18 @@
 package redis
 
 import (
+	"math"
 	"strconv"
 
+	"github.com/tidwall/btree"
 	"github.com/tidwall/redcon"
 )
 
 // Stream 消费组：XGROUP / XREADGROUP / XACK / XPENDING / XCLAIM /
 // XAUTOCLAIM / XINFO。
 //
-// 复制上这几条都是写命令（它们都会改组游标或 PEL），按原样传播即可保证收敛：
-// 从节点上组游标与 PEL 的初始状态与主节点相同，同一条命令作用其上必然得到
-// 同样的结果。唯一不完全一致的是 PEL 里记录的投递时刻——它取自各自的本地
-// 时钟，会差一个复制延迟。这只影响故障切换后 XPENDING 显示的 idle 值，
-// 不影响哪些记录处于待确认状态。
+// 与本地时钟相关的投递和认领统一由 commitStreamChanges 安装和记录。
+// 回放使用绝对时刻与最终归属，不重新计算消息是否满足最短空闲时间。
 
 // requireGroup 取出流与消费组，任一不存在时写回 NOGROUP 并返回 false。
 // suffix 用于补上 XREADGROUP 特有的那段后缀。
@@ -44,6 +43,7 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 	sub := args[0]
 
 	if equalsIgnoreCase(sub, "HELP") {
+		suppressEffect(conn)
 		writeSimpleHelp(conn, "XGROUP", []string{
 			"CREATE <key> <groupname> <id|$> [MKSTREAM] [ENTRIESREAD entries-read]",
 			"SETID <key> <groupname> <id|$> [ENTRIESREAD entries-read]",
@@ -78,14 +78,19 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 	case equalsIgnoreCase(sub, "DESTROY"):
 		stream, ok := db.streamVal(key)
 		if !ok {
+			suppressEffect(conn)
 			conn.WriteInt(0)
 			return
 		}
-		if _, has := stream.group(group); !has {
+		g, has := stream.group(group)
+		if !has {
+			suppressEffect(conn)
 			conn.WriteInt(0)
 			return
 		}
+		tenant.usedBytes -= streamGroupSize(g)
 		delete(stream.Groups, group)
+		db.signalStream(key)
 		conn.WriteInt(1)
 	case equalsIgnoreCase(sub, "CREATECONSUMER"):
 		if len(args) != 4 {
@@ -96,12 +101,14 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		if !ok {
 			return
 		}
-		_, created := g.consumer(args[3], nowMillis(), true)
-		if created {
-			conn.WriteInt(1)
+		if g.Consumers[args[3]] != nil {
+			suppressEffect(conn)
+			conn.WriteInt(0)
 			return
 		}
-		conn.WriteInt(0)
+		if commitStreamChanges(conn, tenant, db, newStreamGroupChange(key, g, args[3], nowMillis())) {
+			conn.WriteInt(1)
+		}
 	case equalsIgnoreCase(sub, "DELCONSUMER"):
 		if len(args) != 4 {
 			conn.WriteError(errWrongArgs("XGROUP|DELCONSUMER"))
@@ -113,16 +120,20 @@ func (s *Server) cmdXGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		}
 		c, exists := g.Consumers[args[3]]
 		if !exists {
+			suppressEffect(conn)
 			conn.WriteInt(0)
 			return
 		}
-		// 返回被删掉的消费者名下还有多少条待确认——这些记录会从 PEL 里一并消失，
-		// 调用方据此判断有没有丢消息
-		pending := len(c.Pending)
+		// 删除消费者同时退还其名下仍在组 PEL 中的记录。
+		pending := 0
 		for id := range c.Pending {
-			delete(g.Pending, id)
+			if p := g.Pending[id]; p != nil && p.Consumer == c.Name {
+				g.removePending(id)
+				pending++
+			}
 		}
 		delete(g.Consumers, args[3])
+		tenant.usedBytes -= streamConsumerSize(c.Name) + streamPendingSize(pending)
 		conn.WriteInt(pending)
 	default:
 		conn.WriteError(errUnknownSubcommand(sub, "XGROUP"))
@@ -163,11 +174,6 @@ func (s *Server) xgroupCreate(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 			return
 		}
 		stream = &Stream{}
-		if !tenant.hasRoomUnsafe(db.newKeyBaseCharge(key)) {
-			conn.WriteError(errMsgMemoryLimit)
-			return
-		}
-		db.setKeyTypeUnsafe(key, TypeStream).obj = stream
 	}
 
 	startID, errMsg := resolveGroupID(stream, args[3])
@@ -179,6 +185,15 @@ func (s *Server) xgroupCreate(conn redcon.Conn, tenant *TenantStore, db *RedisDB
 		conn.WriteError("BUSYGROUP Consumer Group name already exists")
 		return
 	}
+	charge := streamGroupBaseSize(group)
+	if !tenant.hasRoomExceptUnsafe(db.newKeyBaseCharge(key)+charge, db, key) {
+		conn.WriteError(errMsgMemoryLimit)
+		return
+	}
+	if !exists {
+		db.setKeyTypeUnsafe(key, TypeStream).obj = stream
+	}
+	tenant.usedBytes += charge
 	if stream.Groups == nil {
 		stream.Groups = make(map[string]*StreamGroup)
 	}
@@ -207,7 +222,7 @@ func (s *Server) xgroupSetID(conn redcon.Conn, db *RedisDB, key, group string, a
 		conn.WriteError(errMsg)
 		return
 	}
-	g.LastDelivered = id
+	read, valid := g.EntriesRead, g.EntriesReadValid
 	for i := 4; i < len(args); i++ {
 		if equalsIgnoreCase(args[i], "ENTRIESREAD") && i+1 < len(args) {
 			n, err := strconv.ParseInt(args[i+1], 10, 64)
@@ -215,13 +230,19 @@ func (s *Server) xgroupSetID(conn redcon.Conn, db *RedisDB, key, group string, a
 				conn.WriteError(errMsgNotInteger)
 				return
 			}
-			g.EntriesRead, g.EntriesReadValid = n, true
+			read, valid = n, true
 			i++
 			continue
 		}
 		conn.WriteError(errMsgSyntax)
 		return
 	}
+	if g.LastDelivered == id && g.EntriesRead == read && g.EntriesReadValid == valid {
+		suppressEffect(conn)
+	} else if id.Less(g.LastDelivered) {
+		db.signalStream(key)
+	}
+	g.LastDelivered, g.EntriesRead, g.EntriesReadValid = id, read, valid
 	conn.WriteString("OK")
 }
 
@@ -240,140 +261,123 @@ func resolveGroupID(st *Stream, arg string) (StreamID, string) {
 // cmdXReadGroup 处理
 // XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS key... id...
 func (s *Server) cmdXReadGroup(conn redcon.Conn, tenant *TenantStore, db *RedisDB, args []string) {
-	if len(args) < 6 || !equalsIgnoreCase(args[0], "GROUP") {
-		conn.WriteError("ERR Missing GROUP keyword or consumer/group name in XREADGROUP")
-		return
-	}
-	group, consumer := args[1], args[2]
+	s.readStreams(conn, tenant, db.index, args, true)
+}
 
-	count, noAck, streamsIdx := 0, false, -1
-	for i := 3; i < len(args) && streamsIdx < 0; i++ {
-		switch {
-		case equalsIgnoreCase(args[i], "COUNT") && i+1 < len(args):
-			n, err := strconv.Atoi(args[i+1])
-			if err != nil {
-				conn.WriteError(errMsgNotInteger)
-				return
-			}
-			count = n
-			i++
-		case equalsIgnoreCase(args[i], "BLOCK") && i+1 < len(args):
-			// 与 XREAD 一致：接受但不阻塞，见 README
-			if _, err := strconv.Atoi(args[i+1]); err != nil {
-				conn.WriteError("ERR timeout is not an integer or out of range")
-				return
-			}
-			i++
-		case equalsIgnoreCase(args[i], "NOACK"):
-			noAck = true
-		case equalsIgnoreCase(args[i], "STREAMS"):
-			streamsIdx = i
-		default:
-			conn.WriteError(errMsgSyntax)
-			return
-		}
-	}
-	if streamsIdx < 0 {
-		conn.WriteError(errMsgSyntax)
-		return
-	}
-	rest := args[streamsIdx+1:]
-	if len(rest) == 0 || len(rest)%2 != 0 {
-		conn.WriteError("ERR Unbalanced XREADGROUP list of streams: for each stream key an ID or '>' must be specified.")
-		return
-	}
-	keys, ids := rest[:len(rest)/2], rest[len(rest)/2:]
-
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
+// readGroup 在租户写锁下完成一次尝试。等待时只保留组身份，醒来必须重新取游标。
+func (r *streamRead) readGroup(conn redcon.Conn, db *RedisDB) ([]streamReadResult, bool) {
+	keys, ids := r.keys, r.ids
 	now := nowMillis()
 
-	type result struct {
-		key     string
-		entries []StreamEntry
+	// 先校验全部流和历史起点。重复的键共用一份暂存游标和消费者费用。
+	type target struct {
+		stream *Stream
+		change *streamGroupChange
 	}
-	var results []result
+	targets := make([]target, len(keys))
+	byKey := make(map[string]*streamGroupChange, len(keys))
+	var changes []*streamGroupChange
 	for i, key := range keys {
 		db.expireIfNeededUnsafe(key)
-		stream, g, ok := requireGroup(conn, db, key, group, " in XREADGROUP with GROUP option")
+		stream, g, ok := requireGroup(conn, db, key, r.group, " in XREADGROUP with GROUP option")
 		if !ok {
-			return
+			return nil, false
 		}
-		c, _ := g.consumer(consumer, now, true)
+		if r.block {
+			if r.waiter != nil && r.groups[i] != g {
+				conn.WriteError("NOGROUP the consumer group was destroyed while the client was blocked")
+				return nil, false
+			}
+			r.groups[i] = g
+		}
+		u := byKey[key]
+		if u == nil {
+			u = newStreamGroupChange(key, g, r.consumer, now)
+			byKey[key] = u
+			changes = append(changes, u)
+		}
+		targets[i].stream, targets[i].change = stream, u
+	}
 
+	var results []streamReadResult
+	for i, t := range targets {
+		u := t.change
+		var entries []StreamEntry
 		if ids[i] == ">" {
-			// 取组游标之后的新记录，并挂进 PEL
-			entries := stream.Range(g.LastDelivered.Next(), maxStreamID, count)
-			for _, e := range entries {
-				g.LastDelivered = e.ID
-				g.EntriesRead++
-				g.EntriesReadValid = true
-				if !noAck {
-					g.addPending(e.ID, c, now)
+			entries = t.stream.entriesAfter(u.last, r.count)
+			if len(entries) == 0 {
+				continue
+			}
+			u.last = entries[len(entries)-1].ID
+			u.read += int64(len(entries))
+			u.valid, u.active = true, now
+			if !r.noAck {
+				for _, e := range entries {
+					u.deliver(e.ID, now, 1)
 				}
 			}
-			if len(entries) > 0 {
-				c.ActiveTime = now
-			}
-			// 与 Redis 一致：`>` 没有新记录时该流整体不出现在结果里
-			if len(entries) > 0 {
-				results = append(results, result{key: key, entries: entries})
-			}
-			continue
+		} else {
+			// 历史重读不动组游标，即使为空也要返回该流的空数组。
+			entries = u.readHistory(t.stream, r.cursors[i], r.count)
 		}
+		results = append(results, streamReadResult{key: u.key, entries: entries})
+	}
+	if len(results) == 0 && r.block {
+		// 空等和竞争失败都不产生消费、WATCH 失效或持久化效果。
+		return nil, true
+	}
+	return results, commitStreamChanges(conn, db.tenant, db, changes...)
+}
 
-		// 给具体 ID 时是「重读该消费者自己待确认的历史记录」，不动组游标
-		start, valid := parseStreamIDWithDefault(ids[i], 0)
-		if !valid {
-			conn.WriteError(errMsgStreamBadID)
-			return
-		}
-		entries := make([]StreamEntry, 0, 8)
-		for _, p := range g.SortedPending() {
-			if p.Consumer != consumer || !start.Less(p.ID) && p.ID.Compare(start) != 0 {
-				continue
-			}
-			if p.ID.Less(start) {
-				continue
-			}
-			e, found := stream.findEntry(p.ID)
-			if !found {
-				// 记录已被 XDEL 删除，Redis 在这里返回一个 nil 占位
-				entries = append(entries, StreamEntry{ID: p.ID, Fields: nil})
-			} else {
-				entries = append(entries, e)
-			}
-			if count > 0 && len(entries) >= count {
-				break
-			}
-		}
-		// 历史重读即使为空也要返回该流的空数组，调用方据此知道「没有积压了」
-		results = append(results, result{key: key, entries: entries})
+// readHistory 严格排除起点。被删记录保留 ID 和空占位，只为实际重投的消息计次。
+func (u *streamGroupChange) readHistory(st *Stream, start StreamID, count int) []StreamEntry {
+	var tree *btree.BTree
+	if c := u.group.Consumers[u.consumer]; c != nil {
+		tree = orderedPendingIDs(&c.ordered, c.Pending)
 	}
+	if len(u.ids) != 0 {
+		// 同一条命令先对该流读了新消息，历史读取也要看见暂存的分配。
+		if tree == nil {
+			tree = orderedPendingIDs(&tree, u.pending)
+		} else {
+			tree = tree.Copy()
+			for _, id := range u.ids {
+				tree.Set(id)
+			}
+		}
+	}
+	if tree == nil {
+		return nil
+	}
+	var entries []StreamEntry
+	tree.Ascend(start, func(item any) bool {
+		id := item.(StreamID)
+		if !start.Less(id) {
+			return true
+		}
+		p := u.lookup(id)
+		if p == nil || p.Consumer != u.consumer {
+			return true
+		}
+		entry, found := st.findEntry(id)
+		if found {
+			u.deliver(id, u.seen, nextDeliveryCount(p.DeliveryCount))
+			u.active = u.seen
+		} else {
+			entry.ID = id
+		}
+		entries = append(entries, entry)
+		return count <= 0 || len(entries) < count
+	})
+	return entries
+}
 
-	if len(results) == 0 {
-		conn.WriteNull()
-		return
+// RETRYCOUNT 可显式设置到上界，避免下一次投递回绕为负数。
+func nextDeliveryCount(count int64) int64 {
+	if count == math.MaxInt64 {
+		return count
 	}
-	conn.WriteArray(len(results))
-	for _, r := range results {
-		conn.WriteArray(2)
-		conn.WriteBulkString(r.key)
-		conn.WriteArray(len(r.entries))
-		for _, e := range r.entries {
-			conn.WriteArray(2)
-			conn.WriteBulkString(e.ID.String())
-			if e.Fields == nil {
-				// 已被删除的待确认记录：字段位置是 nil，不是空数组
-				conn.WriteNull()
-				continue
-			}
-			conn.WriteArray(len(e.Fields))
-			for _, f := range e.Fields {
-				conn.WriteBulkString(f)
-			}
-		}
-	}
+	return count + 1
 }
 
 // cmdXAck 处理 XACK key group id [id ...]
@@ -399,22 +403,20 @@ func (s *Server) cmdXAck(conn redcon.Conn, tenant *TenantStore, db *RedisDB, arg
 		conn.WriteError(ErrMsgWrongType)
 		return
 	}
-	stream, ok := db.streamVal(args[0])
-	if !ok {
-		conn.WriteInt(0)
-		return
-	}
-	g, has := stream.group(args[1])
-	if !has {
-		conn.WriteInt(0)
-		return
-	}
 	acked := 0
-	for _, id := range ids {
-		if g.removePending(id) {
-			acked++
+	if stream, ok := db.streamVal(args[0]); ok {
+		if g, has := stream.group(args[1]); has {
+			for _, id := range ids {
+				if g.removePending(id) {
+					acked++
+				}
+			}
 		}
 	}
+	if acked == 0 {
+		suppressEffect(conn)
+	}
+	tenant.usedBytes -= streamPendingSize(acked)
 	conn.WriteInt(acked)
 }
 
@@ -562,26 +564,39 @@ func (s *Server) cmdXClaim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 
 	var idleMs, timeMs int64 = -1, -1
 	retryCount := int64(-1)
+	var lastID StreamID
 	force, justID := false, false
 	for ; i < len(args); i++ {
 		switch {
 		case equalsIgnoreCase(args[i], "IDLE") && i+1 < len(args):
-			idleMs, _ = strconv.ParseInt(args[i+1], 10, 64)
+			idleMs, err = strconv.ParseInt(args[i+1], 10, 64)
+			timeMs = -1
 			i++
 		case equalsIgnoreCase(args[i], "TIME") && i+1 < len(args):
-			timeMs, _ = strconv.ParseInt(args[i+1], 10, 64)
+			timeMs, err = strconv.ParseInt(args[i+1], 10, 64)
+			idleMs = -1
 			i++
 		case equalsIgnoreCase(args[i], "RETRYCOUNT") && i+1 < len(args):
-			retryCount, _ = strconv.ParseInt(args[i+1], 10, 64)
+			retryCount, err = strconv.ParseInt(args[i+1], 10, 64)
 			i++
 		case equalsIgnoreCase(args[i], "FORCE"):
 			force = true
 		case equalsIgnoreCase(args[i], "JUSTID"):
 			justID = true
 		case equalsIgnoreCase(args[i], "LASTID") && i+1 < len(args):
-			i++ // 仅供主从传播使用，这里接受但不需要处理
+			id, valid := parseExactStreamID(args[i+1])
+			if !valid {
+				conn.WriteError(errMsgStreamBadID)
+				return
+			}
+			lastID = id
+			i++
 		default:
 			conn.WriteError(errMsgSyntax)
+			return
+		}
+		if err != nil {
+			conn.WriteError(errMsgNotInteger)
 			return
 		}
 	}
@@ -594,67 +609,67 @@ func (s *Server) cmdXClaim(conn redcon.Conn, tenant *TenantStore, db *RedisDB, a
 		return
 	}
 	now := nowMillis()
-	c, _ := g.consumer(args[2], now, true)
-
-	claimed := make([]StreamEntry, 0, len(ids))
-	claimedIDs := make([]StreamID, 0, len(ids))
+	u := newStreamGroupChange(args[0], g, args[2], now)
+	if u.last.Less(lastID) {
+		u.last = lastID
+	}
+	at := now
+	switch {
+	case timeMs >= 0 && timeMs <= now:
+		at = timeMs
+	case idleMs >= 0 && idleMs <= now:
+		at = now - idleMs
+	}
+	var claimed []StreamEntry
 	for _, id := range ids {
-		p, inPEL := g.Pending[id]
+		p := u.lookup(id)
+		if p == nil && !force {
+			continue
+		}
 		entry, exists := stream.findEntry(id)
-
-		if !inPEL {
-			// FORCE 允许给还没进 PEL 的记录建条目，前提是记录本身存在
-			if !force || !exists {
+		if !exists {
+			if p != nil {
+				u.set(id, nil)
+			}
+			continue
+		}
+		// FORCE 新建的 PEL 尚无原消费者，无需比较空闲时间。
+		attempts := int64(1)
+		if p != nil {
+			if minIdle > 0 && now-p.DeliveryTime < minIdle {
 				continue
 			}
-			g.addPending(id, c, now)
-			p = g.Pending[id]
-		}
-		if now-p.DeliveryTime < minIdle {
-			continue
-		}
-		if !exists {
-			// 记录已被删除：Redis 会顺手把这条 PEL 清掉，避免永远认领不到
-			g.removePending(id)
-			continue
-		}
-
-		// 转移归属
-		if old, has := g.Consumers[p.Consumer]; has {
-			delete(old.Pending, id)
-		}
-		p.Consumer = c.Name
-		c.Pending[id] = struct{}{}
-
-		switch {
-		case timeMs >= 0:
-			p.DeliveryTime = timeMs
-		case idleMs >= 0:
-			p.DeliveryTime = now - idleMs
-		default:
-			p.DeliveryTime = now
+			attempts = p.DeliveryCount
 		}
 		if retryCount >= 0 {
-			p.DeliveryCount = retryCount
+			attempts = retryCount
 		} else if !justID {
-			// JUSTID 不算一次新投递，这是 Redis 明确的语义
-			p.DeliveryCount++
+			attempts = nextDeliveryCount(attempts)
 		}
-
+		u.deliver(id, at, attempts)
+		u.active = now
 		claimed = append(claimed, entry)
-		claimedIDs = append(claimedIDs, id)
 	}
-	c.ActiveTime = now
+	if commitStreamChanges(conn, tenant, db, u) {
+		writeClaimedEntries(conn, claimed, justID)
+	}
+}
 
-	if justID {
-		conn.WriteArray(len(claimedIDs))
-		for _, id := range claimedIDs {
-			conn.WriteBulkString(id.String())
-		}
+func writeClaimedEntries(conn redcon.Conn, claimed []StreamEntry, justID bool) {
+	if !justID {
+		writeStreamEntries(conn, claimed)
 		return
 	}
-	writeStreamEntries(conn, claimed)
+	conn.WriteArray(len(claimed))
+	for _, e := range claimed {
+		conn.WriteBulkString(e.ID.String())
+	}
 }
+
+const (
+	autoClaimDefaultCount = 100
+	autoClaimScanFactor   = 10
+)
 
 // cmdXAutoClaim 处理
 // XAUTOCLAIM key group consumer min-idle-time start [COUNT n] [JUSTID]
@@ -673,7 +688,7 @@ func (s *Server) cmdXAutoClaim(conn redcon.Conn, tenant *TenantStore, db *RedisD
 		conn.WriteError(errMsgStreamBadID)
 		return
 	}
-	count, justID := 100, false
+	count, justID := autoClaimDefaultCount, false
 	for i := 5; i < len(args); i++ {
 		switch {
 		case equalsIgnoreCase(args[i], "COUNT") && i+1 < len(args):
@@ -700,56 +715,44 @@ func (s *Server) cmdXAutoClaim(conn redcon.Conn, tenant *TenantStore, db *RedisD
 		return
 	}
 	now := nowMillis()
-	c, _ := g.consumer(args[2], now, true)
-
-	claimed := make([]StreamEntry, 0, count)
+	u := newStreamGroupChange(args[0], g, args[2], now)
+	var claimed []StreamEntry
 	var deleted []StreamID
 	cursor := StreamID{}
 	scanned := 0
-	pending := g.SortedPending()
-	for idx, p := range pending {
-		if p.ID.Less(start) {
-			continue
-		}
-		if scanned >= count {
-			// 游标停在下一条未处理的位置，调用方据此继续
-			cursor = pending[idx].ID
-			break
+	// 按 COUNT 限制成功项，最多尝试十倍数量。避免直接按用户输入分配或做乘法溢出。
+	orderedPendingIDs(&g.ordered, g.Pending).Ascend(start, func(item any) bool {
+		id := item.(StreamID)
+		if len(claimed)+len(deleted) >= count || scanned/autoClaimScanFactor >= count {
+			cursor = id
+			return false
 		}
 		scanned++
-		if now-p.DeliveryTime < minIdle {
-			continue
-		}
-		entry, exists := stream.findEntry(p.ID)
+		entry, exists := stream.findEntry(id)
 		if !exists {
-			// 记录已被 XDEL 删除：清掉 PEL 并计入第三个返回值
-			deleted = append(deleted, p.ID)
-			g.removePending(p.ID)
-			continue
+			deleted = append(deleted, id)
+			u.set(id, nil)
+			return true
 		}
-		if old, has := g.Consumers[p.Consumer]; has {
-			delete(old.Pending, p.ID)
+		p := g.Pending[id]
+		if minIdle > 0 && now-p.DeliveryTime < minIdle {
+			return true
 		}
-		p.Consumer = c.Name
-		c.Pending[p.ID] = struct{}{}
-		p.DeliveryTime = now
+		attempts := p.DeliveryCount
 		if !justID {
-			p.DeliveryCount++
+			attempts = nextDeliveryCount(attempts)
 		}
+		u.deliver(id, now, attempts)
+		u.active = now
 		claimed = append(claimed, entry)
+		return true
+	})
+	if !commitStreamChanges(conn, tenant, db, u) {
+		return
 	}
-	c.ActiveTime = now
-
 	conn.WriteArray(3)
 	conn.WriteBulkString(cursor.String())
-	if justID {
-		conn.WriteArray(len(claimed))
-		for _, e := range claimed {
-			conn.WriteBulkString(e.ID.String())
-		}
-	} else {
-		writeStreamEntries(conn, claimed)
-	}
+	writeClaimedEntries(conn, claimed, justID)
 	conn.WriteArray(len(deleted))
 	for _, id := range deleted {
 		conn.WriteBulkString(id.String())

@@ -6,13 +6,17 @@ import (
 )
 
 // Version 当前版本号
-var Version = "1.17.0-rc2"
+var Version = "1.18.0-rc1"
 
 // Config 配置
 type Config struct {
 	RedisListenAddr     string
 	ControlListenAddr   string
 	ControlToken        string
+	DiagnosticsJSON     string
+	DiagnosticNodeKey   string
+	DiagnosticUpstream  string
+	OIDCClientSecret    string
 	PersistencePath     string
 	PersistenceInterval int // 分钟
 	AOFEnabled          bool
@@ -50,6 +54,10 @@ func Load() *Config {
 		RedisListenAddr:     getEnv("REDIS_LISTEN_ADDR", ":16379"),
 		ControlListenAddr:   getEnv("CONTROL_LISTEN_ADDR", "127.0.0.1:16380"),
 		ControlToken:        getEnv("CONTROL_TOKEN", ""),
+		DiagnosticsJSON:     os.Getenv("QDIS_DIAGNOSTICS"),
+		DiagnosticNodeKey:   os.Getenv("QDIS_SAMPLE_KEY"),
+		DiagnosticUpstream:  os.Getenv("QDIS_SAMPLE_UPSTREAM"),
+		OIDCClientSecret:    os.Getenv("QDIS_OIDC_CLIENT_SECRET"),
 		PersistencePath:     getEnv("PERSISTENCE_PATH", "./dump.rdb"),
 		PersistenceInterval: getEnvInt("PERSISTENCE_INTERVAL", 5),
 		AOFEnabled:          getEnvBool("AOF_ENABLED", false),

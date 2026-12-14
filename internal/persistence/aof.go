@@ -1,10 +1,11 @@
 package persistence
 
 import (
-	"bufio"
-	"encoding/json"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,11 +27,9 @@ const (
 //
 // 锁分两层，各自职责明确：
 //
-//   - seqMu 是顺序屏障。控制面变更（建/删/改租户）取写锁，数据命令与
-//     rewrite 取读锁。它保证 tenant_create 一定排在该租户的数据命令之前
-//     ——否则重放会因为租户不存在而失败——同时让不同租户的数据命令并行落盘。
-//     rewrite 取读锁是为了冻结租户集合，同时不阻塞数据命令（见 Rewrite）。
-//   - writeMu 只保护文件写入本身，临界区内不做 JSON 编码。
+//   - seqMu 是顺序屏障。控制面变更及 rewrite 的边界窗口取写锁，数据命令取
+//     读锁，保证 tenant_create 一定排在该租户的数据命令之前。
+//   - writeMu 保护组提交缓冲、文件写入、持久化故障与复制位点。
 //
 // 单个租户内部「执行命令 + 追加 AOF」的顺序由 TenantStore.aofMu 保证，
 // 不需要在这里用全局锁去串行化所有租户。
@@ -44,23 +43,22 @@ type AOF struct {
 	// 持有，不能再兼任整个后台折叠过程的互斥锁。
 	rewriteMu sync.Mutex
 
-	writeMu  sync.Mutex
-	file     *os.File
-	ticker   *time.Ticker
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	writeMu sync.Mutex
+	file    *os.File
+	ticker  *time.Ticker
+	stopCh  chan struct{}
+	workers sync.WaitGroup
 
-	// epoch 是复制世代号：Rewrite 丢弃已折叠前缀、令一切历史位点失效，因此每次
-	// Rewrite 递增。从节点带 (epoch, offset) 续传，epoch 不符即全量重同步。
+	// 每次打开都随机选择一个正世代号，防止重启后旧复制位点恰好匹配新文件。
+	// Rewrite 递增世代号。从节点带 (epoch, offset) 续传，epoch 不符即全量重同步。
 	// written 是文件已写入字节数，即复制位点。notify 在每次追加后关闭重建，
 	// 供复制流 tail 等待新数据。三者由 writeMu 保护。
 	epoch   int64
 	written int64
 	notify  chan struct{}
 
-	// 组提交缓冲：appendEntry 只把字节追加到 pending（无系统调用），
-	// 后台 flusher 微批落盘后才推进 written 并唤醒复制流。
-	// fsync=always 不走缓冲（每条直写+Sync，保持其持久化契约）。
+	// everysec/no 组提交，后台微批写入后才推进 written 并唤醒复制流。
+	// always 只复用编码缓冲，每条同步写入并 Sync 成功后再推进位点。
 	pending []byte
 	flushCh chan struct{} // 容量 1 的落盘提示
 	// flushErr 是粘性的落盘错误：一旦置位，后续追加直接报错，
@@ -72,6 +70,10 @@ type AOF struct {
 	autoRewriteBytes    int64
 	lastRewriteSize     int64
 	lastRewriteAt       time.Time
+	rewriteAttempt      time.Time
+	rewriteFailed       time.Time
+	rewriteCooldownFrom time.Time
+	rewriteFailures     uint64
 	lastRewriteDuration time.Duration
 	rewriteRunning      atomic.Bool
 	rdbForRewrite       *RDB
@@ -100,6 +102,7 @@ type AOFEntry struct {
 	QPSLimit         int      `json:"qps_limit,omitempty"`
 	TPSLimit         int      `json:"tps_limit,omitempty"`
 	StorageMode      string   `json:"storage_mode,omitempty"`
+	MaxmemoryPolicy  string   `json:"maxmemory_policy,omitempty"`
 	DB               int      `json:"db,omitempty"`
 	Command          string   `json:"command,omitempty"`
 	Args             []string `json:"args,omitempty"`
@@ -170,9 +173,23 @@ func (a *AOF) SetAutoRewriteBytes(minBytes int64) {
 
 // AutoRewriteStatus 返回当前自动 rewrite 配置与运行状态，供控制面查询。
 func (a *AOF) AutoRewriteStatus() (minBytes int64, running bool, lastRewriteAt time.Time, aofBytes int64) {
+	st := a.RewriteStatus()
+	return st.Threshold, st.Running, st.Succeeded, st.Bytes
+}
+
+type RewriteStats struct {
+	Threshold, Bytes, Pending    int64
+	Running                      bool
+	Attempted, Succeeded, Failed time.Time
+	Duration                     time.Duration
+	Failures                     uint64
+}
+
+func (a *AOF) RewriteStatus() RewriteStats {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	return a.autoRewriteBytes, a.rewriteRunning.Load(), a.lastRewriteAt, a.written + int64(len(a.pending))
+	pending := int64(len(a.pending))
+	return RewriteStats{Threshold: a.autoRewriteBytes, Bytes: a.written + pending, Pending: pending, Running: a.rewriteRunning.Load(), Attempted: a.rewriteAttempt, Succeeded: a.lastRewriteAt, Failed: a.rewriteFailed, Duration: a.lastRewriteDuration, Failures: a.rewriteFailures}
 }
 
 // autoRewriteCooldown 让后台折叠的占空比不超过约 50%。大 keyspace 上一次
@@ -214,7 +231,7 @@ func (a *AOF) maybeAutoRewrite() {
 	// 写入猛时 AOF 会反复触顶，没有这道闸就会变成不断做全量快照
 	// （实测阈值设小时一分钟内触发十余次）。宁可让 AOF 暂时超出阈值，
 	// 也不能让 rewrite 本身成为负载。
-	if !a.lastRewriteAt.IsZero() && time.Since(a.lastRewriteAt) < a.autoRewriteCooldown() {
+	if !a.rewriteCooldownFrom.IsZero() && time.Since(a.rewriteCooldownFrom) < a.autoRewriteCooldown() {
 		return
 	}
 	if a.rewriteRunning.Load() {
@@ -222,7 +239,7 @@ func (a *AOF) maybeAutoRewrite() {
 	}
 	// 失败也需要退避；否则磁盘已经追不上写入时，每次 flush 都会立刻再启动
 	// 一轮昂贵折叠，形成 rewrite 风暴。成功提交会把时间更新为完成时刻。
-	a.lastRewriteAt = time.Now()
+	a.rewriteCooldownFrom = time.Now()
 	rdb, before := a.rdbForRewrite, a.written
 	go func() {
 		if err := a.Rewrite(rdb); err != nil {
@@ -236,29 +253,67 @@ func (a *AOF) maybeAutoRewrite() {
 	}()
 }
 
-func (a *AOF) Open() error {
+var errAOFNotOpen = errors.New("aof is not open")
+
+// HealthError 供写入入口和就绪检查读取。首次落盘错误在关闭后仍然保留。
+func (a *AOF) HealthError() error {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	if a.file != nil {
-		return nil
+	return a.healthErrorLocked()
+}
+
+func (a *AOF) healthErrorLocked() error {
+	if a.flushErr != nil {
+		return a.flushErr
+	}
+	if a.file == nil {
+		return errAOFNotOpen
+	}
+	return nil
+}
+
+// failLocked 只记首次错误，唤醒复制等待者；调用方持有 writeMu。
+func (a *AOF) failLocked(err error) error {
+	if a.flushErr == nil {
+		a.flushErr = err
+		close(a.notify)
+		a.notify = make(chan struct{})
+		logger.Error("AOF persistence failed, further writes disabled", "error", err, "path", a.path)
+	}
+	return a.flushErr
+}
+
+func (a *AOF) Open() error {
+	a.rewriteMu.Lock()
+	defer a.rewriteMu.Unlock()
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	if a.flushErr != nil || a.file != nil {
+		return a.flushErr
 	}
 	if err := os.MkdirAll(filepath.Dir(a.path), 0755); err != nil {
-		return err
+		return fmt.Errorf("create AOF directory: %w", err)
 	}
-	f, err := os.OpenFile(a.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	// 为后续 rewrite 自增预留足够的正数空间。
+	const epochRange = 1 << 62
+	epoch, err := rand.Int(rand.Reader, big.NewInt(epochRange))
 	if err != nil {
-		return err
+		return fmt.Errorf("generate AOF epoch: %w", err)
 	}
-	a.file = f
-	if st, err := f.Stat(); err == nil {
-		a.written = st.Size()
+	f, size, err := openAOFForAppend(a.path)
+	if err != nil {
+		return fmt.Errorf("open AOF for append: %w", err)
 	}
+	a.file, a.written = f, size
+	a.epoch = epoch.Int64() + 1
+	a.stopCh = make(chan struct{})
 	if a.fsync == AOFSyncEverySec {
-		a.ticker = time.NewTicker(time.Second)
-		go a.syncLoop(a.ticker)
+		ticker := time.NewTicker(time.Second)
+		a.ticker = ticker
+		a.workers.Go(func() { a.syncLoop(ticker) })
 	}
 	if a.fsync != AOFSyncAlways {
-		go a.flushLoop()
+		a.workers.Go(a.flushLoop)
 	}
 	return nil
 }
@@ -270,14 +325,13 @@ func (a *AOF) flushLoop() {
 		select {
 		case <-a.flushCh:
 		case <-a.stopCh:
-			_ = a.flush()
-			return
+			return // 最后一批由 Close 同步刷出并检查错误。
 		}
 		// 攒批窗口：吞吐高时一批数百条；带来的最大额外延迟远小于
 		// everysec 的持久化窗口，也小于复制的网络往返
 		time.Sleep(200 * time.Microsecond)
 		if err := a.flush(); err != nil {
-			logger.Error("aof flush failed", "error", err, "path", a.path)
+			return // 首次错误已由 failLocked 报警并禁止后续追加。
 		}
 	}
 }
@@ -291,28 +345,37 @@ func (a *AOF) flush() error {
 
 // flushLocked 需已持有 writeMu。
 func (a *AOF) flushLocked() error {
-	if a.file == nil || len(a.pending) == 0 {
+	if a.flushErr != nil || a.file == nil || len(a.pending) == 0 {
 		return a.flushErr
 	}
 	n, err := a.file.Write(a.pending)
-	if n > 0 {
-		a.written += int64(n)
+	if err == nil && n != len(a.pending) {
+		err = io.ErrShortWrite
 	}
 	if err != nil {
-		// 部分写入：丢弃未写部分并置粘性错误——继续硬塞只会让
-		// 文件里出现半条 JSON，重放与复制都会坏
-		a.pending = a.pending[:0]
-		a.flushErr = err
-		return err
+		// 部分写入不能重试整批，也不能把半条记录发布为复制位点。
+		a.pending = nil
+		return a.failLocked(fmt.Errorf("write AOF batch: %w", err))
 	}
 	if cap(a.pending) > 1<<20 {
 		a.pending = nil // 突发大批之后不长期占着缓冲
 	} else {
 		a.pending = a.pending[:0]
 	}
+	if a.fsync == AOFSyncAlways {
+		if err := a.syncLocked(); err != nil {
+			return err
+		}
+	}
+	a.written += int64(n)
 	close(a.notify)
 	a.notify = make(chan struct{})
-	a.maybeAutoRewrite()
+	select {
+	case <-a.stopCh:
+		// 关闭期间不再触发新的重写。
+	default:
+		a.maybeAutoRewrite()
+	}
 	return nil
 }
 
@@ -322,25 +385,31 @@ func (a *AOF) Close() error {
 	a.rewriteMu.Lock()
 	defer a.rewriteMu.Unlock()
 	a.writeMu.Lock()
+	if a.file == nil {
+		err := a.flushErr
+		a.writeMu.Unlock()
+		return err
+	}
 	if a.ticker != nil {
 		a.ticker.Stop()
 		a.ticker = nil
 	}
-	// 先把缓冲落盘再摘掉 file，否则停机会丢掉最后一批未 flush 的条目
-	_ = a.flushLocked()
-	file := a.file
+	close(a.stopCh)
+	// 即使刷出失败也要尝试同步已写部分、关闭句柄，并把所有错误返回给调用方。
+	err := a.flushLocked()
+	if syncErr := a.file.Sync(); syncErr != nil {
+		err = errors.Join(err, fmt.Errorf("sync AOF on close: %w", syncErr))
+	}
+	if closeErr := a.file.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("close AOF: %w", closeErr))
+	}
+	if err != nil {
+		a.failLocked(err)
+	}
 	a.file = nil
 	a.writeMu.Unlock()
-
-	a.stopOnce.Do(func() { close(a.stopCh) })
-	if file == nil {
-		return nil
-	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return err
-	}
-	return file.Close()
+	a.workers.Wait()
+	return err
 }
 
 func (a *AOF) syncLoop(ticker *time.Ticker) {
@@ -348,7 +417,7 @@ func (a *AOF) syncLoop(ticker *time.Ticker) {
 		select {
 		case <-ticker.C:
 			if err := a.Sync(); err != nil {
-				logger.Error("error syncing AOF", "error", err, "path", a.path)
+				return // failLocked 已记录故障，直到重启都不再接受新写入。
 			}
 		case <-a.stopCh:
 			return
@@ -366,10 +435,13 @@ func (a *AOF) Sync() error {
 }
 
 func (a *AOF) syncLocked() error {
-	if a.file == nil {
-		return nil
+	if err := a.healthErrorLocked(); err != nil {
+		return err
 	}
-	return a.file.Sync()
+	if err := a.file.Sync(); err != nil {
+		return a.failLocked(fmt.Errorf("sync AOF: %w", err))
+	}
+	return nil
 }
 
 // Lock 获取顺序屏障的写锁，供控制面变更把「内存变更 + AOF 追加」做成原子顺序。
@@ -395,7 +467,12 @@ func (a *AOF) RUnlock() {
 
 // AppendRedis 追加一条数据命令。调用方应已持有顺序屏障读锁（见 RLock）。
 func (a *AOF) AppendRedis(instanceID string, db int, command string, args []string) error {
-	return a.appendEntry(AOFEntry{Type: "redis", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: args})
+	return a.AppendRedisAt(instanceID, db, command, args, time.Now().UnixNano())
+}
+
+// AppendRedisAt 保留实际执行时间。事务内的单次写也不能用 EXEC 结束时间替代。
+func (a *AOF) AppendRedisAt(instanceID string, db int, command string, args []string, atUnixNano int64) error {
+	return a.appendEntry(AOFEntry{Type: "redis", AtUnixNano: atUnixNano, InstanceID: instanceID, DB: db, Command: strings.ToUpper(command), Args: args})
 }
 
 func (a *AOF) AppendTenantCreate(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int) error {
@@ -409,7 +486,16 @@ func (a *AOF) AppendTenantCreateLocked(instanceID, password string, memoryLimit 
 }
 
 func (a *AOF) AppendTenantCreateWithStorageLocked(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int, mode redis.StorageMode) error {
-	return a.appendLocked(AOFEntry{Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password, MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit, StorageMode: string(mode)})
+	return a.AppendTenantCreateWithPolicyLocked(instanceID, password, memoryLimit, qpsLimit, tpsLimit, mode, redis.EvictNone)
+}
+
+// AppendTenantCreateWithPolicyLocked 记录创建时生效的存储模式和淘汰策略。
+func (a *AOF) AppendTenantCreateWithPolicyLocked(instanceID, password string, memoryLimit int64, qpsLimit, tpsLimit int, mode redis.StorageMode, policy redis.EvictionPolicy) error {
+	return a.appendLocked(AOFEntry{
+		Type: "tenant_create", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID, Password: password,
+		MemoryLimitBytes: memoryLimit, QPSLimit: qpsLimit, TPSLimit: tpsLimit,
+		StorageMode: string(mode), MaxmemoryPolicy: policy.String(),
+	})
 }
 
 func (a *AOF) AppendTenantUpdate(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string) error {
@@ -419,7 +505,15 @@ func (a *AOF) AppendTenantUpdate(instanceID string, memoryLimit *int64, qpsLimit
 }
 
 func (a *AOF) AppendTenantUpdateLocked(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string) error {
+	return a.AppendTenantUpdateWithPolicyLocked(instanceID, memoryLimit, qpsLimit, tpsLimit, password, nil)
+}
+
+// AppendTenantUpdateWithPolicyLocked 用 nil 表示未修改策略，显式重置会写入 noeviction。
+func (a *AOF) AppendTenantUpdateWithPolicyLocked(instanceID string, memoryLimit *int64, qpsLimit, tpsLimit *int, password *string, policy *redis.EvictionPolicy) error {
 	entry := AOFEntry{Type: "tenant_update", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID}
+	if policy != nil {
+		entry.MaxmemoryPolicy = policy.String()
+	}
 	if memoryLimit != nil {
 		entry.MemoryLimitBytes = *memoryLimit
 	}
@@ -445,50 +539,19 @@ func (a *AOF) AppendTenantDeleteLocked(instanceID string) error {
 	return a.appendLocked(AOFEntry{Type: "tenant_delete", AtUnixNano: time.Now().UnixNano(), InstanceID: instanceID})
 }
 
-// appendEntry 把一条记录写入文件。
-//
-// JSON 编码放在锁外：它是这条路径上最贵的一步，占着文件锁做编码会把所有
-// 租户的写命令排成一队。锁内只剩一次 write 系统调用。
-//
-// 这里刻意不做用户态缓冲：write 之后数据已进入内核页缓存，进程崩溃不会丢；
-// 加一层 bufio 会把 everysec 的丢失窗口从「1 秒」放大成「1 秒 + 未刷出的缓冲」，
-// 属于降低持久性保证，需要单独评估后再做。
+// always 在写入并同步成功后确认；everysec/no 在健康的组提交缓冲接收后确认，
+// 后台写入或同步一旦失败，后续请求通过同一把锁看到首次错误。
 func (a *AOF) appendEntry(entry AOFEntry) error {
 	a.writeMu.Lock()
-	if a.file == nil {
-		a.writeMu.Unlock()
-		return errors.New("aof is not open")
-	}
-	if a.flushErr != nil {
-		err := a.flushErr
-		a.writeMu.Unlock()
+	defer a.writeMu.Unlock()
+	if err := a.healthErrorLocked(); err != nil {
 		return err
 	}
-
-	// 序列化直接追加进组提交缓冲：无中间缓冲、无反射、零分配。
-	// 纯字节追加约百纳秒量级，放在锁内不构成瓶颈。
-	start := len(a.pending)
 	a.pending = appendEntryLine(a.pending, &entry)
-
 	if a.fsync == AOFSyncAlways {
-		// always：每条直写并 fsync，保持「返回即持久」的契约
-		n, err := a.file.Write(a.pending[start:])
-		a.pending = a.pending[:start]
-		if err != nil {
-			a.writeMu.Unlock()
-			return err
-		}
-		a.written += int64(n)
-		close(a.notify)
-		a.notify = make(chan struct{})
-		err = a.file.Sync()
-		a.maybeAutoRewrite()
-		a.writeMu.Unlock()
-		return err
+		return a.flushLocked()
 	}
 
-	// everysec/no：留在缓冲里，落盘交给 flusher 微批完成
-	a.writeMu.Unlock()
 	select {
 	case a.flushCh <- struct{}{}:
 	default: // 已有待处理提示
@@ -505,17 +568,23 @@ func (a *AOF) appendLocked(entry AOFEntry) error {
 func (a *AOF) Position() (epoch, offset int64) {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	_ = a.flushLocked()
+	if err := a.flushLocked(); err != nil {
+		return 0, a.written // 故障时不发布可续传的正世代号。
+	}
 	return a.epoch, a.written
 }
 
 // WaitForData 阻塞到位点推进越过 offset、世代变更或 done 关闭。
-// 返回当前 (epoch, written)。
+// 故障或关闭时以无效世代 0 通知调用方终止复制流。
 func (a *AOF) WaitForData(epoch, offset int64, done <-chan struct{}) (int64, int64) {
 	for {
 		a.writeMu.Lock()
-		e, w, ch := a.epoch, a.written, a.notify
+		e, w, ch, stop := a.epoch, a.written, a.notify, a.stopCh
+		unavailable := a.healthErrorLocked() != nil
 		a.writeMu.Unlock()
+		if unavailable {
+			return 0, w
+		}
 		if e != epoch || w > offset {
 			return e, w
 		}
@@ -523,8 +592,8 @@ func (a *AOF) WaitForData(epoch, offset int64, done <-chan struct{}) (int64, int
 		case <-ch:
 		case <-done:
 			return e, w
-		case <-a.stopCh:
-			return e, w
+		case <-stop:
+			return 0, w
 		}
 	}
 }
@@ -534,52 +603,27 @@ func (a *AOF) Path() string { return a.path }
 
 // ApplyEntry 应用一条复制/重放条目（从节点拉流用，与本地重放同一套语义）。
 func ApplyEntry(manager *redis.TenantManager, entry AOFEntry) error {
+	// 外部增量入口只接受业务记录。合法首行由 ReplicaPair 或折叠前缀读取器消费。
+	if entry.Type == aofBaseType {
+		return errors.New("unexpected AOF generation record in incremental stream")
+	}
 	return applyEntry(manager, entry)
 }
 
 func (a *AOF) Replay() error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	if a.file != nil {
+		return errors.New("cannot replay an open AOF")
+	}
 	f, err := os.Open(a.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+		return fmt.Errorf("open AOF for replay: %w", err)
 	}
-	defer f.Close()
-	unterminatedTail := false
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
-		var last [1]byte
-		if _, readErr := f.ReadAt(last[:], info.Size()-1); readErr == nil {
-			unterminatedTail = last[0] != '\n'
-		}
-	}
-
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 32*1024*1024)
-	line := 0
-	for scanner.Scan() {
-		line++
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		var entry AOFEntry
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-			// 进程崩溃或断电可能只留下最后半条记录。仅当损坏记录确实是
-			// 文件末尾且没有换行时忽略；文件中段损坏仍必须拒绝启动，
-			// 否则会静默跳过已经确认过的写入。
-			if unterminatedTail && !scanner.Scan() && scanner.Err() == nil {
-				logger.Warn("ignored torn final AOF record", "path", a.path, "line", line)
-				return nil
-			}
-			return fmt.Errorf("aof replay line %d: %w", line, err)
-		}
-		if err := a.replayEntry(entry); err != nil {
-			return fmt.Errorf("aof replay line %d: %w", line, err)
-		}
-	}
-	return scanner.Err()
+	return errors.Join(readAOFRecords(f, a.replayEntry), f.Close())
 }
 
 func (a *AOF) replayEntry(entry AOFEntry) error {
@@ -588,6 +632,9 @@ func (a *AOF) replayEntry(entry AOFEntry) error {
 
 func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 	switch entry.Type {
+	case aofBaseType:
+		// 本地恢复先由 LoadForAOF 校验文件配对，readAOFRecords 再校验首行位置和长度。
+		return nil
 	case "tenant_create":
 		mode := redis.StorageModeMemory
 		if entry.StorageMode != "" {
@@ -597,29 +644,46 @@ func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 			}
 			mode = parsed
 		}
+		policy, ok := redis.ParseEvictionPolicy(entry.MaxmemoryPolicy)
+		if !ok {
+			return errors.New("invalid tenant_create maxmemory_policy")
+		}
 		err := manager.CreateTenantWithStorageMode(entry.InstanceID, entry.Password, entry.MemoryLimitBytes, entry.QPSLimit, entry.TPSLimit, mode)
-		if err == redis.ErrTenantExists {
+		if errors.Is(err, redis.ErrTenantExists) {
 			return nil
 		}
-		return err
-	case "tenant_update":
+		if err != nil {
+			return err
+		}
 		tenant, err := manager.GetTenant(entry.InstanceID)
 		if err != nil {
 			return err
 		}
-		if entry.MemoryLimitBytes > 0 {
-			tenant.SetMemoryLimit(entry.MemoryLimitBytes)
+		tenant.SetEvictionPolicy(policy)
+		return nil
+	case "tenant_update":
+		var patch redis.TenantPatch
+		if entry.MaxmemoryPolicy != "" {
+			policy, ok := redis.ParseEvictionPolicy(entry.MaxmemoryPolicy)
+			if !ok {
+				return errors.New("invalid tenant_update maxmemory_policy")
+			}
+			patch.Policy = &policy
 		}
-		if entry.QPSLimit > 0 {
-			tenant.SetQPSLimit(entry.QPSLimit)
+		if entry.MemoryLimitBytes != 0 {
+			patch.Memory = &entry.MemoryLimitBytes
 		}
-		if entry.TPSLimit > 0 {
-			tenant.SetTPSLimit(entry.TPSLimit)
+		if entry.QPSLimit != 0 {
+			patch.QPS = &entry.QPSLimit
+		}
+		if entry.TPSLimit != 0 {
+			patch.TPS = &entry.TPSLimit
 		}
 		if entry.Password != "" {
-			tenant.SetPassword(entry.Password)
+			patch.Password = &entry.Password
 		}
-		return nil
+		_, _, err := manager.PatchTenant(entry.InstanceID, patch, nil)
+		return err
 	case "tenant_delete":
 		err := manager.DeleteTenant(entry.InstanceID)
 		if err == redis.ErrTenantNotFound {
@@ -627,7 +691,7 @@ func applyEntry(manager *redis.TenantManager, entry AOFEntry) error {
 		}
 		return err
 	case "redis":
-		return redis.ReplayCommand(manager, entry.InstanceID, entry.DB, entry.Command, entry.Args)
+		return redis.ReplayCommandAt(manager, entry.InstanceID, entry.DB, entry.Command, entry.Args, entry.AtUnixNano)
 	default:
 		return fmt.Errorf("unknown aof entry type %q", entry.Type)
 	}

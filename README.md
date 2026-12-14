@@ -9,11 +9,31 @@
 - ✅ 租户级存储模式：默认 `disk_kv` 将 String value 落盘 Pebble（key/类型/TTL
   与复杂结构仍在内存）；可显式选择 `memory` 保持纯内存
 - ✅ 资源限制：内存上限、QPS（总命令）、TPS（写操作）、单 IP 连接数
-- ✅ 持久化与灾备：RDB v3 二进制快照（兼容读取 v2/v1）+ AOF 增量（torn write
-  容错、自动 rewrite）+ 主从热复制（RDB bootstrap、AOF 流、断点续传、手动 promote）
+- ✅ 持久化与灾备支持 RDB v3 二进制快照、AOF v2 增量、残尾隔离和自动重写。纯快照兼容读取 v2/v1。
+- ✅ 主从热复制支持同代快照复用、按字节续传、只读副本和手动提升。
 - ✅ 完整命令面：String / Hash / List / Set / ZSet / Stream / Pub-Sub / GEO /
   SORT / Lua 脚本（EVAL），RESP2 与 RESP3，与真实 Redis 逐字节差分对拍
-- ✅ REST 控制 API：创建、删除、查询租户与统计、健康检查
+- ✅ REST 控制 API：租户管理（`PATCH` 支持 `config_version` 乐观并发控制）、运行状态与细分指标（进程 RSS、容器内存、多路径磁盘/inode、请求结果统计）、AOF 运行时配置与在线重写、主从复制与探针
+- ✅ 迁移与升级工具：[qdis-migrate](cmd/qdis-migrate/README.md) 单库停写预检/导入校验，以及 `qdis-bind-rdb` 旧版离线快照世代绑定
+- ✅ 可选的[管理员工作台和 MCP 诊断](docs/mcp-diagnostics.md)：支持组织 OIDC 登录，管理员可预览共享数据，并按集群授予或撤销 AI 客户端的只读访问
+
+## 管理工作台预览
+
+以下为本机启动主从集群（`primary` + `replica-a`，开启 AOF 与 OIDC/MCP 只读诊断）后的实机验收截图，展示双语工作台、登录入口、授权确认、副本复制明细与移动端布局。点击任意截图可查看原图。
+
+| 集群诊断与活动授权（简体中文） | Cluster diagnostics & active grants (English) |
+| :---: | :---: |
+| [![QDis 管理工作台：主从集群诊断预览与 MCP 活动授权](docs/screenshots/diagnostics-zh-CN.png)](docs/screenshots/diagnostics-zh-CN.png) | [![QDis admin console: cluster diagnostics and active MCP grants](docs/screenshots/diagnostics-en.png)](docs/screenshots/diagnostics-en.png) |
+
+| 组织 OIDC 登录 | MCP 只读授权确认 |
+| :---: | :---: |
+| [![QDis 管理工作台：组织 OIDC 登录](docs/screenshots/login-zh-CN.png)](docs/screenshots/login-zh-CN.png) | [![QDis 管理工作台：MCP 只读授权确认](docs/screenshots/consent-zh-CN.png)](docs/screenshots/consent-zh-CN.png) |
+
+| 副本节点明细（主从位点与延迟） | 移动端 / 窄屏布局（375px） |
+| :---: | :---: |
+| [![QDis 管理工作台：副本节点复制状态与资源明细](docs/screenshots/diagnostics-replica-zh-CN.png)](docs/screenshots/diagnostics-replica-zh-CN.png) | <a href="docs/screenshots/diagnostics-mobile-zh-CN.png"><img src="docs/screenshots/diagnostics-mobile-zh-CN.png" width="240" alt="QDis 管理工作台：移动端窄屏布局" /></a> |
+
+更多截图说明与验收复现方式见 [docs/screenshots/README.md](docs/screenshots/README.md)。
 
 ## 快速开始
 
@@ -22,6 +42,16 @@
 ```bash
 go build ./cmd/qlite-redis
 ```
+
+上述命令适用于原有服务及可选节点采样。需要内嵌双语工作台和 MCP 时，先使用 Node.js 22.18+ 和 Yarn Classic 1.22.22 构建静态资源，再将它们编入 Go 程序：
+
+```bash
+yarn --cwd web install --frozen-lockfile --ignore-scripts
+yarn --cwd web build
+go build -mod=vendor -tags qdis_web ./cmd/qlite-redis
+```
+
+默认关闭管理台、MCP 和采样。配置方法见 [OIDC 登录与集群诊断](docs/mcp-diagnostics.md)。
 
 ### 运行
 
@@ -44,6 +74,14 @@ export PERSISTENCE_INTERVAL=5
 
 ```bash
 PUSH=0 IMAGE_REPO=qdis ./deploy/publish-image.sh
+```
+
+若镜像需要内嵌双语管理工作台和 MCP，先完成前端构建，再传入 `GOFLAGS=-tags=qdis_web`：
+
+```bash
+yarn --cwd web install --frozen-lockfile --ignore-scripts
+yarn --cwd web build
+GOFLAGS=-tags=qdis_web PUSH=0 PUSH_LATEST=0 IMAGE_REPO=qdis ./deploy/publish-image.sh
 ```
 
 推送到自有镜像仓库时，显式提供仓库地址与镜像路径：
@@ -83,6 +121,11 @@ Kubernetes 使用单副本 StatefulSet 和独占 PVC，完整步骤见
 | AOF_REWRITE_REPLAY_BATCH | 500000 | 离线折叠每处理多少条 AOF 记录主动让步；`0` 关闭主动节流 |
 | AOF_REWRITE_REPLAY_PAUSE_MS | 5 | 每次离线折叠让步时长（毫秒）；`0` 关闭主动节流 |
 | GOGC | 100（Go 默认） | GC 目标百分比；50 属于内存优先压测档，2GB 实测会显著降低 RSS，但吞吐与 P99 代价较大，不建议未经压测直接用于生产 |
+| QDIS_DIAGNOSTICS | -（默认关闭） | 可选管理工作台与 MCP 诊断 JSON 配置；需使用 `-tags qdis_web` 构建，详见 [docs/mcp-diagnostics.md](docs/mcp-diagnostics.md) |
+| QDIS_OIDC_CLIENT_SECRET | - | 组织 OIDC 客户端密钥，仅在启用管理站点时由密钥管理注入 |
+| QDIS_SAMPLE_KEY | -（默认关闭） | 节点内部只读采样（`GET /internal/diagnostics/sample`）的独立 Bearer 密钥；单独配置即可开放采样，不启动 Web/OIDC |
+| QDIS_SAMPLE_UPSTREAM | - | 副本预期上游节点的公开别名，仅用于诊断比对，不改变实际复制来源 |
+| QDIS_NODE_KEY_* | - | 管理站点按配置中 `key_env` 引用的各远端节点采样密钥，各节点密钥须互相独立 |
 
 安全阈值均按**来源 IP** 统计。默认值面向「客户端集中在少量应用服务器或位于
 NAT/负载均衡之后」的常见部署，直接暴露公网时应调低。详见
@@ -129,7 +172,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 ## 支持的命令
 
 - **连接**：PING, AUTH, QUIT, SELECT, ECHO, HELLO
-- **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS）
+- **内省**：CLIENT（ID/GETNAME/SETNAME/SETINFO/INFO）, CONFIG GET, COMMAND（COUNT/INFO/DOCS/LIST/GETKEYS/GETKEYSANDFLAGS/HELP）
+  - `COMMAND DOCS` 返回命令摘要、分组和版本信息。部分命令省略详细参数或复杂度。需要定位实际键时，请对完整命令使用 `COMMAND GETKEYS` 或 `COMMAND GETKEYSANDFLAGS`。
 - **事务**：MULTI, EXEC, DISCARD, WATCH, UNWATCH
 - **字符串**：GET, SET, SETNX, SETEX, PSETEX, GETSET, DEL, INCR, INCRBY, DECR, DECRBY, MGET, MSET, APPEND, STRLEN, GETRANGE, SETRANGE, SUBSTR, GETDEL, GETEX, INCRBYFLOAT, MSETNX, LCS
   - `SET` 支持 `EX` / `PX` / `EXAT` / `PXAT` / `KEEPTTL` / `NX` / `XX` / `GET` 选项
@@ -137,7 +181,9 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
     时间与空间都是 O(n*m)，两串长度之积超过 32M 时直接报错而不是把内存吃干
 - **键**：EXISTS, EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME, PERSIST, TTL, PTTL, KEYS, SCAN, TYPE, RENAME, RENAMENX, COPY, UNLINK, TOUCH, RANDOMKEY, FLUSHDB, FLUSHALL
   - `KEYS` / `SCAN` 支持完整 glob：`*`、`?`、`[abc]`、`[^abc]`、`[a-z]` 与反斜杠转义
-  - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，按游标分批返回，需循环到游标为 `0`
+  - `SCAN` 支持 `MATCH` / `COUNT` / `TYPE`，需循环到游标为 `0`。`SCAN`、`HSCAN`、`SSCAN`、`ZSCAN` 按 `COUNT` 限制检查量，过滤可能返回空页。并发变更可能重复返回元素，调用方应去重，重启或切换节点后从 `0` 重新开始
+  - `COPY source destination [DB index] [REPLACE]` 支持同一租户的 0 至 15 号库，保留绝对到期时间。跨库可同名，连接当前库不变
+  - `EXPIRE`、`PEXPIRE`、`EXPIREAT`、`PEXPIREAT` 支持 `NX`、`XX`、`GT`、`LT`。`XX` 可与 `GT` 或 `LT` 组合，持久键按无限有效期比较。计数命令拒绝非规范整数及有符号 64 位溢出
 - **哈希**：HGET, HSET, HMGET, HMSET, HGETALL, HDEL, HINCRBY, HINCRBYFLOAT, HLEN, HKEYS, HVALS, HEXISTS, HSETNX, HSTRLEN, HRANDFIELD, HSCAN
 - **列表**：LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP, LMPOP, LRANGE, LLEN, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, RPOPLPUSH, LMOVE
   - `LPOP` / `RPOP` 支持 count 参数
@@ -155,7 +201,8 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   ZREVRANGEBYLEX, ZRANGESTORE, ZREM, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX,
   ZCARD, ZSCORE, ZMSCORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK, ZINCRBY, ZRANDMEMBER,
   ZPOPMIN, ZPOPMAX, ZMPOP, ZSCAN
-  - `ZRANGE` 支持 `WITHSCORES` / `REV`；`ZRANGEBYSCORE` 支持 `LIMIT` / `WITHSCORES`
+  - `ZADD` 支持 `NX`、`XX`、`GT`、`LT`、`CH`、`INCR`。`ZRANK` 与 `ZREVRANK` 支持 `WITHSCORE`
+  - `ZRANGE` 支持 `BYSCORE`、`BYLEX`、`REV`、`LIMIT`、`WITHSCORES`。`LIMIT` 只适用于分值或字典序范围，`BYLEX` 不与 `WITHSCORES` 组合
   - 区间端点支持 `-inf`、`+inf` 与 `(` 开区间
   - 字典序区间（`BYLEX`）端点用 `[x` / `(x` / `-` / `+`，只在所有成员分值相同时有意义
 - **有序集合的集合运算**：ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD
@@ -176,14 +223,15 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
 - **Stream**：XADD, XRANGE, XREVRANGE, XLEN, XREAD, XDEL, XTRIM, XSETID
   - `XADD` 支持 `NOMKSTREAM` / `MAXLEN` / `MINID`（`~` 语法接受，但裁剪始终是精确的）
   - 字段保持插入顺序；ID 按数值比较（`10-1` 大于 `2-1`）
-  - `XREAD` 的 `BLOCK` 接受但不阻塞，见「尚未支持」
+  - `XREAD` 和读取新消息的 `XREADGROUP` 支持 `BLOCK 毫秒数`，`0` 表示无限等待。事务、脚本和历史回放不会等待。重读待确认消息时只返回严格大于起点 ID 的记录
 - **Stream 消费组**：XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER,
   XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO STREAM|GROUPS|CONSUMERS
-  - 组游标、PEL 与消费者随 key 一起持久化和复制，重启与故障切换后待确认消息不丢
+  - 组游标、PEL、消费者及认领结果随 key 持久化和复制，恢复范围取决于已保存或已复制的位点
 - **Pub/Sub**：SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
 - **地理位置**：GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, GEORADIUS, GEORADIUSBYMEMBER（含 `_RO` 变体）
   - 底层就是 zset、score 是 52 位 geohash，`ZRANGE` / `ZREM` / TTL / 淘汰 / 复制全部沿用现成机制
   - 编码与 Redis 逐位一致，两边的 `ZSCORE`、`GEOPOS`、`GEOHASH` 输出相同
+  - `GEOSEARCH` / `GEOSEARCHSTORE` 支持 `(0, 0)` 原点坐标，区分缺失源键与缺失成员；写入前拒绝冲突选项、越界坐标和负半径，合法搜索结果为空时清除目标 key
 - **排序**：SORT, SORT_RO
   - 支持 `BY` / `LIMIT` / `GET` / `ASC|DESC` / `ALPHA` / `STORE`；`BY` 与 `GET` 支持 `key*->field` 的 hash 模式
   - 不带 `STORE` 时是纯读命令，从节点上可执行
@@ -191,7 +239,7 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
   - 提供 `redis.call` / `pcall` / `error_reply` / `status_reply` / `sha1hex`，以及精简版 `cjson`
   - 脚本整体原子（与 `EXEC` 同级持事务屏障写锁），执行上限 5 秒
   - 脚本缓存按租户隔离；脚本内的阻塞命令退化为非阻塞
-  - 复制传播的是脚本产生的每一条写而非脚本本身，因此脚本里用 `TIME`、随机数不会导致主从分叉
+  - 脚本按实际产生的写效果传播，多条效果合并成一条日志，副本无需再次执行脚本
   - 编译产物按 SHA 缓存复用，同一份脚本只解析编译一次。实测端到端比缓存前快 4~6.7 倍，
     与真 Redis 的差距从慢 7.6~10.8 倍收窄到慢 1.6~1.9 倍（`redis-benchmark -P 16`，
     暴露纯服务端 CPU）；普通不带流水线的用法下往返时延占主导，只慢约 1.25 倍。
@@ -211,13 +259,14 @@ curl http://127.0.0.1:16380/api/v1/tenants/qlite_u_a1b2/stats \
     数组，Pub/Sub 消息是 push 帧
   - 这 22 处差异是拿真实 Redis 逐字节对拍出来的，见 `test/compat_test.rb`
 
+## 迁入单个逻辑库
+
+[qdis-migrate](cmd/qdis-migrate/README.md) 可在本机停写窗口预检 Redis 7 单机或 QDis 数据，按类型导入并逐键核对内容和绝对 TTL。默认只读。目标必须使用 `noeviction`，已有不同值的键会阻断导入。Redis 的 HLL 和带消费组的流需单独处理，脚本依赖须另行核实。导入不提供全库回滚，切换前保留原库与备份。
+
 ## 尚未支持
 
 以下 Redis 能力当前未实现，使用前请确认业务不依赖：
 
-- **`XREAD` / `XREADGROUP` 的 `BLOCK` 不阻塞**：参数被接受并校验，但立即返回。
-  真正的阻塞需要接进 BLPOP 那套等待机制。明确说明好过静默忽略——
-  调用方以为自己在等待、实际在空转轮询，是更难查的问题
 - `CONFIG SET`（配额与策略按租户下发，请用控制 API）
 - 脚本的 `SCRIPT KILL` 与 `FUNCTION` 系列（脚本靠 5 秒执行上限兜底，不支持手动 kill）
 - Sentinel、Cluster（一主多从的热复制已支持，见 `REPLICA_OF`）
@@ -335,21 +384,31 @@ String value 落盘后不再计入常驻内存；磁盘 IO 不能替代 RDB/AOF 
 
 ## REST API
 
-### POST /api/v1/tenants
-创建租户。可选 `maxmemory_policy`，取值 `noeviction`（默认）、`allkeys-lru`、
-`volatile-lru`、`allkeys-random`、`volatile-random`、`volatile-ttl`。
+除探针外，`/api/v1/*` 需通过 `Authorization: Bearer <CONTROL_TOKEN>` 或 `X-API-Key: <CONTROL_TOKEN>` 认证，响应头附带 `X-QLite-Version`。完整字段与错误码见 [docs/API.md](docs/API.md)。
 
-### DELETE /api/v1/tenants/:instance_id
-删除租户
+### 租户管理
+- `POST /api/v1/tenants`：创建租户。默认 `storage_mode` 为 `disk_kv`（可选 `memory`）；可选 `maxmemory_policy`，取值 `noeviction`（默认）、`allkeys-lru`、`volatile-lru`、`allkeys-random`、`volatile-random`、`volatile-ttl`。
+- `GET /api/v1/tenants/:instance_id`：查询租户配置与当前 `config_version`。
+- `PATCH /api/v1/tenants/:instance_id`：更新配额、淘汰策略或密码；建议携带 `config_version` 做乐观并发控制（版本不匹配返回 409）。
+- `DELETE /api/v1/tenants/:instance_id`：删除租户。
+- `GET /api/v1/tenants/:instance_id/stats`：获取租户用量、键数、连接数与配置版本。
 
-### GET /api/v1/tenants/:instance_id
-查询租户信息
+### 状态、持久化与复制
+- `GET /api/v1/status`：查询全局或指定租户（`?instance_id=...`）状态，细分进程当前/峰值 RSS、Linux 容器 cgroup 内存、RDB/AOF/disk_kv 各存储路径磁盘空间与 inode、Pebble 块缓存及 `requests`（`received` / `succeeded` / `failed` / `rate_limited`）统计。
+- `GET /api/v1/rdb/export`：导出当前 RDB 快照（主快照缺失时可回退 `.bak`；带 `?epoch=...` 时严格校验主快照世代）。
+- `POST /api/v1/aof/rewrite`：触发非阻塞 AOF 在线重写（并发执行返回 409）。
+- `GET /api/v1/aof/config` 与 `PUT /api/v1/aof/config`：查询重写状态、上次成功/尝试/失败时间、耗时、失败累计和待写字节，并可在运行时动态调整 `auto_rewrite_bytes`（无需重启）。
+- `/api/v1/replication/*`：`GET /status`、`POST /bootstrap`、`GET /stream`、`POST /promote`，用于主从位点观测、同代基线引导、断点续传与手动升主。
 
-### GET /api/v1/tenants/:instance_id/stats
-获取租户统计
+### GET /api/v1/live 和 GET /api/v1/health
 
-### GET /api/v1/health
-健康检查
+`live` 检查进程存活。`health` 检查就绪，副本未追平初始位点、复制断链或已检测到 AOF、磁盘 KV 故障时返回 503。两个探针均免认证。
+
+启用 AOF 时，`always` 等待同步落盘，`everysec` 和 `no` 在缓冲接收后即可回复。同步失败返回 `MISCONF`，本次写入可能已生效，请先核对数据再重试。日志故障会阻止后续写入。
+
+### 可选管理工作台与 MCP 诊断路由
+
+配置 `QDIS_DIAGNOSTICS`（带 `qdis_web` 标签构建）或 `QDIS_SAMPLE_KEY` 后，同一控制端口按需挂载 `/admin/*`、`/oauth/*`、`/.well-known/oauth-*`、`/mcp` 与 `/internal/diagnostics/sample`。这些路由默认关闭（返回 404），认证、请求体上限与限流与 `/api/v1/*` 完全隔离，详见 [docs/mcp-diagnostics.md](docs/mcp-diagnostics.md) 与 [docs/API.md](docs/API.md)。
 
 ## 测试
 
@@ -377,10 +436,29 @@ ruby test/aof_replay_test.rb
 # 报告输出到 reports/*.{json,md}
 ```
 
-Go 单元测试：
+进程级隔离验收使用独立目录和动态回环端口。除 `diagnostics_test.rb` 外参数均为绝对路径，每次运行使用尚不存在的报告目录，输出 JSON 和 Markdown 两份报告。
+
+| 入口 | 参数顺序 | 覆盖范围 |
+|---|---|---|
+| [P0 持久化与复制](test/rc3_p0_test.rb) | 服务、报告目录 | 28 项持久化、残尾隔离、世代绑定、事务/WATCH、配额淘汰与主从复制验收（支持 `QDIS_TEST_TIME_SCALE`） |
+| [命令和资源](test/p1_test.rb) | 服务、报告目录、可选的 Redis 7 参考程序 | 两种存储及参考行为 |
+| [控制面](test/p1_control_test.rb) | 服务、报告目录 | 状态、并发更新、自动重写失败与恢复、追平和断主后的角色与探针 |
+| [迁移](test/migration_cli_test.rb) | 服务、迁移程序、Redis 7 参考程序、报告目录 | 预检、导入、重启、重试与拒绝 |
+| [升级](test/p1_upgrade_test.rb) | 1.17.0-rc3 服务、1.18.0-rc1 服务、报告目录 | 两种存储下验证纯快照、快照配日志、索引计量和新版写入后重启 |
+| [客户端](test/p1_clients.rb) | 服务、报告目录 | 仅使用本地依赖，缺失时退出码为 3，未运行的客户端单列 |
+| [诊断与采样](test/diagnostics_test.rb) | 带 `qdis_web` 标签的服务二进制 | 默认关闭校验、节点采样凭据隔离、无刷盘采样与脱敏校验（报告输出至 `reports/`） |
+
+Go 单元测试与浏览器验收：
 
 ```bash
 go test -race ./...
+
+# 包含内嵌管理工作台与 MCP 诊断的完整测试（需先执行 yarn --cwd web build）
+go test -mod=vendor -tags qdis_web -race ./...
+
+# Chrome 端到端浏览器验收（桌面/窄屏、中英切换、OIDC 登录、授权确认、MCP SSE 与撤销）
+yarn --cwd test/browser install --frozen-lockfile --ignore-scripts
+QDIS_BROWSER_TEST=1 go test -mod=vendor -tags qdis_web -count=1 -run '^TestConsoleBrowser$' -v ./internal/adminplane
 
 # 交集计数性能回归（旧物化路径与只计数路径同机对比）
 go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
@@ -388,6 +466,10 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 
 ## 版本
 
-当前版本：1.17.0-rc2
+当前版本为 1.18.0-rc1。
+
+[管理台与 MCP 诊断](docs/mcp-diagnostics.md)为独立可选功能，不属于已有控制 API 的开放权限。
+
+**升级前请先停写并核验完整备份。** 1.17.0-rc3 已配对的 RDB 和 AOF 可在隔离环境直接验证恢复。新扫描索引增加部分集合的配额估算，切换前需核对用量。新版拒绝把未绑定的 RDB 与日志尾部直接组合。离线转换工具 `cmd/qdis-bind-rdb` 仅接收核验过的未绑定 v3 完整快照和空 AOF 副本，输出到新目录。详见[灾备与升级说明](docs/DISASTER-RECOVERY.md)和[架构说明](ARCHITECTURE.md)。
 
 详见 [CHANGELOG.md](CHANGELOG.md)
