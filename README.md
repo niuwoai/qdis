@@ -14,6 +14,17 @@
 - ✅ 完整命令面：String / Hash / List / Set / ZSet / Stream / Pub-Sub / GEO /
   SORT / Lua 脚本（EVAL），RESP2 与 RESP3，与真实 Redis 逐字节差分对拍
 - ✅ REST 控制 API：创建、删除、查询租户与统计、健康检查
+- ✅ 可选的[管理员工作台和 MCP 诊断](docs/mcp-diagnostics.md)：支持组织 OIDC 登录，管理员可预览共享数据，并按集群授予或撤销 AI 客户端的只读访问
+
+## 管理工作台预览
+
+中英文界面展示同一次集群采样。点击截图可查看原图。
+
+| 简体中文 | English |
+| :---: | :---: |
+| [![QDis 管理工作台：集群诊断预览与 MCP 只读访问管理](docs/screenshots/diagnostics-zh-CN.png)](docs/screenshots/diagnostics-zh-CN.png) | [![QDis admin console: cluster diagnostics and read-only MCP access](docs/screenshots/diagnostics-en.png)](docs/screenshots/diagnostics-en.png) |
+
+[查看登录页、授权确认和窄屏截图](docs/screenshots/README.md)
 
 ## 快速开始
 
@@ -22,6 +33,16 @@
 ```bash
 go build ./cmd/qlite-redis
 ```
+
+上述命令适用于原有服务及可选节点采样。需要内嵌双语工作台和 MCP 时，先使用 Node.js 22.18+ 和 Yarn Classic 1.22.22 构建静态资源，再将它们编入 Go 程序：
+
+```bash
+yarn --cwd web install --frozen-lockfile --ignore-scripts
+yarn --cwd web build
+go build -mod=vendor -tags qdis_web ./cmd/qlite-redis
+```
+
+默认关闭管理台、MCP 和采样。配置方法见 [OIDC 登录与集群诊断](docs/mcp-diagnostics.md)。
 
 ### 运行
 
@@ -407,6 +428,8 @@ go test ./internal/redis -run '^$' -bench 'SInterCard|ZInterCard' -benchmem
 ## 版本
 
 当前版本为 1.18.0-rc1。
+
+[管理台与 MCP 诊断](docs/mcp-diagnostics.md)为独立可选功能，不属于已有控制 API 的开放权限。
 
 **升级前请先停写并核验完整备份。** 1.17.0-rc3 已配对的 RDB 和 AOF 可在隔离环境直接验证恢复。新扫描索引增加部分集合的配额估算，切换前需核对用量。新版拒绝把未绑定的 RDB 与日志尾部直接组合。离线转换工具仅接收核验过的未绑定 v3 完整快照和空 AOF 副本。详见[灾备与升级说明](docs/DISASTER-RECOVERY.md)和[架构说明](ARCHITECTURE.md)。
 

@@ -8,6 +8,7 @@
 |------|------|
 | [REDIS-REQUIREMENTS.md](REDIS-REQUIREMENTS.md) | 需求与架构设计总览 |
 | [API.md](API.md) | REST API 完整文档（含认证说明） |
+| [管理台与 MCP](mcp-diagnostics.md) | 双语管理台构建、OIDC、AI 只读授权、采集口径与回滚 |
 | [FREE-TIER-LIMITS.md](FREE-TIER-LIMITS.md) | 免费套餐限制说明（64MB、500 QPS、100 TPS） |
 | [FIX_PLAN.md](FIX_PLAN.md) | TTL 内存泄漏与持久化修复计划 |
 | [MEMORY_LEAK_REVIEW.md](MEMORY_LEAK_REVIEW.md) | 内存泄漏与长期运行自检报告 |

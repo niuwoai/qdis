@@ -9,6 +9,8 @@ qdis:1.18.0-rc1
 不要直接把 `StatefulSet.spec.replicas` 调大。每个 QLite Redis 进程拥有独立的
 内存 keyspace 和持久化文件；高可用需要单独部署从节点并设置 `REPLICA_OF`。
 
+默认清单没有启用 Web、MCP 或节点采样。需要管理台时，先按[诊断接入说明](../../docs/mcp-diagnostics.md)构建 `qdis_web` 版本，在同一 Pod 内用反向代理终止 TLS 并通过回环地址访问 Go 监听。仅从集群 Secret 注入凭据，独立限制节点采样的访问来源。不要将整个控制端口配置为公开 Ingress，也不要通过负载均衡轮询多个独立的授权进程。
+
 ## 1. 创建 namespace
 
 ```bash

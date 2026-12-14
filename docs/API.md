@@ -8,6 +8,22 @@
 - 业务控制接口每 IP 每分钟最多 120 次请求。存活和就绪探针独立于业务限速。
 - `X-QLite-Version` 返回当前服务版本。本文对应 `1.18.0-rc1`。
 
+### 可选诊断入口
+
+从 1.18.0-rc1 起，同一 HTTP 监听可挂载以下独立路由。未配置的路由返回 404。仅通过同机 HTTPS 代理开放需要的路径，详见[接入及回滚](mcp-diagnostics.md)。
+
+| 入口 | 身份和用途 |
+|---|---|
+| `GET /admin/`、`/admin/login`、`/admin/callback` | 内嵌页面和组织 OIDC 登录。身份源回调只用于浏览器会话 |
+| `GET /admin/api/session`、`/admin/api/preview`、`/admin/api/grants` | 浏览器会话。后两项要求 `cluster` 查询参数 |
+| `POST /admin/api/access`、`/admin/api/consent`、`/admin/api/revoke`、`/admin/api/logout` | 浏览器会话、同源 Origin、JSON 请求和 `X-CSRF-Token` |
+| `GET /.well-known/oauth-protected-resource/mcp`、`GET /.well-known/oauth-authorization-server` | MCP 客户端发现资源和授权服务器 |
+| `GET /oauth/authorize`、`POST /oauth/token` | 预登记公共客户端、授权码与 PKCE S256。换码请求使用表单编码 |
+| `POST /mcp` | 单集群只读授权及 Streamable HTTP。无有效授权返回 401，已授权的独立 GET 流返回 405 |
+| `GET /internal/diagnostics/sample` | 仅供内网聚合器使用的独立节点 Bearer 身份 |
+
+下文的共享控制令牌、1 MiB 请求上限和限流规则只适用于 `/api/v1/` 控制 API。管理台与 MCP 的请求体上限为 32 KiB。调用工具时，客户端用 POST 提交 JSON 并在 `Accept` 中同时声明 `application/json` 和 `text/event-stream`。工具结果通过 SSE 返回，反向代理应禁用缓冲、缓存和自动重试。
+
 ## 1.1 单机持久化
 
 - RDB：通过 `PERSISTENCE_PATH` 与 `PERSISTENCE_INTERVAL` 配置定期快照。

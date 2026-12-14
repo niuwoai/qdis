@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 - 增加条件过期、ZADD 条件更新与增量、ZRANGE 分值和字典序范围、排名返回分值、跨库 COPY、Stream 可取消阻塞读取和 COMMAND 键规格查询。
 - 新增 [qdis-migrate](cmd/qdis-migrate/README.md)，支持停写预检、按类型导入与逐键校验。默认只读，目标冲突或无法保留的状态会阻断导入。
 - 租户 PATCH 支持 `config_version` 并发控制。补充请求结果、重写状态、复制进度、存储路径容量、inode 与内存分项。
+- 新增可选中英双语运维工作台，支持组织 OIDC 登录、按组映射集群、预览和授权管理。构建标签为 `qdis_web`，未配置时默认关闭。
+- 新增 MCP Streamable HTTP 端点，提供集群概览、复制、持久化和资源四个只读工具。客户端通过独立 OAuth 授权码与 PKCE 取得单集群短期权限，可随时撤销。诊断结果通过禁止缓存的 SSE 响应返回。
+- 新增本机无刷盘采样及 HTTPS 节点聚合，启动时校验各远端节点的采样凭据互相独立。工作台区分空清单、缺测、真实零值和过期采样，显示复制位点可比性、快照盘和 AOF 盘容量及已知写入故障。原控制 API 的认证与持久化格式保持不变。
 
 ### Fixed
 - 拒绝非规范整数和溢出。修复扫描期间删除导致的漏项、大集合扫描一次返回全部、消费组历史重读重复起点、重复 HELLO 协商及租户连接计数问题。
